@@ -309,8 +309,10 @@ Notes:
 - Duplicates are copies after corruption, so `drop_duplicates()` removes all 36.
 - `pd.read_csv` treats `""` and `N/A` as NaN by default, but not `-`. Use
   `na_values=["-"]` (or `["", "N/A", "-"]`, as in `config.json`).
-- `pd.to_datetime(df["order_date"], format="mixed", dayfirst=True)` parses all
-  1,200 dates.
+- Do not use `pd.to_datetime(df["order_date"], format="mixed", dayfirst=True)`.
+  It parses all 1,200 dates without an error, but it reads 269 ISO dates as
+  year-day-month (`2023-01-04` becomes 2023-04-01). Parse each of the three
+  formats with an explicit `format=` and `errors="coerce"`, then combine them.
 - `quantity` has no missing values and loads as `int64`. `discount` and
   `unit_price` load as text.
 
