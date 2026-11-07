@@ -29,6 +29,11 @@ sidebar:
 ---
 ```
 
+Optional frontmatter keys read by the verifier:
+
+- `verify: page` or `verify: sections` sets how the page's blocks run: in one namespace, or each H2/H3 section in a fresh one. The default is `sections` for `exercises`, `checkpoint` and `project` pages, and `page` otherwise.
+- `snippets: m22` (or a list) copies `python/snippets/m22/` into the working folder even when no `file=` block points at it, so inline code can import that package.
+
 Imports go right after the frontmatter. Use only the ones you need:
 
 ```mdx
