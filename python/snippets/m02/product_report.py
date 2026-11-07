@@ -13,10 +13,10 @@ WIDTH = W_ID + W_NAME + W_CAT + W_PRICE + W_LINES + W_SHARE
 
 # --- Read and clean ----------------------------------------------------------
 # The csv module handles the quoted fields ("January 7, 2023", "$1,299.00").
-sales_rows = list(csv.reader(SALES_FILE.read_text(encoding="utf-8").splitlines()))[1:]
-catalog_rows = list(csv.reader(CATALOG_FILE.read_text(encoding="utf-8").splitlines()))[
-    1:
-]
+sales_text = SALES_FILE.read_text(encoding="utf-8")
+catalog_text = CATALOG_FILE.read_text(encoding="utf-8")
+sales_rows = list(csv.reader(sales_text.splitlines()))[1:]  # [1:] skips the header
+catalog_rows = list(csv.reader(catalog_text.splitlines()))[1:]
 
 clean_products = []
 messy = 0
