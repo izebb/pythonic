@@ -7,10 +7,12 @@ export default defineEcConfig({
 	// First theme is the base; Starlight maps each to its `data-theme` by theme type.
 	themes: ['github-dark', 'github-light'],
 	plugins: [pluginLineNumbers()],
+	// REPL transcripts (`pycon`) have no Shiki grammar; highlight them as Python.
+	shiki: { langAlias: { pycon: 'python' } },
 	defaultProps: {
 		showLineNumbers: true,
 		overridesByLang: {
-			'text,txt,plaintext,bash,sh,shell,zsh,console,powershell,ps1,toml,ini': {
+			'text,txt,plaintext,pycon,bash,sh,shell,zsh,console,powershell,ps1,toml,ini': {
 				showLineNumbers: false,
 			},
 		},

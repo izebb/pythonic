@@ -415,6 +415,13 @@ def expected_checks(page: Page, actual_by_block: dict[int, str]) -> list[str]:
             if segment_of(page, b) == seg and b.index in actual_by_block
         ]
         if not later:
+            # e.g. a project brief that shows the target report above the solution
+            later = [
+                b
+                for b in page.blocks[block.index + 1 :]
+                if b.in_solution and b.index in actual_by_block
+            ]
+        if not later:
             failures.append(f"{loc(block)}: Expected output has no solution that runs")
             continue
         singles = {actual_by_block[b.index] for b in later}

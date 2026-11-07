@@ -705,10 +705,16 @@ Scores use scikit-learn 1.9.1, pandas 3.1.1, numpy 2.5.4 and statsmodels
 0.15.0 in the project `.venv`. Classification and regression pipelines:
 
 ```python
-pre = ColumnTransformer([
-    ("cat", OneHotEncoder(handle_unknown="ignore"), cat_cols),
-    ("num", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), num_cols),
-])
+pre = ColumnTransformer(
+    [
+        ("cat", OneHotEncoder(handle_unknown="ignore"), cat_cols),
+        (
+            "num",
+            make_pipeline(SimpleImputer(strategy="median"), StandardScaler()),
+            num_cols,
+        ),
+    ]
+)
 model = make_pipeline(pre, LogisticRegression(max_iter=1000))  # or LinearRegression()
 ```
 

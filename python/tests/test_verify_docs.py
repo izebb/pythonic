@@ -356,7 +356,7 @@ def test_sections_get_fresh_namespace_after_setup(run_page) -> None:
         ~~~
 
         ~~~text title="Output"
-        NameError: name 'value' is not defined
+        NameError: name 'value' is not defined. Did you mean: 'False'?
         ~~~
         """,
         name="exercises.mdx",
@@ -517,3 +517,51 @@ def test_main_exit_code_and_summary(tmp_path: Path, monkeypatch, capsys) -> None
         mdx('~~~python\nprint("ok")\n~~~\n\n~~~text title="Output"\nno\n~~~\n')
     )
     assert verify_docs.main(["--page", str(page), "--no-lint"]) == 1
+
+
+def test_name_error_keeps_did_you_mean_hint(run_page) -> None:
+    result = run_page(
+        """
+        ~~~python
+        revenue = 120
+        ~~~
+
+        ~~~python raises=NameError
+        print(revenu)
+        ~~~
+
+        ~~~text title="Output"
+        NameError: name 'revenu' is not defined. Did you mean: 'revenue'?
+        ~~~
+        """
+    )
+    assert result.ok, result.failures
+
+
+def test_project_expected_output_matches_later_solution(run_page) -> None:
+    result = run_page(
+        """
+        ## Requirements
+
+        ~~~text title="Expected output"
+        total: 6
+        ~~~
+
+        ## Reference solution
+
+        <details>
+        <summary>Reference solution</summary>
+
+        ~~~python
+        print("total:", sum([1, 2, 3]))
+        ~~~
+
+        ~~~text title="Output"
+        total: 6
+        ~~~
+
+        </details>
+        """,
+        name="project.mdx",
+    )
+    assert result.ok, result.failures

@@ -65,7 +65,10 @@ def exception_line(exc: BaseException) -> str:
     if smod not in ("__main__", "builtins"):
         stype = f"{smod}.{stype}"
     lines: list[str] = []
-    for chunk in traceback.format_exception_only(etype, exc):
+    # from_exception keeps the traceback, so "Did you mean: ...?" hints appear
+    for chunk in traceback.TracebackException.from_exception(
+        exc
+    ).format_exception_only():
         lines.extend(chunk.rstrip("\n").split("\n"))
     for line in reversed(lines):
         if line.startswith(stype):
