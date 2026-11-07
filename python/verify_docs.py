@@ -543,8 +543,9 @@ def cache_key(page: Page) -> str:
     for block in page.blocks:
         path = snippet_path(block)
         if path is not None and path.is_file():
-            for item in sorted(snippet_group(path).rglob("*.py")):
-                digest.update(item.read_bytes())
+            for item in sorted(snippet_group(path).rglob("*")):
+                if item.is_file() and "__pycache__" not in item.parts:
+                    digest.update(item.read_bytes())
     return digest.hexdigest()
 
 
