@@ -25,5 +25,6 @@ stats = summarize(values)
 print("Valid readings: {}".format(stats['count']))
 print("Mean: %.2f C" % stats['mean'])
 print("Skipped lines: " + str(len(skipped)))
-if (stats['max'] > 22.5) == True:
+alert = stats['max'] > 22.5
+if alert == True:
     print("Warning: max above 22.5 C")
