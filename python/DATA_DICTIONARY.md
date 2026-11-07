@@ -1,5 +1,7 @@
 # Course data dictionary
 
+> **Authors:** paragraphs marked AUTHOR-ONLY describe how the data was generated. Learners cannot know them. Never cite them on a page; estimate effects from the data on the page instead. The learner-facing version is `src/content/docs/start-here/data-dictionary.mdx`.
+
 Internal reference for lesson authors. It describes every file that
 `python/make_data.py` writes. All numbers below were measured on the generated
 files (seed 42). If you change the generator, re-measure and update this file.
@@ -193,7 +195,7 @@ Headline facts:
 - Tenure 1–6 months: 44.4% churn. `logins_last_30d <= 3`: 42.5% churn.
 - Churn rises with tickets: 13.2% at 0 tickets, 32.6% at 3, 47.3% at 4.
 
-Hidden model (for authors only): logit with main effects for contract,
+**AUTHOR-ONLY — never cite on a learner page.** Hidden model: logit with main effects for contract,
 electronic check, autopay and charges; non-linear effects
 `exp(-tenure/5)`, `logins <= 3`, `charges > 85` and a U-shape in age; and the
 interaction month-to-month × (tickets − 1). Gaussian noise is added to the logit.
@@ -351,7 +353,7 @@ Median price and count by neighborhood: Cedar Park 249,000 (407), Westfield
 402,750 (454), Riverside 476,750 (370), Oak Hill 724,500 (380), Lakeview 777,000
 (307).
 
-Hidden price model (log scale): neighborhood premium; a neighborhood-specific
+**AUTHOR-ONLY — never cite on a learner page.** Hidden price model (log scale): neighborhood premium; a neighborhood-specific
 elasticity on `log(sqft)` (diminishing returns, and an interaction sqft ×
 neighborhood: from 0.35 in Cedar Park to 1.15 in Lakeview); U-shaped age effect
 with a new-build premium; condition effect (condition 1 is much worse); pool
