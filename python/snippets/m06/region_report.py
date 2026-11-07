@@ -28,4 +28,5 @@ def main():
         print(f"{region}: {share:.1%} of target")
 
 
-main()
+if __name__ == "__main__":  # run main() only when started as a script
+    main()

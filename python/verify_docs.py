@@ -71,6 +71,7 @@ TIMING_RE = re.compile(
 )
 LINT_SELECT = "E4,E7,E9,E501,F,W,B,UP"
 LINT_IGNORE = "F821,F401,E402,F811,F841,B905"
+SYNTAX_ERRORS = {"SyntaxError", "IndentationError", "TabError"}
 GENERATED_REF_RE = re.compile(r"generated/([\w./-]+?\.(?:png|html))")
 
 
@@ -167,7 +168,8 @@ def static_checks(page: Page) -> list[str]:
                         f"{loc(block)}: block content differs from {path.name}\n"
                         + diff(real, shown, "file", "block")
                     )
-        if block.is_python and block.runs and path is None:
+        syntax_demo = block.flags.get("raises") in SYNTAX_ERRORS
+        if block.is_python and block.runs and path is None and not syntax_demo:
             try:
                 ast.parse(block.content)
             except SyntaxError as exc:
@@ -472,6 +474,7 @@ def lint_page(page: Page) -> list[str]:
         and b.runs
         and snippet_path(b) is None
         and not b.flags.get("nolint")
+        and b.flags.get("raises") not in SYNTAX_ERRORS
     ]
     if not blocks:
         return []

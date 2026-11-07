@@ -565,3 +565,20 @@ def test_project_expected_output_matches_later_solution(run_page) -> None:
         name="project.mdx",
     )
     assert result.ok, result.failures
+
+
+def test_syntax_error_can_be_taught_with_raises(run_page) -> None:
+    result = run_page(
+        """
+        ~~~python raises=IndentationError
+        for reading in [20.5, 21.0]:
+        print(reading)
+        ~~~
+
+        ~~~text title="Output"
+        IndentationError: expected an indented block after 'for' statement on line 1
+        ~~~
+        """,
+        lint=True,
+    )
+    assert result.ok, result.failures

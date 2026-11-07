@@ -238,7 +238,7 @@ unique; (`order_id`, `product_id`) is unique.
 | `unit_price` | float | list price, equals `products.unit_price` (no price changes) |
 | `quantity` | int | 1–25, mean 1.46; 1: 72%; 29 bulk lines with 10–25 units |
 | `discount` | float | 0.0, 0.05, 0.1, 0.2 |
-| `revenue` | float | `round(unit_price * quantity * (1 - discount), 2)` (exact) |
+| `revenue` | float | `unit_price * quantity * (1 - discount)` rounded to cents with `np.round`. For a few rows Python's built-in `round()` gives 0.01 less (float representation), so compare with a tolerance of 0.01. |
 
 Headline facts:
 
