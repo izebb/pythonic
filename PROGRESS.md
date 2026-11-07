@@ -61,3 +61,4 @@ Resume point for an interrupted run. Update after each module.
 - Final QA: scan every page for citations of hidden data-generation facts (AUTHOR-ONLY paragraphs in python/DATA_DICTIONARY.md) and for model selection on test sets.
 | 33 | done, reviewed | 8 | 9 | 14 | 5 | 10 |
 | 22 | done, reviewed | 7 | 8 | 13 | 6 | 11 |
+| 34 | done, reviewed | 7 | 9 | 14 | 5 | 12 |
