@@ -27,3 +27,4 @@ Resume point for an interrupted run. Update after each module.
 - Glossary: duplicate terms across modules are merged by the Glossary component (first file wins). Review duplicates at the end.
 | 03 | done, reviewed | 7 | 9 | 12 | 5 | 11 |
 | 04 | done, reviewed | 7 | 9 | 13 | 6 | 11 |
+| 05 | done, reviewed | 7 | 8 | 12 | 5 | 12 |
