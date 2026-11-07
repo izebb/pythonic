@@ -62,3 +62,4 @@ Resume point for an interrupted run. Update after each module.
 | 33 | done, reviewed | 8 | 9 | 14 | 5 | 10 |
 | 22 | done, reviewed | 7 | 8 | 13 | 6 | 11 |
 | 34 | done, reviewed | 7 | 9 | 14 | 5 | 12 |
+| 41 | done, reviewed | 8 | 8 | 13 | 5 | 11 |
