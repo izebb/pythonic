@@ -569,8 +569,8 @@ API request message: `<ip> <METHOD> <path> <status> <ms>ms user=<email or ->`.
   status=success`) with loader, validator, cleaner, model (`roc_auc=0.8xx`),
   and exporter lines.
 - HTTP status codes: 200: 250, 201: 77, 304: 10, 400: 11, 401: 7, 404: 13,
-  422: 7, 429: 13, 500: 3. 500s are ERROR, 429s are WARNING. Slow requests
-  (> 1,500 ms) get an extra `Slow request:` WARNING line.
+  422: 7, 429: 13, 500: 3. 500s are ERROR, 429s are WARNING. The file has no
+  `Slow request:` lines (no request is slower than the 1,500 ms threshold).
 - 8 distinct emails (all `example.com/.org/.net`), 7 distinct IPs (private
   ranges plus documentation ranges 203.0.113.x and 198.51.100.x).
 - Quirk: 2 multi-line Python tracebacks (4 lines each, 8 lines in total) follow
