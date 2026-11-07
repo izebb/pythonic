@@ -39,3 +39,5 @@ Resume point for an interrupted run. Update after each module.
 | 13 | done, reviewed | 7 | 8 | 13 | 5 | 11 |
 | 12 | done, reviewed | 7 | 8 | 13 | 5 | 11 |
 | 16 | done, reviewed | 7 | 8 | 13 | 5 | 11 |
+- Pages written before the data dictionary page existed say 'the data dictionary' without a link. Link them to /start-here/data-dictionary/.
+| 14 | done, reviewed | 7 | 8 | 15 | 5 | 11 |
