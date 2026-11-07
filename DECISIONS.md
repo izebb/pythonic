@@ -42,3 +42,5 @@ Choices made where `prompt.md` left room. Each entry gives the choice and the re
 21. **American English spelling** (analyze, color, behavior) across the course, to match Python and library documentation.
 22. **"Predict the output" exercises use Acceptance criteria**, not an Expected output block above the code, so the answer stays hidden until the learner opens the solution.
 23. **tzdata is pinned** so `zoneinfo` works on Windows, which has no system time-zone database.
+24. **Shown output comes from Python 3.13.** Where 3.12 prints something different (for example the newer "Did you mean" hints), the page says so.
+25. **Machine-specific paths are masked.** The verifier shows its temporary working folder as `/path/to/my-course`, so real tracebacks show where the learner's own path appears.

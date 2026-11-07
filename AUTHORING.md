@@ -75,6 +75,7 @@ import PlotlyEmbed from '~/components/PlotlyEmbed.astro';
 - Code is ruff-clean (line length 88, rules `E4,E7,E9,E501,F,W,B,UP`). Use type hints from Part 2 onward where they help.
 - Modern APIs only. No deprecated calls.
 - A page runs in under 60 seconds on a laptop CPU: small data, few epochs, few CV folds, `n_estimators` in the low hundreds at most.
+- The verifier shows its temporary working folder as `/path/to/my-course` in all output, so real tracebacks of `file=` and `bash run` blocks read like a learner's terminal. Do not post-process output with `sed`.
 - Never print absolute paths, timestamps of "now", memory addresses (`<object at 0x...>`) or anything else that changes between runs.
 
 ### Meta flags
@@ -88,7 +89,7 @@ Write flags after the language, next to `title="..."`. Expressive Code ignores t
 | `setup` | On exercise, checkpoint and project pages: runs before every exercise section. It must print nothing. |
 | `file=python/snippets/mNN/name.py` | The block content must equal that file. The verifier copies `python/snippets/mNN/` into the working folder and runs `python name.py`. |
 | `args="data/sales.csv --top 3"` | Command-line arguments for a `file=` block. |
-| `stderr` | Show stderr in the output too (logging demos). |
+| `stderr` | Show stderr in the output too (logging demos). On a `file=` block with `raises=`, it shows the full traceback, as the learner's terminal does. |
 | `timing` | Durations such as `0.42s` or `12.5 ms` are masked when comparing. Use it only where a timing is the point. Prefer printing comparisons (`print(fast < slow)`). |
 | `nolint` | Skip ruff for a block that shows bad style on purpose ("before" code in a refactoring example, a mutable-default bug). |
 

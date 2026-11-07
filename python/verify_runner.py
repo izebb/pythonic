@@ -53,6 +53,7 @@ class StreamProxy(io.TextIOBase):
         return None
 
 
+WORKDIR_LABEL = "/path/to/my-course"
 STDOUT = StreamProxy("<stdout>")
 STDERR = StreamProxy("<stderr>")
 
@@ -272,7 +273,11 @@ class Runner:
             exc_names = [name]
             if block.get("raises") != name:
                 error = f"script exited with {proc.returncode}:\n{stderr}"
-            stderr = ""
+            if block.get("stderr"):
+                # show the full traceback; the last line is already in it
+                exc_line = None
+            else:
+                stderr = ""
         if block.get("stderr"):
             stdout, stderr = stdout + stderr, ""
         return {
@@ -283,10 +288,21 @@ class Runner:
             "exc_names": exc_names,
         }
 
+    def mask_paths(self, text: str) -> str:
+        """Show the temporary working folder as a learner's project folder."""
+        for path in sorted(
+            {str(self.workdir), os.path.realpath(self.workdir)}, key=len
+        )[::-1]:
+            text = text.replace(path, WORKDIR_LABEL)
+        return text
+
     # ----- main loop --------------------------------------------------------
     def record(
         self, block: dict[str, Any], result: dict[str, Any], start: float
     ) -> None:
+        for key in ("stdout", "stderr", "error", "exc_line"):
+            if isinstance(result.get(key), str):
+                result[key] = self.mask_paths(result[key])
         result["id"] = block["id"]
         result["seconds"] = round(time.perf_counter() - start, 3)
         self.results.write(json.dumps(result) + "\n")

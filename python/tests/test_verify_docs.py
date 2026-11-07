@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import textwrap
 from pathlib import Path
 
@@ -14,7 +15,9 @@ FENCE = "```"
 
 def mdx(body: str) -> str:
     """Build an MDX page; ``~~~`` in ``body`` stands for a code fence."""
-    text = textwrap.dedent(body).replace("~~~", FENCE)
+    text = re.sub(
+        r"^(\s*)~~~(?=[a-z]|$)", r"\1" + FENCE, textwrap.dedent(body), flags=re.M
+    )
     return "---\ntitle: Test\ndescription: Test page\n---\n\n" + text
 
 
@@ -595,6 +598,40 @@ def test_inline_blocks_see_script_like_argv(run_page) -> None:
 
         ~~~text title="Output"
         ['main.py']
+        ~~~
+        """
+    )
+    assert result.ok, result.failures
+
+
+def test_file_traceback_with_stderr_and_masked_paths(
+    run_page, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snippets = tmp_path / "snippets"
+    (snippets / "demo").mkdir(parents=True)
+    (snippets / "demo" / "boom.py").write_text(
+        'def load():\n    raise ValueError("bad row")\n\n\nload()\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(verify_docs, "SNIPPETS_DIR", snippets)
+    monkeypatch.setattr(verify_docs, "REPO_ROOT", tmp_path)
+    result = run_page(
+        """
+        ~~~python file=snippets/demo/boom.py raises=ValueError stderr
+        def load():
+            raise ValueError("bad row")
+
+
+        load()
+        ~~~
+
+        ~~~text title="Output"
+        Traceback (most recent call last):
+          File "/path/to/my-course/boom.py", line 5, in <module>
+            load()
+            ~~~~^^
+          File "/path/to/my-course/boom.py", line 2, in load
+            raise ValueError("bad row")
+        ValueError: bad row
         ~~~
         """
     )
