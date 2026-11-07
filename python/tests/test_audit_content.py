@@ -208,3 +208,16 @@ def test_example_needs_goal_steps_and_mistakes(docs: Path) -> None:
     text = lesson().replace("**Goal:** add numbers.", "Add numbers.", 1)
     write_module(docs, index=text)
     assert any("no **Goal:** line" in f for f in audit(docs).failures)
+
+
+def test_table_with_unescaped_pipe_in_code_fails(docs: Path) -> None:
+    sheet = cheatsheet_page().replace(
+        "| add | `+` |", "| add | `+` |\n| union | `a | b` |"
+    )
+    write_module(docs, cheatsheet=sheet)
+    assert any("table row" in f for f in audit(docs).failures)
+    escaped = cheatsheet_page().replace(
+        "| add | `+` |", "| add | `+` |\n| union | `a \\| b` |"
+    )
+    write_module(docs, cheatsheet=escaped)
+    assert not any("table row" in f for f in audit(docs).failures)

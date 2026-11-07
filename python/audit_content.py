@@ -160,10 +160,56 @@ def check_empty_sections(page: Page, report: Report) -> None:
         report.fail(page.rel, f"empty section '{heading.text}' (line {heading.line})")
 
 
+TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
+def table_cells(line: str) -> int:
+    """Count GFM table cells. An unescaped ``|`` splits a cell, even in code."""
+    body = line.strip()
+    if body.startswith("|"):
+        body = body[1:]
+    if body.endswith("|") and not body.endswith("\\|"):
+        body = body[:-1]
+    count, i = 1, 0
+    while i < len(body):
+        if body[i] == "\\":
+            i += 2
+            continue
+        if body[i] == "|":
+            count += 1
+        i += 1
+    return count
+
+
+def check_tables(page: Page, report: Report) -> None:
+    """Every row of a Markdown table has as many cells as its header."""
+    prose = dict(page.prose_lines())
+    numbers = sorted(prose)
+    for idx, number in enumerate(numbers):
+        line = prose[number]
+        if not TABLE_SEP_RE.match(line) or idx == 0:
+            continue
+        header_no = numbers[idx - 1]
+        if header_no != number - 1 or "|" not in prose[header_no]:
+            continue
+        expected = table_cells(prose[header_no])
+        row = number + 1
+        while row in prose and prose[row].strip().startswith("|"):
+            got = table_cells(prose[row])
+            if got != expected:
+                report.fail(
+                    page.rel,
+                    f"table row at line {row} has {got} cells, header has {expected} "
+                    "(escape | inside code as \\|)",
+                )
+            row += 1
+
+
 def check_common(page: Page, report: Report, need_order: bool = False) -> None:
     check_frontmatter(page, report, need_order)
     check_text_rules(page, report)
     check_empty_sections(page, report)
+    check_tables(page, report)
 
 
 def has_lookup_and_gotchas(page: Page, report: Report) -> None:
