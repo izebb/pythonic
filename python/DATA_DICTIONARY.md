@@ -360,7 +360,7 @@ trend; multiplicative noise (σ = 0.12 on log price).
 
 Quirks:
 
-- Missing: `lot_sqft` 90 (3.0%) and `school_rating` 90 (3.0%), independent.
+- Missing: `lot_sqft` 90 (3.0%) and `school_rating` 90 (3.0%), placed completely at random (MCAR) and independently of each other.
 - 8 injected price outliers: inflated ×2.2–3.0: H0537 (Westfield, 1,040 sqft,
   500,500), H0542 (Maple Grove, 3,770 sqft, 2,660,000), H0751 (Oak Hill, 1,370
   sqft, 1,431,000), H0914 (Cedar Park, 1,730 sqft, 719,500), H2277 (Old Town,
