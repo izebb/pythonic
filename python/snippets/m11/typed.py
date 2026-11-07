@@ -37,21 +37,21 @@ def timed[**P, R](func: Callable[P, R]) -> Callable[P, R]:
 
 
 @timed_loose
-def to_fahrenheit_loose(celsius: list[float], offset: float) -> list[float]:
+def c_to_f_loose(celsius: list[float], offset: float) -> list[float]:
     return [round(c * 9 / 5 + offset, 1) for c in celsius]
 
 
 @timed
-def to_fahrenheit(celsius: list[float], offset: float) -> list[float]:
+def c_to_f(celsius: list[float], offset: float) -> list[float]:
     return [round(c * 9 / 5 + offset, 1) for c in celsius]
 
 
 def typo_demo() -> None:
     """Never called. Both calls pass the text "32" where a float belongs."""
-    to_fahrenheit_loose([21.5, 22.0], "32")
-    to_fahrenheit([21.5, 22.0], "32")
+    c_to_f_loose([21.5, 22.0], "32")
+    c_to_f([21.5, 22.0], "32")
 
 
 if __name__ == "__main__":
-    print(to_fahrenheit([21.5, 22.0], 32))
+    print(c_to_f([21.5, 22.0], 32))
     print(sorted(TIMINGS))
