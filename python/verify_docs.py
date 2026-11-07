@@ -140,7 +140,13 @@ def static_checks(page: Page) -> list[str]:
     failures: list[str] = []
     for block in page.blocks:
         if block.is_output or block.is_expected:
-            for number, line in enumerate(block.content.split("\n"), start=1):
+            prev = page.blocks[block.index - 1] if block.index else None
+            lines = block.content.rstrip().split("\n")
+            # Python's own exception message (last line after raises=) may be long
+            exempt = len(lines) if prev is not None and prev.flags.get("raises") else 0
+            for number, line in enumerate(lines, start=1):
+                if number == exempt:
+                    continue
                 if len(line.rstrip()) > MAX_OUTPUT_WIDTH:
                     failures.append(
                         f"{loc(block)}: output line {number} is "

@@ -58,7 +58,7 @@ import PlotlyEmbed from '~/components/PlotlyEmbed.astro';
   ```
   ````
 
-- A block that prints nothing has **no** Output block. Output lines must be at most 100 characters.
+- A block that prints nothing has **no** Output block. Output lines must be at most 100 characters (the exception line after a `raises=` block is exempt).
 - Nothing may go to stderr: no warnings, no log lines, no progress bars. Silence libraries the documented way (`verbose=-1` for LightGBM, `optuna.logging.set_verbosity(optuna.logging.WARNING)`, `verbose=0`, and so on). Fix the cause of a warning; do not filter it.
 - Reproducible: `rng = np.random.default_rng(42)`, `random_state=42`, `torch.manual_seed(42)`. Do not print unordered things whose order can change between runs (sets of strings: print `sorted(...)`).
 - Data paths are relative: `data/sales.csv`, `data/api/products_page_1.json`. The datasets are described in `python/DATA_DICTIONARY.md`. Reuse them. Write output files to the current folder or an `output/` folder, never into `data/`.

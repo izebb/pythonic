@@ -664,3 +664,19 @@ def test_expected_output_masks_durations_of_shell_solution(run_page) -> None:
         name="exercises.mdx",
     )
     assert result.ok, result.failures
+
+
+def test_long_exception_line_after_raises_is_allowed(run_page) -> None:
+    message = "x" * 120
+    result = run_page(
+        f"""
+        ~~~python raises=ValueError
+        raise ValueError("{message}")
+        ~~~
+
+        ~~~text title="Output"
+        ValueError: {message}
+        ~~~
+        """
+    )
+    assert result.ok, result.failures
