@@ -392,8 +392,7 @@ def compare_results(
                 f"{loc(block)}: Output block shown but block prints nothing"
             )
             continue
-        kind = block_job(page, block)["kind"]
-        masked = bool(block.flags.get("timing")) or kind == "shell"
+        masked = is_masked(page, block)
         left, right = (
             (mask_timing(expected), mask_timing(actual))
             if masked
@@ -402,6 +401,11 @@ def compare_results(
         if left != right:
             failures.append(f"{loc(block)}: output differs\n{diff(expected, actual)}")
     return failures, actual_by_block
+
+
+def is_masked(page: Page, block: CodeBlock) -> bool:
+    """True when durations in this block's output are masked before comparing."""
+    return bool(block.flags.get("timing")) or block_job(page, block)["kind"] == "shell"
 
 
 def expected_checks(page: Page, actual_by_block: dict[int, str]) -> list[str]:
@@ -426,14 +430,28 @@ def expected_checks(page: Page, actual_by_block: dict[int, str]) -> list[str]:
         if not later:
             failures.append(f"{loc(block)}: Expected output has no solution that runs")
             continue
-        singles = {actual_by_block[b.index] for b in later}
+        masked = {b.index for b in later if is_masked(page, b)}
+        singles = {
+            mask_timing(actual_by_block[b.index])
+            if b.index in masked
+            else actual_by_block[b.index]
+            for b in later
+        }
         solution = [b for b in later if b.in_solution]
         combined = normalize_output(
             "\n".join(
                 actual_by_block[b.index] for b in solution if actual_by_block[b.index]
             )
         )
-        if want not in singles and want != combined:
+        if any(b.index in masked for b in solution):
+            combined = mask_timing(combined)
+        matches = (
+            want in singles
+            or mask_timing(want) in singles
+            or want == combined
+            or mask_timing(want) == combined
+        )
+        if not matches:
             target = combined or actual_by_block[later[0].index]
             failures.append(
                 f"{loc(block)}: Expected output does not match the solution output\n"

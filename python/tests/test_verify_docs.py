@@ -637,3 +637,30 @@ def test_file_traceback_with_stderr_and_masked_paths(
         """
     )
     assert result.ok, result.failures
+
+
+def test_expected_output_masks_durations_of_shell_solution(run_page) -> None:
+    result = run_page(
+        """
+        ### Ex 1
+
+        ~~~text title="Expected output"
+        3 passed in 0.01s
+        ~~~
+
+        <details>
+        <summary>Solution</summary>
+
+        ~~~bash run
+        echo "3 passed in 0.52s"
+        ~~~
+
+        ~~~text title="Output"
+        3 passed in 0.02s
+        ~~~
+
+        </details>
+        """,
+        name="exercises.mdx",
+    )
+    assert result.ok, result.failures
