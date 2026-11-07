@@ -1,0 +1,41 @@
+# Decisions
+
+Choices made where `prompt.md` left room. Each entry gives the choice and the reason.
+
+## Tooling and environment
+
+1. **Python 3.13 in `.venv`, created with uv.** Python 3.13 was the newest interpreter on the build machine and satisfies "3.12+". The code targets 3.12 (`ruff target-version = "py312"`), so learners on 3.12 can run it.
+2. **Pinned library versions are the latest stable releases at build time** (pandas 3.1, NumPy 2.5, polars 2.1, scikit-learn 1.9, PyTorch 2.15 and others; see `python/requirements.txt`). All output in the course comes from these versions.
+3. **PyTorch CPU wheel.** macOS wheels on PyPI are CPU-only. `requirements.txt` documents the `--index-url https://download.pytorch.org/whl/cpu` command for Linux and Windows instead of embedding an extra index, because uv prefers an extra index for every package and could pull other packages from it.
+4. **macOS needs `libomp`** (`brew install libomp`) for XGBoost and LightGBM. The install page says so.
+5. **PyYAML is pinned** because the MDX tools parse frontmatter with it.
+6. **One `ruff.toml` at the repo root** (rules E, F, W, I, B, UP; line length 88; target py312) covers `ruff check python/`.
+
+## Site
+
+7. **`src/data/curriculum.json` is the single source of truth** for Parts, modules and capstones. The Astro sidebar and `audit_content.py` both read it. The sidebar only lists pages that exist, so a partial build never fails.
+8. **Capstones are one page each** (`capstones/NN-slug.mdx`) plus `capstones/index.mdx`. A capstone is one long project, so one page keeps the brief, milestones, rubric and solution together.
+9. **Master cheat sheet pages live in sub-folders** `cheatsheet/python/`, `oop/`, `data/`, `ml/`, `decisions/`, plus `index`, `ml-workflow` and `printable`.
+
+## Verifier (`python/verify_docs.py`)
+
+10. **A page runs in one subprocess.** On exercise, checkpoint and project pages each H2/H3 section gets a fresh `__main__` module (fresh globals) inside that one process, after the `setup` blocks. Starting a new interpreter per exercise would cost 1–3 s of imports each and break the 60-second page budget. Imported modules stay cached, which does not change results because setup code runs again for each section.
+11. **The working directory is a temporary folder with a copy of `public/data/` at `data/`.** Code that writes files cannot change the published datasets.
+12. **Each namespace is a real `__main__` module in `sys.modules`**, so `pickle`, `dataclasses` and `logging` behave as they do in a learner's script.
+13. **stdout and stderr go through a persistent proxy**, so a `logging` handler created in one block still writes to the right place in later blocks.
+14. **Anything on stderr fails the block** (warnings, logs), unless the block has the `stderr` flag, which merges stderr into the shown output. This enforces "no warnings in any output". Output written by native code outside `sys.stdout` also fails the page.
+15. **Extra meta flags** beyond the four in `prompt.md`:
+    - `args="..."`: command-line arguments for a `file=` script.
+    - `run` on a `bash` block: the verifier runs it with bash in the working directory and compares stdout+stderr with the next Output block. Used for `pytest`, `ruff`, `mypy` and CLI demos.
+    - `stderr`: merge stderr into the output (logging demos).
+    - `timing`: mask durations (`0.42s`, `12 ms`) before comparing. Shell blocks always mask durations, because pytest prints run times.
+    - `nolint`: skip the ruff check for a block that shows bad code on purpose.
+    - `pycon` blocks replay a `>>>` REPL session in a fresh namespace and compare the transcript. Tracebacks are compared by their last line.
+16. **Snippet groups.** `file=python/snippets/<group>/x.py` copies the whole `python/snippets/<group>/` folder into the working directory and runs `python x.py`. Learners see the same command they would type in their project folder.
+17. **"Expected output" rule.** It must equal the real stdout of one block that runs after it in the same exercise, or the combined stdout of all solution blocks.
+18. **Extra checks:** bare expressions in a script block fail (they print nothing in a script); output lines longer than 100 characters fail; runnable blocks are checked with ruff (`E4,E7,E9,E501,F,W,B,UP`, with the cross-block rules `F821,F401,E402,F811,F841` and `B905` off); each page must run in under 60 s; every generated figure must be shown on the page.
+
+## Content conventions
+
+19. **Exercise IDs:** `M24-W03` (warm-up), `M24-C07` (core), `M24-X02` (challenge). `X` marks challenge because `C` is taken by core. Checkpoint exercises use `P4-07`.
+20. **Fixed H2 names** on lessons, projects and capstones, so the audit can check structure. See `AUTHORING.md`.
