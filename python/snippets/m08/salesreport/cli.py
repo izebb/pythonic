@@ -73,7 +73,8 @@ def main(argv=None):
         parser.error(f"file not found: {args.path}")
     rows = load_sales(args.path, year=args.year)
     if not rows:
-        parser.error(f"no order lines for year {args.year}")
+        year_text = f" for year {args.year}" if args.year is not None else ""
+        parser.error(f"no order lines{year_text}")
     for line in format_report(rows, args.by, args.top, args.share):
         print(line)
     return 0

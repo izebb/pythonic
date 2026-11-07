@@ -13,9 +13,10 @@ def summarize(rows, column, low, high):
         summary[sensor] = {
             "readings": len(values),
             "missing": len(values) - len(present),
-            "mean": sum(present) / len(present),
-            "min": min(present),
-            "max": max(present),
+            # A sensor with only blank cells has no statistics: None, not a crash.
+            "mean": sum(present) / len(present) if present else None,
+            "min": min(present, default=None),
+            "max": max(present, default=None),
             "out_of_range": sum(1 for v in present if not low <= v <= high),
         }
     return summary

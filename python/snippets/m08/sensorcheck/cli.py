@@ -42,6 +42,11 @@ def build_parser():
     return parser
 
 
+def number(value, width=8):
+    """Format a statistic right-aligned; None (no data) becomes n/a."""
+    return f"{value:>{width}.2f}" if value is not None else f"{'n/a':>{width}}"
+
+
 def format_summary(summary, column, low, high):
     """Return the report lines for a summary dict."""
     lines = [
@@ -51,8 +56,8 @@ def format_summary(summary, column, low, high):
     ]
     for sensor, s in summary.items():
         lines.append(
-            f"{sensor:<7}{s['readings']:>9,}{s['missing']:>8}{s['mean']:>8.2f}"
-            f"{s['min']:>8.2f}{s['max']:>8.2f}{s['out_of_range']:>14}"
+            f"{sensor:<7}{s['readings']:>9,}{s['missing']:>8}{number(s['mean'])}"
+            f"{number(s['min'])}{number(s['max'])}{s['out_of_range']:>14}"
         )
     return lines
 
