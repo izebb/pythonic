@@ -57,3 +57,6 @@ Resume point for an interrupted run. Update after each module.
 | 32 | done, reviewed | 7 | 8 | 14 | 5 | 12 |
 | 28 | done, reviewed | 7 | 9 | 14 | 5 | 11 |
 | 29 | done, reviewed | 7 | 9 | 14 | 6 | 14 |
+- Mermaid syntax is not validated at build time (client-side render). In the final browser check, scan every page with a mermaid block for rendering errors.
+- Final QA: scan every page for citations of hidden data-generation facts (AUTHOR-ONLY paragraphs in python/DATA_DICTIONARY.md) and for model selection on test sets.
+| 33 | done, reviewed | 8 | 9 | 14 | 5 | 10 |
