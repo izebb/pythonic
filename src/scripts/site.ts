@@ -52,8 +52,27 @@ function showCached(block: HTMLElement, theme: Theme): boolean {
 	block.innerHTML = svg;
 	block.dataset.mermaidTheme = theme;
 	block.dataset.mermaidState = 'rendered';
+	keepReadable(block);
 
 	return true;
+}
+
+/** Smallest scale a diagram may shrink to (0.62 keeps 16 px labels at about 10 px). */
+const MERMAID_MIN_SCALE = 0.62;
+
+/**
+ * Mermaid scales an SVG down to fit its box, which makes labels unreadable on
+ * phones. Never shrink a diagram below MERMAID_MIN_SCALE of its natural width;
+ * a wider diagram scrolls sideways inside `pre.mermaid` instead.
+ */
+function keepReadable(block: HTMLElement): void {
+	const svg = block.querySelector<SVGSVGElement>('svg');
+
+	if (!svg) return;
+
+	const natural = Number.parseFloat(svg.style.maxWidth) || svg.viewBox.baseVal.width;
+
+	if (natural > 0) svg.style.minWidth = `${Math.round(natural * MERMAID_MIN_SCALE)}px`;
 }
 
 /** Renders every block for `theme` into the cache. Shows it if `theme` is still current. */
