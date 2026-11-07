@@ -6,8 +6,9 @@ import re
 import textwrap
 from pathlib import Path
 
-import mdxtools
 import pytest
+
+import mdxtools
 import verify_docs
 
 FENCE = "```"

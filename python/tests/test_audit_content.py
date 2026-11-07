@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import audit_content
 import mdxtools
-import pytest
 
 F = "```"
 
