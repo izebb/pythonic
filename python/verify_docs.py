@@ -296,6 +296,9 @@ def child_env() -> dict[str, str]:
             "COLUMNS": "100",
             "MLFLOW_DISABLE_AGENT_HINT": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
+            # Speed only: HistGradientBoosting, LightGBM and XGBoost give bit-identical
+            # results for any thread count; capping threads stops oversubscription.
+            "OMP_NUM_THREADS": env.get("OMP_NUM_THREADS", "2"),
         }
     )
     env.pop("PYTHONPATH", None)
