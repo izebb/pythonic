@@ -44,3 +44,4 @@ Choices made where `prompt.md` left room. Each entry gives the choice and the re
 23. **tzdata is pinned** so `zoneinfo` works on Windows, which has no system time-zone database.
 24. **Shown output comes from Python 3.13.** Where 3.12 prints something different (for example the newer "Did you mean" hints), the page says so.
 25. **Machine-specific paths are masked.** The verifier shows its temporary working folder as `/path/to/my-course`, so real tracebacks show where the learner's own path appears.
+26. **minilearn increments.** Module 18 builds `Dataset`, `StandardScaler`, a 1-feature `LinearRegression` and metrics; 19 adds `BaseEstimator`, the mixins and `KNNClassifier`; 20 adds `Pipeline` and a `Vector` with dunders; 21 adds dataclasses, enums and `train_test_split`; 22 assembles the library with patterns (factory, strategy, template method, callbacks). Each project page restates the code it needs, so every page runs alone.
