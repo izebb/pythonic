@@ -119,7 +119,12 @@ class Runner:
                 self.plotly_count += 1
                 self.fig_dir.mkdir(parents=True, exist_ok=True)
                 target = self.fig_dir / f"plotly-{self.plotly_count:02d}.html"
-                fig.write_html(target, include_plotlyjs="cdn", full_html=True)
+                fig.write_html(
+                    target,
+                    include_plotlyjs="cdn",
+                    full_html=True,
+                    div_id=f"plotly-{self.plotly_count:02d}",  # stable output
+                )
 
             BaseFigure.show = plotly_show
 
