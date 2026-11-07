@@ -47,7 +47,7 @@ def read_report(path, min_qty, max_qty):
     return rows, rejected, note
 
 
-def summarise_month(month, rows):
+def summarize_month(month, rows):
     """Return one summary row: counts, totals and the top category by revenue."""
     by_category = {}
     for row in rows:
@@ -60,6 +60,31 @@ def summarise_month(month, rows):
         "revenue": round(sum(row["revenue"] for row in rows), 2),
         "top_category": max(by_category, key=by_category.get),
     }
+
+
+def check_validation(out_dir, min_qty, max_qty):
+    """Write a small fixture with known bad rows and check that they are rejected."""
+    fixture = out_dir / "validation_fixture.csv"
+    with open(fixture, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=REQUIRED)
+        writer.writeheader()
+        good = {
+            "order_id": "T1",
+            "order_date": "2024-01-02",
+            "store_id": "TEST",
+            "product": "Test",
+            "category": "Test",
+            "quantity": 1,
+            "revenue": 9.99,
+        }
+        writer.writerow(good)
+        writer.writerow(good | {"order_id": "T2", "quantity": 0})
+        writer.writerow(good | {"order_id": "T3", "quantity": max_qty + 1})
+        writer.writerow(good | {"order_id": "T4", "revenue": -5.00})
+    rows, rejected, _ = read_report(fixture, min_qty, max_qty)
+    assert [row["order_id"] for row in rows] == ["T1"]
+    assert rejected == 3
+    return rejected, rejected + len(rows)
 
 
 def main():
@@ -79,7 +104,7 @@ def main():
         rows, rejected, note = read_report(path, min_qty, max_qty)
         rejected_total += rejected
         print(f"  {path.as_posix():26} {len(rows):3} rows  {note}")
-        months.append(summarise_month(path.stem, rows))
+        months.append(summarize_month(path.stem, rows))
         for row in rows:
             entry = categories.setdefault(row["category"], {"units": 0, "revenue": 0.0})
             entry["units"] += row["quantity"]
@@ -112,6 +137,8 @@ def main():
     print(f"Total revenue: {total:,.2f} USD")
     print(f"Best month: {best['month']} ({best['revenue']:,.2f} USD)")
     print(f"Top category: {ranked[0][0]} ({ranked[0][1]['revenue']:,.2f} USD)")
+    bad, checked = check_validation(out_dir, min_qty, max_qty)
+    print(f"Validation self-test: {bad} of {checked} fixture rows rejected")
     print(f"Wrote {summary_csv.as_posix()} and {category_json.as_posix()}")
 
     # Self-checks: the summary file must agree with the totals in memory.
