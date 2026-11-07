@@ -39,3 +39,5 @@ Choices made where `prompt.md` left room. Each entry gives the choice and the re
 
 19. **Exercise IDs:** `M24-W03` (warm-up), `M24-C07` (core), `M24-X02` (challenge). `X` marks challenge because `C` is taken by core. Checkpoint exercises use `P4-07`.
 20. **Fixed H2 names** on lessons, projects and capstones, so the audit can check structure. See `AUTHORING.md`.
+21. **American English spelling** (analyze, color, behavior) across the course, to match Python and library documentation.
+22. **"Predict the output" exercises use Acceptance criteria**, not an Expected output block above the code, so the answer stays hidden until the learner opens the solution.

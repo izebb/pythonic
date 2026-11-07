@@ -8,7 +8,7 @@ Resume point for an interrupted run. Update after each module.
 - [x] 2. Python pipeline: venv, requirements, verify_docs.py, audit_content.py, tests
 - [x] 2b. Datasets (make_data.py) and pipeline proof on a sample page
 - [x] 3. Start here pages and home page
-- [ ] 4. Module 01 (style reference)
+- [x] 4. Module 01 (style reference)
 - [ ] 5. Modules 02–44
 - [ ] 6. Part checkpoints, master cheat sheet, glossary
 - [ ] 7. Capstones
@@ -22,3 +22,4 @@ Resume point for an interrupted run. Update after each module.
 ## Open follow-ups
 
 - `start-here/get-the-data.mdx`: the "Used in modules" column was written before the modules. Check it against the finished modules.
+| 01 | done, reviewed | 6 | 8 | 12 | 5 | 11 |

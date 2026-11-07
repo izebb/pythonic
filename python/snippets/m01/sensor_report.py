@@ -1,5 +1,5 @@
 # sensor_report.py: a shift report for one temperature sensor.
-# The raw values are lines 36-41 of data/readings.txt, copied as text.
+# The raw values are lines 37-42 of data/readings.txt, copied as text.
 # Module 07 reads them from the file; here they are typed in by hand.
 
 import math

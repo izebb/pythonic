@@ -212,6 +212,7 @@ assert round(fahrenheit, 1) == 70.7
 - 1–3 hints, each in its own `<details>` with `<summary>Hint N</summary>`.
 - Each exercise section runs in a fresh namespace after the `setup` blocks. The solution must be self-contained (plus setup).
 - The `Expected output` block must equal the solution's real output. Use `**Acceptance criteria:**` with a list instead only when the output cannot be fixed text (for example a figure).
+- **"Predict the output" exercises must not reveal the answer.** Do not put an `Expected output` block before the solution. Use `**Acceptance criteria:**` instead (for example "Write your prediction line by line, then run the code. Your prediction matches the Output in the solution."). The real output appears only inside the Solution.
 - Solutions end with `assert` checks.
 - `TODO` is allowed only inside `norun` starter blocks.
 - Mix exercise types: write the code, predict the output, fix the bug, refactor, interpret a result, choose a method and justify it. Name the type in the task ("Predict the output:", "Fix the bug:").
@@ -230,6 +231,8 @@ Dense and deeper than the master cheat sheet section. Must have:
 - `## Gotchas`.
 
 ## 7. MDX rules
+
+- Spelling: American English (analyze, color, behavior).
 
 - Escape `{`, `}` and `<` in prose (`\{`, `\}`, `&lt;`) or put them in inline code. In tables too.
 - A blank line before and after every fenced block inside JSX components and `<details>`.
