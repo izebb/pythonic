@@ -53,3 +53,4 @@ Resume point for an interrupted run. Update after each module.
 | 27 | done, reviewed | 8 | 9 | 13 | 6 | 10 |
 - KaTeX is not validated by check-mdx (rehype-katex renders errors in red without failing the build). Before the gates, run a KaTeX check over all pages (see .reviews/tmp-m32/katex-check.mjs) and add it to scripts/.
 | 30 | done, reviewed | 7 | 9 | 12 | 5 | 11 |
+| 31 | done, reviewed | 7 | 8 | 12 | 6 | 11 |
