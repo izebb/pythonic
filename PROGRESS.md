@@ -25,3 +25,4 @@ Resume point for an interrupted run. Update after each module.
 | 01 | done, reviewed | 6 | 8 | 12 | 5 | 11 |
 - Module 01 project uses `title="Expected report"` (unchecked). Change it to `Expected output` now that project pages accept it.
 - Glossary: duplicate terms across modules are merged by the Glossary component (first file wins). Review duplicates at the end.
+| 03 | done, reviewed | 7 | 9 | 12 | 5 | 11 |
