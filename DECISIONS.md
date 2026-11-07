@@ -41,3 +41,4 @@ Choices made where `prompt.md` left room. Each entry gives the choice and the re
 20. **Fixed H2 names** on lessons, projects and capstones, so the audit can check structure. See `AUTHORING.md`.
 21. **American English spelling** (analyze, color, behavior) across the course, to match Python and library documentation.
 22. **"Predict the output" exercises use Acceptance criteria**, not an Expected output block above the code, so the answer stays hidden until the learner opens the solution.
+23. **tzdata is pinned** so `zoneinfo` works on Windows, which has no system time-zone database.
