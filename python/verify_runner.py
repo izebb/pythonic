@@ -335,6 +335,8 @@ def main() -> None:
     here = Path(__file__).resolve().parent
     sys.path[:] = [p for p in sys.path if p and Path(p).resolve() != here]
     sys.path.insert(0, str(Path.cwd()))
+    # inline blocks behave like a script run as `python main.py` (no arguments)
+    sys.argv = ["main.py"]
     Runner(job, results).run()
 
 

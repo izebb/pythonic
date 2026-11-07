@@ -582,3 +582,20 @@ def test_syntax_error_can_be_taught_with_raises(run_page) -> None:
         lint=True,
     )
     assert result.ok, result.failures
+
+
+def test_inline_blocks_see_script_like_argv(run_page) -> None:
+    result = run_page(
+        """
+        ~~~python
+        import sys
+
+        print(sys.argv)
+        ~~~
+
+        ~~~text title="Output"
+        ['main.py']
+        ~~~
+        """
+    )
+    assert result.ok, result.failures
