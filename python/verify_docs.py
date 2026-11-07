@@ -574,6 +574,7 @@ def verify_page(
                 [sys.executable, str(RUNNER), str(job_file), str(results_file)],
                 cwd=workdir,
                 env=child_env(),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=max_seconds * 3,

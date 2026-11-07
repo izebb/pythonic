@@ -235,6 +235,7 @@ class Runner:
                 executable="/bin/bash" if shell else None,
                 cwd=self.workdir,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=block.get("timeout", 120),
