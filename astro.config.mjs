@@ -108,13 +108,28 @@ function buildSidebar() {
 
 	if (capstoneItems.length) sidebar.push({ label: capstones.title, items: capstoneItems });
 
-	if (dirHasPages('cheatsheet')) {
-		sidebar.push({
-			label: 'Cheat sheet',
-			collapsed: true,
-			items: [{ autogenerate: { directory: 'cheatsheet', collapsed: true } }],
-		});
-	}
+	const cheatGroups = [
+		['python', 'Python'],
+		['oop', 'OOP'],
+		['data', 'Data'],
+		['ml', 'Machine learning'],
+		['decisions', 'Decision guides'],
+	];
+
+	const cheatItems = [
+		...link('Overview', 'cheatsheet'),
+		...cheatGroups
+			.filter(([dir]) => dirHasPages(`cheatsheet/${dir}`))
+			.map(([dir, label]) => ({
+				label,
+				collapsed: true,
+				items: [{ autogenerate: { directory: `cheatsheet/${dir}` } }],
+			})),
+		...link('ML workflow', 'cheatsheet/ml-workflow'),
+		...link('Printable all-in-one', 'cheatsheet/printable'),
+	];
+
+	if (cheatItems.length) sidebar.push({ label: 'Cheat sheet', collapsed: true, items: cheatItems });
 
 	sidebar.push(...link('Glossary', 'glossary'));
 
