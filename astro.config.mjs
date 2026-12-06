@@ -111,7 +111,9 @@ function buildSidebar() {
 	const cheatGroups = [
 		['python', 'Python'],
 		['oop', 'OOP'],
+		['dsa', 'Algorithms & data structures'],
 		['data', 'Data'],
+		['math', 'Math & statistics'],
 		['ml', 'Machine learning'],
 		['decisions', 'Decision guides'],
 	];
