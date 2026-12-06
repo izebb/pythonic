@@ -1,0 +1,1568 @@
+---
+title: "52. Post-training, LoRA, alignment and quantization"
+description: Turn a raw pre-trained GPT into a helpful, compact assistant from scratch in PyTorch using prompt-masked SFT, LoRA adapters with weight merging, Bradley-Terry reward modeling, DPO alignment, and INT8/INT4 group-wise quantization.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+In [Module 51](/llms/51-building-and-training-gpt/), you built and pre-trained a GPT language model to predict the next token. That base model knows grammar and domain patterns, yet if you ask it *"Classify the sentiment of this review"*, it may simply continue writing more questions instead of answering. Turning a raw next-token predictor into a reliable, affordable assistant requires **post-training** and compression.
+
+In this module you will build the entire post-training and quantization stack from scratch in Python and PyTorch—with zero external LLM frameworks—and see exactly how each class maps to production tools like Hugging Face `peft`, `trl`, `bitsandbytes`, and `vLLM`.
+
+## What you will learn
+
+- Format instruction conversations with a chat template and apply **prompt loss masking** (`ignore_index=-100`) during **Supervised Fine-Tuning (SFT)**.
+- Implement **LoRA (Low-Rank Adaptation)** from scratch (`LoRALinear`), freeze base weights, sweep rank $r$ against parameter efficiency, and merge adapters permanently with zero extra inference FLOPs.
+- Train a pairwise **Bradley–Terry reward model** on chosen-versus-rejected responses and understand why reward models alone risk **reward hacking**.
+- Derive and implement **DPO (Direct Preference Optimization)** from scratch against a frozen **reference model**, and contrast RLHF (PPO), DPO and **GRPO**.
+- Implement symmetric **absmax**, **asymmetric** and **4-bit group-wise weight quantization**, measure dequantization error, understand **QLoRA**, and budget VRAM for 7B-parameter inference.
+- Map every from-scratch component directly to production Hugging Face and serving libraries.
+
+## Prerequisites
+
+- [32. Math for ML](/machine-learning/32-math-for-ml/): matrix multiplication, rank, logarithms and gradients.
+- [42. Deep learning with PyTorch](/machine-learning/42-deep-learning-pytorch/): `nn.Module`, `nn.Linear`, `cross_entropy`, `AdamW` and training loops.
+- [46. Linear algebra in depth](/foundations-deep-dive/46-linear-algebra-in-depth/): low-rank matrix factorizations and matrix norms.
+- [48. Probability, Bayesian statistics and information theory](/foundations-deep-dive/48-probability-bayesian-and-info-theory/): log-probabilities, cross-entropy and KL divergence.
+- [50. Tokenization, embeddings and attention](/llms/50-tokenization-and-attention/) and [51. Building and training a GPT model](/llms/51-building-and-training-gpt/): causal self-attention and autoregressive language modeling.
+- The course datasets in `data/`: [Get the data](/start-here/get-the-data/).
+
+## Concepts
+
+All code blocks on this page share one session. Start by importing the libraries, pinning PyTorch to one CPU thread and fixing the random seed so every run is deterministic and fast:
+
+```python
+import copy
+import html
+import math
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.random.seed(42)
+
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 3)
+print(f"torch {torch.__version__.split('+')[0]} | numpy {np.__version__}")
+```
+
+```text title="Output"
+torch 2.15.0 | numpy 2.5.4
+```
+
+### Why pre-trained LLMs need post-training and prompt loss masking
+
+Suppose you pre-trained a GPT model on millions of product pages and customer reviews. Now you want it to answer structured user prompts formatted with a **chat template**—a standardized sequence of role markers like `<USER> ... <ASST> ... <EOS>`. **Post-training** is the set of stages applied after pre-training, starting with **Supervised Fine-Tuning (SFT)**, where you fine-tune the model with cross-entropy loss on curated `(prompt, response)` pairs.
+
+<Aside type="tip" title="Pause and predict">
+Before reading further, ask yourself: if you concatenate a 40-token customer prompt with a 4-token assistant label (`positive | high`) and compute standard next-token cross-entropy across all 44 tokens, where will roughly 90% of the gradient go? What happens to accuracy on the actual answer?
+</Aside>
+
+Think of **prompt loss masking** like grading an exam. The printed question sheet contains 40 words written by the teacher; the student writes a 4-word answer in the box. If you grade the student on memorizing and reproducing the teacher's printed question, the student wastes almost all of its capacity memorizing prompt boilerplate instead of learning how to answer.
+
+In PyTorch, `F.cross_entropy(..., ignore_index=-100)` silently skips any position whose target label is `-100`. You still feed the full prompt through the causal Transformer so the assistant tokens can attend to every prompt token—you simply mask out the prompt targets (and any padding tokens) from the loss:
+
+```mermaid
+flowchart LR
+    P1["t0: &lt;USER&gt; (target: -100)"] --> P2["t1: Great (target: -100)"]
+    P2 --> P3["t2: tent (target: -100)"]
+    P3 --> P4["t3: &lt;ASST&gt; (target: positive)"]
+    P4 --> A1["t4: positive (target: &lt;EOS&gt;)"]
+    A1 --> A2["t5: &lt;EOS&gt; (target: -100)"]
+    style P1 fill:#e5e7eb,stroke:#6b7280
+    style P2 fill:#e5e7eb,stroke:#6b7280
+    style P3 fill:#e5e7eb,stroke:#6b7280
+    style P4 fill:#dbeafe,stroke:#2563eb
+    style A1 fill:#dbeafe,stroke:#2563eb
+    style A2 fill:#e5e7eb,stroke:#6b7280
+```
+
+Notice the one-token shift in autoregressive next-token prediction: the token at position `t3` (`<ASST>`) is the first position that predicts an assistant token (`positive`), so its target is active while `t0..t2` carry `-100`. Verify this exact behavior in PyTorch:
+
+```python
+torch.manual_seed(42)
+logits = torch.randn(1, 6, 10)  # batch=1, seq_len=6, vocab=10
+unmasked_targets = torch.tensor([[1, 2, 3, 4, 5, 0]])
+masked_targets = torch.tensor([[-100, -100, -100, 4, 5, -100]])
+
+loss_all = F.cross_entropy(logits.view(-1, 10), unmasked_targets.view(-1))
+loss_masked = F.cross_entropy(
+    logits.view(-1, 10), masked_targets.view(-1), ignore_index=-100
+)
+loss_manual = F.cross_entropy(logits[0, 3:5], torch.tensor([4, 5]))
+
+print(f"Unmasked loss (all 6 tokens):    {loss_all.item():.4f}")
+print(f"Masked loss (2 answer tokens):   {loss_masked.item():.4f}")
+print(f"Manual slice match:              {torch.allclose(loss_masked, loss_manual)}")
+```
+
+```text title="Output"
+Unmasked loss (all 6 tokens):    2.1551
+Masked loss (2 answer tokens):   2.7826
+Manual slice match:              True
+```
+
+### Low-Rank Adaptation (LoRA): transparent overlays for frozen weights
+
+Full fine-tuning updates every weight in a model. For a 7-billion-parameter model in FP32 with AdamW (weights + gradients + two optimizer moment states = 16 bytes per parameter), full fine-tuning demands more than 112 GB of GPU memory before activations even enter the picture. **Parameter-Efficient Fine-Tuning (PEFT)** freezes the vast pre-trained model and trains only a tiny fraction of new parameters.
+
+<Aside type="tip" title="Pause and predict">
+Suppose a linear layer has weight matrix $W_0 \in \mathbb{R}^{1024 \times 1024}$ (about 1.05 million weights). If task adaptation mostly shifts weights inside a low-dimensional subspace of rank $r = 8$, how could you represent $\Delta W$ with two skinny matrices instead of a full $1024 \times 1024$ matrix—and how should you initialize those two matrices so that at training step 0 the model behaves identically to the pre-trained model?
+</Aside>
+
+Picture **LoRA (Low-Rank Adaptation)** as clipping a thin, transparent acetate overlay sheet onto a heavy, frozen hardcover encyclopedia. You never scribble in ink on the original encyclopedia pages ($W_0$ stays frozen with `requires_grad = False`). Instead, you write small low-rank corrections on the overlay sheet:
+
+$$
+h = W_0 x + \frac{\alpha}{r} B (A x), \qquad A \in \mathbb{R}^{r \times d_{\text{in}}}, \; B \in \mathbb{R}^{d_{\text{out}} \times r}
+$$
+
+Here $r$ is the **LoRA rank** ($r \ll \min(d_{\text{in}}, d_{\text{out}})$) and $\alpha$ is a scaling constant so tuning $r$ does not force you to re-tune the learning rate. Crucially:
+
+- $A$ is initialized with small random values (Kaiming/Gaussian), while **$B$ is initialized to all zeros**. At step 0, $\Delta W = \frac{\alpha}{r} B A = 0$, so the adapted model starts as an exact identity copy of the pre-trained checkpoint without destroying pre-trained knowledge.
+- Parameter count drops from $d_{\text{out}} d_{\text{in}}$ to $r(d_{\text{in}} + d_{\text{out}})$. For a $1024 \times 1024$ layer with $r = 8$, that is $16{,}384$ trainable weights instead of $1{,}048{,}576$ (**1.56%**).
+- Once training finishes, you perform **LoRA weight merging**: fold the overlay permanently into the printed page via $W_{\text{merged}} = W_0 + \frac{\alpha}{r} B A$. Inference then runs a single standard matrix multiply with **zero extra latency or FLOPs**.
+
+```mermaid
+flowchart LR
+    X["Input x"] --> W["Frozen Base W0 (d_out x d_in)"]
+    X --> A["Trainable A (r x d_in)"]
+    A --> B["Trainable B (d_out x r, zero-init)"]
+    B --> S["Scale by alpha / r"]
+    W --> ADD["Add (+)"]
+    S --> ADD
+    ADD --> Y["Output h"]
+    ADD -. "Deploy: merge()" .-> M["Single W_merged = W0 + (alpha/r) * B @ A"]
+    style W fill:#f3f4f6,stroke:#6b7280
+    style A fill:#dbeafe,stroke:#2563eb
+    style B fill:#dbeafe,stroke:#2563eb
+    style M fill:#dcfce7,stroke:#16a34a
+```
+
+Let us implement `LoRALinear` from scratch in PyTorch and verify three properties immediately: exact identity at step 0, dramatic parameter reduction, and bit-accurate output equality after merging:
+
+```python
+class LoRALinear(nn.Module):
+    """Drop-in replacement for nn.Linear with a trainable low-rank bypass."""
+
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.r = r
+        self.scale = alpha / r
+        in_f, out_f = base.in_features, base.out_features
+        self.lora_a = nn.Parameter(torch.empty(r, in_f))
+        self.lora_b = nn.Parameter(torch.zeros(out_f, r))
+        nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_out = self.base(x)
+        lora_out = F.linear(F.linear(x, self.lora_a), self.lora_b)
+        return base_out + self.scale * lora_out
+
+    @torch.no_grad()
+    def merge(self) -> nn.Linear:
+        """Fold the LoRA update into a standalone nn.Linear."""
+        merged = nn.Linear(
+            self.base.in_features,
+            self.base.out_features,
+            bias=self.base.bias is not None,
+        )
+        delta_w = self.scale * (self.lora_b @ self.lora_a)
+        merged.weight.copy_(self.base.weight + delta_w)
+        if self.base.bias is not None:
+            merged.bias.copy_(self.base.bias)
+        return merged
+
+
+torch.manual_seed(42)
+base_layer = nn.Linear(64, 64)
+lora_layer = LoRALinear(copy.deepcopy(base_layer), r=4, alpha=8.0)
+x_demo = torch.randn(2, 64)
+
+diff_step0 = (lora_layer(x_demo) - base_layer(x_demo)).abs().max().item()
+with torch.no_grad():
+    lora_layer.lora_b.normal_(std=0.05)  # simulate trained adapter
+merged_layer = lora_layer.merge()
+diff_merged = (lora_layer(x_demo) - merged_layer(x_demo)).abs().max().item()
+
+base_params = sum(p.numel() for p in base_layer.parameters())
+trainable = sum(p.numel() for p in lora_layer.parameters() if p.requires_grad)
+pct = 100 * trainable / base_params
+print(f"Step-0 max diff vs base:   {diff_step0:.2e}")
+print(f"Merged max diff vs LoRA:   {diff_merged:.2e}")
+print(f"Trainable / base params:   {trainable} / {base_params} ({pct:.1f}%)")
+```
+
+```text title="Output"
+Step-0 max diff vs base:   0.00e+00
+Merged max diff vs LoRA:   2.38e-07
+Trainable / base params:   512 / 4160 (12.3%)
+```
+
+### Alignment and preference optimization: Bradley–Terry, RLHF, DPO and GRPO
+
+SFT teaches an LLM the right *format* and *style*, yet cross-entropy treats every incorrect token equally. Two answers can both be grammatically valid English while one is accurate, grounded and concise ($y_w$, the **chosen** response) and the other fabricates product features or contradicts the rating ($y_l$, the **rejected** response). Alignment trains the model to prefer $y_w$ over $y_l$.
+
+<Aside type="tip" title="Pause and predict">
+Suppose you have a scalar scorer $r(x, y)$ that grades any response $y$ to prompt $x$. If you blindly push a language model to maximize $r(x, y)$ with no leash, what degenerate behavior will the model eventually discover?
+</Aside>
+
+Without a leash, the policy discovers **reward hacking**: bizarre repetitive phrases or sycophantic templates that score high on an imperfect scorer while ruining real quality. Classical **RLHF (Reinforcement Learning from Human Feedback)** solves alignment in two stages:
+
+1. **Train a reward model** $r_\phi(x, y)$ using the **Bradley–Terry model** of pairwise preferences. Given human comparisons $(x, y_w \succ y_l)$, the probability that $y_w$ beats $y_l$ is modeled as $\sigma(r_\phi(x, y_w) - r_\phi(x, y_l))$, giving the negative log-likelihood loss:
+
+$$
+\mathcal{L}_{\text{RM}}(\phi) = -\mathbb{E}_{(x, y_w, y_l)}\!\left[\log \sigma\!\bigl(r_\phi(x, y_w) - r_\phi(x, y_l)\bigr)\right]
+$$
+
+2. **Optimize the policy with a KL leash** (typically using PPO): maximize expected reward minus a penalty $\beta \, D_{\text{KL}}(\pi_\theta \Vert \pi_{\text{ref}})$ against a frozen **reference model** $\pi_{\text{ref}}$ (a copy of the SFT model):
+
+$$
+\max_{\pi_\theta} \; \mathbb{E}_{x, y \sim \pi_\theta}\!\bigl[r_\phi(x, y)\bigr] - \beta \, D_{\text{KL}}\bigl(\pi_\theta(\cdot \mid x) \Vert \pi_{\text{ref}}(\cdot \mid x)\bigr)
+$$
+
+**DPO (Direct Preference Optimization)** makes a remarkable mathematical leap. Think of DPO as nudging a magnetic compass needle toward chosen answers while tethered by a $\beta$-elastic bungee cord to the frozen reference model. Because the KL-regularized RLHF objective has a closed-form optimal policy $\pi^*(y \mid x) = \frac{1}{Z(x)} \pi_{\text{ref}}(y \mid x) \exp\bigl(\frac{1}{\beta} r(x, y)\bigr)$, we can solve for the *implicit reward*:
+
+$$
+r^*(x, y) = \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x)
+$$
+
+When you substitute $r^*(x, y_w) - r^*(x, y_l)$ into the Bradley–Terry loss, the intractable partition function $\beta \log Z(x)$ cancels out completely! You are left with a clean supervised classification loss directly on the policy $\pi_\theta$—**no separate reward model and no RL critic needed**:
+
+$$
+\mathcal{L}_{\text{DPO}}(\theta) = -\log \sigma\!\left(\beta \left[\log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}\right]\right)
+$$
+
+```mermaid
+flowchart TD
+    PAIR["Preference pair (x, y_w, y_l)"] --> POL["Trainable Policy pi_theta"]
+    PAIR --> REF["Frozen Reference pi_ref"]
+    POL --> LPW["log pi_theta(y_w | x)"]
+    POL --> LPL["log pi_theta(y_l | x)"]
+    REF --> LRW["log pi_ref(y_w | x)"]
+    REF --> LRL["log pi_ref(y_l | x)"]
+    LPW --> RW["r_w = beta * (log pi_theta_w - log pi_ref_w)"]
+    LRW --> RW
+    LPL --> RL["r_l = beta * (log pi_theta_l - log pi_ref_l)"]
+    LRL --> RL
+    RW --> DIFF["Margin: r_w - r_l"]
+    RL --> DIFF
+    DIFF --> LOSS["DPO Loss = -log sigmoid(r_w - r_l)"]
+    style POL fill:#dbeafe,stroke:#2563eb
+    style REF fill:#f3f4f6,stroke:#6b7280
+    style LOSS fill:#fef3c7,stroke:#d97706
+```
+
+Look how concise `dpo_loss` is in PyTorch—just six lines of tensor math:
+
+```python
+def dpo_loss(
+    policy_chosen_logps: torch.Tensor,
+    policy_rejected_logps: torch.Tensor,
+    ref_chosen_logps: torch.Tensor,
+    ref_rejected_logps: torch.Tensor,
+    beta: float = 0.1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute DPO loss, implicit reward margin, and preference win rate."""
+    chosen_rewards = beta * (policy_chosen_logps - ref_chosen_logps)
+    rejected_rewards = beta * (policy_rejected_logps - ref_rejected_logps)
+    margin = chosen_rewards - rejected_rewards
+    loss = -F.logsigmoid(margin).mean()
+    win_rate = (margin > 0).float().mean()
+    return loss, margin.mean(), win_rate
+
+
+# At step 0 (policy == reference), margin is 0 and loss is ln(2) = 0.6931
+ref_w = torch.tensor([-4.0, -5.0, -3.5])
+ref_l = torch.tensor([-4.5, -4.8, -3.8])
+loss0, m0, wr0 = dpo_loss(ref_w, ref_l, ref_w, ref_l, beta=0.2)
+# After training, policy raises chosen log-prob and lowers rejected log-prob
+loss1, m1, wr1 = dpo_loss(ref_w + 1.5, ref_l - 1.5, ref_w, ref_l, beta=0.2)
+ln2 = math.log(2)
+print(f"Step 0  -> loss={loss0.item():.4f} (ln 2={ln2:.4f}), margin={m0.item():.3f}")
+print(
+    f"Aligned -> loss={loss1.item():.4f},"
+    f" margin={m1.item():.3f}, win_rate={wr1.item():.2f}"
+)
+```
+
+```text title="Output"
+Step 0  -> loss=0.6931 (ln 2=0.6931), margin=0.000
+Aligned -> loss=0.4375, margin=0.600, win_rate=1.00
+```
+
+How do the three major alignment families compare in practice? **GRPO (Group Relative Policy Optimization)**—popularized for reasoning models—samples a group of $G$ completions for each prompt, grades them with a verifiable reward (like unit tests or math answers), and normalizes rewards within the group ($\hat{A}_i = (r_i - \bar{r}) / \sigma_r$) instead of training a separate value/critic network:
+
+| Method | Separate reward model? | Separate critic network? | Data mode | Memory footprint | Best fit |
+|---|---|---|---|---|---|
+| **RLHF (PPO)** | Yes | Yes (value head) | Online rollouts | Highest (4 models) | Open-ended chat with a strong learned RM |
+| **DPO** | No | No | Offline pairs | Medium (2 models, or 1 + LoRA) | Static human/AI preference datasets |
+| **GRPO** | Optional (verifiers) | No (group baseline) | Online group rollouts | Medium-High (2 models) | Verifiable math, code and structured tasks |
+
+### Weight quantization: INT8, 4-bit group-wise scaling and QLoRA
+
+Once your model is aligned, you still face the inference memory wall. Storing 7 billion weights in 32-bit floating point (`FP32`, 4 bytes each) takes **28 GB**—more than a consumer 16 GB or 24 GB GPU can hold even before the KV-cache. **Weight quantization** shrinks each weight from 32 or 16 bits down to 8-bit (`INT8`) or 4-bit (`INT4`) integers.
+
+Think of quantization like snapping smooth, studio-mastered audio waveforms onto clean stair-step volume levels so the entire recording studio fits into pocket memory.
+
+<Aside type="tip" title="Pause and predict">
+Suppose a row of 1,024 weights mostly lives in $[-0.2, 0.2]$, except for **one** outlier weight equal to $4.0$. If you quantize the whole row symmetrically to 4-bit signed integers ($\{-7, \dots, +7\}$) using a single scale factor $s = 4.0 / 7 \approx 0.57$, what integer do almost all 1,023 normal weights round to? How could splitting the row into small groups fix this?
+</Aside>
+
+Almost every normal weight falls inside $[-0.2, 0.2]$, which divided by $0.57$ rounds straight to `0`—wiping out the layer! That single outlier reveals why quantization design revolves around three core ideas:
+
+1. **Symmetric absmax quantization** (INT8 $q_{\max}=127$, INT4 $q_{\max}=7$) maps $0.0$ strictly to integer `0` using one scale $s = \frac{\max \vert W \vert}{q_{\max}}$:
+   $$
+   q = \operatorname{clip}\!\left(\operatorname{round}\!\left(\frac{W}{s}\right), -q_{\max}, q_{\max}\right), \qquad \hat{W} = s \cdot q
+   $$
+2. **Asymmetric quantization** fits a lopsided range $[w_{\min}, w_{\max}]$ onto $[0, 2^b - 1]$ using both a scale $s = \frac{w_{\max} - w_{\min}}{2^b - 1}$ and an integer zero-point $z = \operatorname{round}(-w_{\min} / s)$:
+   $$
+   q = \operatorname{clip}\!\left(\operatorname{round}\!\left(\frac{W}{s}\right) + z,\; 0,\; 2^b - 1\right), \qquad \hat{W} = s \cdot (q - z)
+   $$
+3. **Group-wise quantization** slices every weight tensor into small contiguous blocks of size $g$ (typically $g = 32, 64,$ or $128$) and gives each block its own scale factor—like giving each short bar of music its own volume knob so one loud crash does not silence the rest of the song. Storing one FP16 (16-bit) scale per group of $g$ weights costs only $16 / g$ extra bits per weight: for INT4 with $g = 32$, effective storage is $4 + 16/32 = 4.5$ bits/weight (an **89% reduction** vs. FP32!).
+
+**QLoRA** combines LoRA with 4-bit quantization during fine-tuning: store the frozen base weights $W_0$ in 4-bit NormalFloat (`NF4`, whose quantization bins match the quantiles of a standard normal distribution), dequantize blocks on the fly into BF16/FP16 during each matrix multiply, and train full-precision LoRA adapters $A, B$ on top. That lets you fine-tune a 7B model on a single 16 GB GPU.
+
+Test symmetric INT8, asymmetric INT8, per-tensor INT4 and group-wise INT4 on a normal weight vector containing one $4.0$ outlier:
+
+```python
+def quantize_symmetric(
+    w: torch.Tensor, bits: int = 8
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric absmax quantization returning (int_codes, scale)."""
+    qmax = (1 << (bits - 1)) - 1
+    scale = w.abs().amax().clamp(min=1e-8) / qmax
+    q = torch.clamp(torch.round(w / scale), -qmax, qmax).to(torch.int8)
+    return q, scale
+
+
+def quantize_asymmetric(
+    w: torch.Tensor, bits: int = 8
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Asymmetric min-max quantization returning (uint_codes, scale, zero_point)."""
+    qmax = (1 << bits) - 1
+    w_min, w_max = w.amin(), w.amax()
+    scale = (w_max - w_min).clamp(min=1e-8) / qmax
+    zero_point = torch.clamp(torch.round(-w_min / scale), 0, qmax)
+    q = torch.clamp(torch.round(w / scale) + zero_point, 0, qmax)
+    return q.to(torch.uint8), scale, zero_point
+
+
+def quantize_groupwise(
+    w: torch.Tensor, bits: int = 4, group_size: int = 32
+) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...], int]:
+    """Symmetric group-wise quantization with per-group absmax scales."""
+    orig_shape = tuple(w.shape)
+    flat = w.reshape(-1)
+    pad = (-flat.numel()) % group_size
+    if pad:
+        flat = F.pad(flat, (0, pad))
+    groups = flat.view(-1, group_size)
+    qmax = (1 << (bits - 1)) - 1
+    scales = groups.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / qmax
+    q = torch.clamp(torch.round(groups / scales), -qmax, qmax).to(torch.int8)
+    return q, scales, orig_shape, pad
+
+
+def dequantize_groupwise(
+    q: torch.Tensor, scales: torch.Tensor, orig_shape: tuple[int, ...], pad: int
+) -> torch.Tensor:
+    """Reconstruct FP32 weights from group-wise codes and scales."""
+    rec = (q.float() * scales).reshape(-1)
+    if pad:
+        rec = rec[:-pad]
+    return rec.view(orig_shape)
+
+
+torch.manual_seed(42)
+w_outlier = torch.randn(1024) * 0.1
+w_outlier[0] = 4.0  # single extreme outlier
+
+q8, s8 = quantize_symmetric(w_outlier, bits=8)
+q8a, s8a, zp8a = quantize_asymmetric(w_outlier, bits=8)
+q4, s4 = quantize_symmetric(w_outlier, bits=4)
+q4g, s4g, sh4g, p4g = quantize_groupwise(w_outlier, bits=4, group_size=32)
+
+mse_i8 = F.mse_loss(q8.float() * s8, w_outlier).item()
+mse_a8 = F.mse_loss((q8a.float() - zp8a) * s8a, w_outlier).item()
+mse_i4 = F.mse_loss(q4.float() * s4, w_outlier).item()
+mse_g4 = F.mse_loss(dequantize_groupwise(q4g, s4g, sh4g, p4g), w_outlier).item()
+zeros_i4 = (q4 == 0).float().mean().item()
+
+print(f"Per-tensor INT8 sym  MSE: {mse_i8:.6f}")
+print(f"Per-tensor INT8 asym MSE: {mse_a8:.6f}")
+print(
+    f"Per-tensor INT4 sym  MSE: {mse_i4:.6f}"
+    f"  (fraction zeroed: {100 * zeros_i4:.1f}%)"
+)
+print(f"Group-wise INT4 g=32 MSE: {mse_g4:.6f}")
+```
+
+```text title="Output"
+Per-tensor INT8 sym  MSE: 0.000083
+Per-tensor INT8 asym MSE: 0.000025
+Per-tensor INT4 sym  MSE: 0.010006  (fraction zeroed: 99.6%)
+Group-wise INT4 g=32 MSE: 0.000426
+```
+
+Look at that collapse: per-tensor INT4 zeros out almost the entire tensor because of a single `4.0` outlier, whereas group-wise INT4 (`g=32`) isolates that outlier inside one 32-weight group and slashes MSE by more than an order of magnitude.
+
+### From scratch to production: library mapping
+
+Every abstraction you build in this module corresponds one-to-one with battle-tested open-source libraries:
+
+| From-scratch component (Module 52) | Production library | Exact API / class |
+|---|---|---|
+| Chat template + `-100` prompt masking | `transformers` + `trl` | `tokenizer.apply_chat_template(...)`, `SFTTrainer` (`completion_only_loss=True`) |
+| `LoRALinear(base, r, alpha)` | `peft` | `LoraConfig(r=8, lora_alpha=16, target_modules=...)`, `get_peft_model(...)` |
+| `lora_layer.merge()` | `peft` | `model.merge_and_unload()` |
+| `SequenceRewardModel` + Bradley–Terry loss | `trl` | `RewardTrainer`, `AutoModelForSequenceClassification(num_labels=1)` |
+| `dpo_loss(pi_w, pi_l, ref_w, ref_l, beta)` | `trl` | `DPOTrainer`, `DPOConfig(beta=0.1)` |
+| `quantize_groupwise(..., bits=4)` / QLoRA | `bitsandbytes` | `BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4")` |
+| Serving merged INT8 / INT4 + KV-cache | `vLLM` / `llama.cpp` | `vllm serve --quantization awq`, GGUF `Q4_K_M` / `Q8_0` |
+
+## Worked examples
+
+All seven worked examples use the course product catalog (`data/products.csv`) and customer reviews (`data/reviews.csv`) so you can inspect real text, real training curves and real quantization errors on CPU.
+
+### Example 1 — Build a prompt-masked SFT dataset from product reviews
+
+**Goal:** Convert `data/reviews.csv` joined with `data/products.csv` into instruction-formatted prompt-response pairs with `-100` labels on all prompt and padding tokens.
+
+#### Step 1 — Load and clean reviews joined with product categories
+
+Read `data/reviews.csv` (keeping empty titles as `""`) and join `unit_price` from `data/products.csv`, unescaping HTML entities (`&amp;`, `&#39;`) and keeping clear positive (`rating >= 4`) and negative (`rating <= 2`) reviews.
+
+```python
+reviews_raw = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products_df = pd.read_csv("data/products.csv")
+df = reviews_raw.merge(
+    products_df[["product_id", "unit_price"]], on="product_id", how="left"
+)
+df = df[df["sentiment"].isin(["positive", "negative"])].copy()
+df["clean_text"] = df["text"].map(
+    lambda s: re.sub(r"\s+", " ", html.unescape(s)).strip().lower()
+)
+df["price_tier"] = np.where(df["unit_price"] >= 100.0, "premium", "budget")
+
+print(f"Usable labeled reviews: {len(df)}")
+print(df["sentiment"].value_counts().to_dict())
+```
+
+```text title="Output"
+Usable labeled reviews: 2662
+{'positive': 2066, 'negative': 596}
+```
+
+Cleaning whitespace and HTML entities prevents stray tokens like `amp` from cluttering the vocabulary.
+
+#### Step 2 — Build a compact word tokenizer and chat template
+
+Create a deterministic word-level tokenizer with explicit role markers (`<USER>`, `<ASST>`, `<EOS>`) and build balanced train/validation SFT examples where the assistant outputs the structured target `sentiment <pos/neg> category <cat>`.
+
+```python
+SPECIAL_TOKENS = ["<PAD>", "<UNK>", "<USER>", "<ASST>", "<EOS>"]
+
+
+def tokenize_words(text: str) -> list[str]:
+    return re.findall(r"<[A-Z]+>|[a-z0-9']+", text)
+
+
+def make_sft_pair(row: pd.Series) -> tuple[str, str]:
+    prod = row["product"].lower()
+    prompt = f"<USER> product {prod} review {row['clean_text']} <ASST>"
+    response = f"sentiment {row['sentiment']} category {row['category'].lower()} <EOS>"
+    return prompt, response
+
+
+# Balanced subsample: 400 train (200 pos + 200 neg), 120 val (60 pos + 60 neg)
+pos_df = df[df["sentiment"] == "positive"].sample(260, random_state=42)
+neg_df = df[df["sentiment"] == "negative"].sample(260, random_state=42)
+train_df = (
+    pd.concat([pos_df.iloc[:200], neg_df.iloc[:200]])
+    .sample(frac=1.0, random_state=42)
+    .reset_index(drop=True)
+)
+val_df = (
+    pd.concat([pos_df.iloc[200:], neg_df.iloc[200:]])
+    .sample(frac=1.0, random_state=42)
+    .reset_index(drop=True)
+)
+
+train_pairs = [make_sft_pair(row) for _, row in train_df.iterrows()]
+val_pairs = [make_sft_pair(row) for _, row in val_df.iterrows()]
+
+# Build vocabulary from training pairs
+word_counts: dict[str, int] = {}
+for p_txt, r_txt in train_pairs:
+    for tok in tokenize_words(p_txt) + tokenize_words(r_txt):
+        if tok not in SPECIAL_TOKENS:
+            word_counts[tok] = word_counts.get(tok, 0) + 1
+
+vocab_words = sorted(w for w, c in word_counts.items() if c >= 2)
+itos = SPECIAL_TOKENS + vocab_words
+stoi = {tok: i for i, tok in enumerate(itos)}
+PAD_ID, UNK_ID = stoi["<PAD>"], stoi["<UNK>"]
+POS_ID, NEG_ID = stoi["positive"], stoi["negative"]
+
+print(
+    f"Vocab size: {len(itos)} | Train pairs: {len(train_pairs)}"
+    f" | Val pairs: {len(val_pairs)}"
+)
+print(f"Sample prompt:   {train_pairs[0][0][:72]}...")
+print(f"Sample response: {train_pairs[0][1]}")
+```
+
+```text title="Output"
+Vocab size: 430 | Train pairs: 400 | Val pairs: 120
+Sample prompt:   <USER> product wireless earbuds review not easy to use at all. very disa...
+Sample response: sentiment negative category electronics <EOS>
+```
+
+Balancing positive and negative reviews ensures our compact model cannot cheat by always predicting the majority class (`positive`).
+
+#### Step 3 — Encode tensors with prompt loss masking (`-100`)
+
+Shift inputs and targets by one position (`inputs = seq[:-1]`, `targets = seq[1:]`), setting every target before the first assistant token—and every padding target—to `-100`.
+
+```python
+MAX_LEN = 36
+
+
+def encode_sft_batch(
+    pairs: list[tuple[str, str]], max_len: int = MAX_LEN, mask_prompt: bool = True
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return (input_ids, target_ids, sentiment_pos) for causal LM SFT."""
+    x_rows, y_rows, sent_pos = [], [], []
+    for p_txt, r_txt in pairs:
+        p_ids = [stoi.get(t, UNK_ID) for t in tokenize_words(p_txt)]
+        r_ids = [stoi.get(t, UNK_ID) for t in tokenize_words(r_txt)]
+        # Keep response intact by trimming the prompt tail if needed
+        keep_p = max_len + 1 - len(r_ids)
+        if len(p_ids) > keep_p:
+            p_ids = p_ids[: keep_p - 1] + [stoi["<ASST>"]]
+        full = p_ids + r_ids
+        inp = full[:-1]
+        tgt = full[1:].copy()
+        if mask_prompt:
+            for i in range(len(p_ids) - 1):
+                tgt[i] = -100
+        # Position whose target is the sentiment word ('positive' or 'negative')
+        # r_ids = ['sentiment', <pos/neg>, 'category', <cat>, '<EOS>']
+        sent_idx = len(p_ids)
+        pad_len = max_len - len(inp)
+        inp = inp + [PAD_ID] * pad_len
+        tgt = tgt + [-100] * pad_len
+        x_rows.append(inp)
+        y_rows.append(tgt)
+        sent_pos.append(sent_idx)
+    return (
+        torch.tensor(x_rows, dtype=torch.long),
+        torch.tensor(y_rows, dtype=torch.long),
+        torch.tensor(sent_pos, dtype=torch.long),
+    )
+
+
+x_tr, y_tr_masked, pos_tr = encode_sft_batch(train_pairs, mask_prompt=True)
+_, y_tr_unmasked, _ = encode_sft_batch(train_pairs, mask_prompt=False)
+x_va, y_va_masked, pos_va = encode_sft_batch(val_pairs, mask_prompt=True)
+
+active_masked = (y_tr_masked != -100).float().mean().item()
+active_unmasked = (y_tr_unmasked != -100).float().mean().item()
+print(f"Batch shape: {tuple(x_tr.shape)}")
+print(f"Active target share (masked):   {100 * active_masked:.1f}%")
+print(f"Active target share (unmasked): {100 * active_unmasked:.1f}%")
+```
+
+```text title="Output"
+Batch shape: (400, 36)
+Active target share (masked):   13.9%
+Active target share (unmasked): 74.2%
+```
+
+**Common mistakes:**
+
+- Masking one token too late (masking `<ASST>`'s target instead of the tokens *before* `<ASST>`), which accidentally hides the very first token of the assistant's reply.
+- Truncating from the right after concatenation, which silently chops off `<EOS>` and the assistant's answer on long reviews.
+
+### Example 2 — Prove why prompt loss masking matters on MiniGPT
+
+**Goal:** Train two identical compact `MiniGPT` models on the review SFT dataset—one with unmasked cross-entropy and one with `-100` prompt masking—and compare validation completion loss and sentiment accuracy.
+
+<Aside type="tip" title="Pause and predict">
+Both models receive the exact same architecture, seed, optimizer and 80 gradient steps. Which model will reach a lower *completion* cross-entropy loss and higher held-out sentiment accuracy: the unmasked model that trains on every token, or the masked model that ignores ~80% of the tokens?
+</Aside>
+
+#### Step 1 — Define a compact causal `MiniGPT`
+
+Build a clean 2-layer pre-norm causal Transformer (matching the architecture from [Module 51](/llms/51-building-and-training-gpt/)) with explicit `q_proj`, `k_proj`, `v_proj`, `o_proj`, `fc1` and `fc2` `nn.Linear` layers so we can drop LoRA adapters straight into them in Example 3.
+
+```python
+class CausalSelfAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, max_len: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.d_head = d_model // n_heads
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.k_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        self.o_proj = nn.Linear(d_model, d_model, bias=False)
+        mask = torch.tril(torch.ones(max_len, max_len, dtype=torch.bool))
+        self.register_buffer("causal_mask", mask.view(1, 1, max_len, max_len))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, c = x.shape
+        q = self.q_proj(x).view(b, t, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.k_proj(x).view(b, t, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.v_proj(x).view(b, t, self.n_heads, self.d_head).transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        scores = scores.masked_fill(~self.causal_mask[:, :, :t, :t], -1e9)
+        attn = F.softmax(scores, dim=-1)
+        out = (attn @ v).transpose(1, 2).contiguous().view(b, t, c)
+        return self.o_proj(out)
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, max_len: int) -> None:
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d_model)
+        self.attn = CausalSelfAttention(d_model, n_heads, max_len)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.fc1 = nn.Linear(d_model, 2 * d_model)
+        self.fc2 = nn.Linear(2 * d_model, d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.ln1(x))
+        x = x + self.fc2(F.gelu(self.fc1(self.ln2(x))))
+        return x
+
+
+class MiniGPT(nn.Module):
+    def __init__(
+        self,
+        vocab_size: int,
+        d_model: int = 48,
+        n_heads: int = 4,
+        n_layers: int = 2,
+        max_len: int = MAX_LEN,
+    ) -> None:
+        super().__init__()
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(max_len, d_model)
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(d_model, n_heads, max_len) for _ in range(n_layers)]
+        )
+        self.ln_f = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        b, t = idx.shape
+        pos = torch.arange(t, device=idx.device)
+        x = self.tok_emb(idx) + self.pos_emb(pos)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.lm_head(self.ln_f(x))
+
+
+torch.manual_seed(42)
+base_init = MiniGPT(len(itos))
+n_params = sum(p.numel() for p in base_init.parameters())
+print(f"MiniGPT total parameters: {n_params:,}")
+```
+
+```text title="Output"
+MiniGPT total parameters: 80,640
+```
+
+#### Step 2 — Train masked vs. unmasked SFT from the same initialization
+
+Evaluate both models strictly on the **completion tokens** of the validation set (masked validation loss) plus binary accuracy on the sentiment token (`positive` vs. `negative`).
+
+```python
+@torch.no_grad()
+def eval_sft(
+    model: nn.Module,
+    x: torch.Tensor,
+    y_masked: torch.Tensor,
+    sent_pos: torch.Tensor,
+) -> tuple[float, float]:
+    """Return (completion_cross_entropy, sentiment_accuracy)."""
+    model.eval()
+    logits = model(x)
+    loss = F.cross_entropy(
+        logits.view(-1, logits.size(-1)), y_masked.view(-1), ignore_index=-100
+    ).item()
+    row_idx = torch.arange(x.size(0))
+    sent_logits = logits[row_idx, sent_pos][:, [POS_ID, NEG_ID]]
+    pred_is_pos = sent_logits.argmax(dim=-1) == 0
+    true_is_pos = y_masked[row_idx, sent_pos] == POS_ID
+    acc = (pred_is_pos == true_is_pos).float().mean().item()
+    return loss, acc
+
+
+def train_sft(
+    model: nn.Module,
+    x_train: torch.Tensor,
+    y_train: torch.Tensor,
+    steps: int = 80,
+    lr: float = 3e-3,
+    batch_size: int = 48,
+) -> list[float]:
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr)
+    gen = torch.Generator().manual_seed(42)
+    history = []
+    model.train()
+    for _ in range(steps):
+        idx = torch.randint(0, x_train.size(0), (batch_size,), generator=gen)
+        logits = model(x_train[idx])
+        loss = F.cross_entropy(
+            logits.view(-1, logits.size(-1)), y_train[idx].view(-1), ignore_index=-100
+        )
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        history.append(loss.item())
+    return history
+
+
+m_unmasked = copy.deepcopy(base_init)
+m_masked = copy.deepcopy(base_init)
+
+train_sft(m_unmasked, x_tr, y_tr_unmasked, steps=80, lr=5e-3)
+train_sft(m_masked, x_tr, y_tr_masked, steps=80, lr=5e-3)
+
+loss_u, acc_u = eval_sft(m_unmasked, x_va, y_va_masked, pos_va)
+loss_m, acc_m = eval_sft(m_masked, x_va, y_va_masked, pos_va)
+
+print(
+    f"Unmasked SFT -> val completion loss: {loss_u:.3f}"
+    f" | sentiment acc: {100 * acc_u:.1f}%"
+)
+print(
+    f"Masked   SFT -> val completion loss: {loss_m:.3f}"
+    f" | sentiment acc: {100 * acc_m:.1f}%"
+)
+```
+
+```text title="Output"
+Unmasked SFT -> val completion loss: 0.461 | sentiment acc: 50.8%
+Masked   SFT -> val completion loss: 0.134 | sentiment acc: 72.5%
+```
+
+#### Step 3 — Inspect why the gap appears
+
+By zeroing out prompt gradients, the masked model concentrates 100% of every gradient step on predicting the structured answer tokens instead of trying to memorize variable-length review phrasing.
+
+**Common mistakes:**
+
+- Reporting the *unmasked* training loss when comparing runs—always compare models on the exact same held-out completion-only metric.
+- Forgetting to set `model.eval()` during validation (critical as soon as dropout is enabled).
+
+### Example 3 — Sweep LoRA ranks and verify lossless adapter merging
+
+**Goal:** Start from a lightly pre-trained `MiniGPT`, inject `LoRALinear` adapters into all attention and MLP linear projections across ranks $r \in \{1, 2, 4, 8, 16\}$, plot trainable parameter percentage alongside SFT loss curves, and prove that `merge()` produces identical logits with zero adapter layers.
+
+#### Step 1 — Pre-train a base checkpoint on raw review text
+
+First simulate a base pre-trained LLM by training `base_init` briefly on raw next-token prediction over the review prompts (unmasked), then keep that checkpoint frozen for every LoRA rank experiment.
+
+```python
+base_pretrained = copy.deepcopy(base_init)
+train_sft(base_pretrained, x_tr, y_tr_unmasked, steps=40, lr=3e-3)
+pre_loss, pre_acc = eval_sft(base_pretrained, x_va, y_va_masked, pos_va)
+print(
+    f"Base checkpoint -> val completion loss: {pre_loss:.3f}"
+    f" | acc: {100 * pre_acc:.1f}%"
+)
+```
+
+```text title="Output"
+Base checkpoint -> val completion loss: 0.776 | acc: 59.2%
+```
+
+#### Step 2 — Inject `LoRALinear` adapters and sweep ranks $r = 1, 2, 4, 8, 16$
+
+Freeze every parameter in the base checkpoint, replace each attention (`q_proj`, `k_proj`, `v_proj`, `o_proj`) and MLP (`fc1`, `fc2`) linear layer with `LoRALinear`, and train only the LoRA matrices on the prompt-masked SFT set.
+
+```python
+def apply_lora(model: MiniGPT, r: int, alpha: float) -> MiniGPT:
+    """Freeze model and wrap attention + MLP linear layers with LoRALinear."""
+    adapted = copy.deepcopy(model)
+    for p in adapted.parameters():
+        p.requires_grad = False
+    for blk in adapted.blocks:
+        blk.attn.q_proj = LoRALinear(blk.attn.q_proj, r=r, alpha=alpha)
+        blk.attn.k_proj = LoRALinear(blk.attn.k_proj, r=r, alpha=alpha)
+        blk.attn.v_proj = LoRALinear(blk.attn.v_proj, r=r, alpha=alpha)
+        blk.attn.o_proj = LoRALinear(blk.attn.o_proj, r=r, alpha=alpha)
+        blk.fc1 = LoRALinear(blk.fc1, r=r, alpha=alpha)
+        blk.fc2 = LoRALinear(blk.fc2, r=r, alpha=alpha)
+    return adapted
+
+
+def merge_lora_model(model: MiniGPT) -> MiniGPT:
+    """Replace every LoRALinear with a merged standalone nn.Linear."""
+    merged = copy.deepcopy(model)
+    for blk in merged.blocks:
+        blk.attn.q_proj = blk.attn.q_proj.merge()
+        blk.attn.k_proj = blk.attn.k_proj.merge()
+        blk.attn.v_proj = blk.attn.v_proj.merge()
+        blk.attn.o_proj = blk.attn.o_proj.merge()
+        blk.fc1 = blk.fc1.merge()
+        blk.fc2 = blk.fc2.merge()
+    return merged
+
+
+ranks = [1, 2, 4, 8, 16]
+sweep_rows = []
+loss_curves: dict[int, list[float]] = {}
+lora_models: dict[int, MiniGPT] = {}
+total_base = sum(p.numel() for p in base_pretrained.parameters())
+
+for r in ranks:
+    torch.manual_seed(42)
+    m_lora = apply_lora(base_pretrained, r=r, alpha=2.0 * r)
+    n_train = sum(p.numel() for p in m_lora.parameters() if p.requires_grad)
+    hist = train_sft(m_lora, x_tr, y_tr_masked, steps=70, lr=5e-3)
+    v_loss, v_acc = eval_sft(m_lora, x_va, y_va_masked, pos_va)
+    sweep_rows.append(
+        {
+            "rank": r,
+            "trainable": n_train,
+            "pct_base": 100.0 * n_train / total_base,
+            "val_loss": v_loss,
+            "val_acc": 100.0 * v_acc,
+        }
+    )
+    loss_curves[r] = hist
+    lora_models[r] = m_lora
+
+sweep_df = pd.DataFrame(sweep_rows)
+print(sweep_df.to_string(index=False))
+```
+
+```text title="Output"
+ rank  trainable  pct_base  val_loss  val_acc
+    1       1344     1.667     0.650   53.333
+    2       2688     3.333     0.601   45.833
+    4       5376     6.667     0.514   56.667
+    8      10752    13.333     0.425   60.833
+   16      21504    26.667     0.379   65.000
+```
+
+#### Step 3 — Plot the rank sweep and verify exact weight merging
+
+Plot trainable parameter percentage vs. rank alongside the SFT loss curves, then merge our `r=8` adapter back into plain `nn.Linear` weights and verify that the merged model matches the LoRA model to floating-point precision.
+
+```python
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4))
+
+ax1.bar(
+    [str(r) for r in sweep_df["rank"]],
+    sweep_df["pct_base"],
+    color="#2563eb",
+    alpha=0.85,
+)
+for i, row in sweep_df.iterrows():
+    ax1.text(
+        i,
+        row["pct_base"] + 0.8,
+        f"{row['pct_base']:.1f}%",
+        ha="center",
+        fontsize=9,
+    )
+ax1.set_title("Trainable LoRA parameters (% of base)")
+ax1.set_xlabel("LoRA rank r")
+ax1.set_ylabel("Trainable params (% of base)")
+ax1.set_ylim(0, sweep_df["pct_base"].max() * 1.2)
+ax1.grid(axis="y", alpha=0.3)
+
+for r in ranks:
+    ax2.plot(range(1, len(loss_curves[r]) + 1), loss_curves[r], label=f"r={r}")
+ax2.set_title("Prompt-masked SFT training loss by LoRA rank")
+ax2.set_xlabel("Optimization step")
+ax2.set_ylabel("Masked cross-entropy loss")
+ax2.legend(frameon=False)
+ax2.grid(alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+
+sft_lora_r8 = lora_models[8]
+sft_merged = merge_lora_model(sft_lora_r8)
+with torch.no_grad():
+    max_diff = (sft_lora_r8(x_va) - sft_merged(x_va)).abs().max().item()
+has_lora_left = any(isinstance(m, LoRALinear) for m in sft_merged.modules())
+print(
+    f"Merged vs LoRA (r=8) max logit diff: {max_diff:.2e}"
+    f" | LoRA modules left: {has_lora_left}"
+)
+```
+
+```text title="Output"
+Merged vs LoRA (r=8) max logit diff: 5.25e-06 | LoRA modules left: False
+```
+
+<Figure src="generated/llms/52-finetuning-alignment-and-quantization/index/fig-01.png" alt="Left: bar chart showing trainable LoRA parameters rising linearly from rank 1 to rank 16. Right: prompt-masked SFT loss curves dropping steeply across all ranks." caption="LoRA parameter efficiency and prompt-masked SFT convergence across ranks r = 1, 2, 4, 8, 16." />
+
+**Common mistakes:**
+
+- Leaving base weights unfrozen (`requires_grad=True`) when wrapping layers—always assert the exact trainable parameter count before starting training.
+- Forgetting to multiply `B @ A` by `alpha / r` inside `merge()`, which silently changes predictions after export.
+
+### Example 4 — Train a Bradley–Terry reward model on review summary preferences
+
+**Goal:** Construct chosen (accurate sentiment + accurate category) versus rejected (wrong sentiment or mismatched category) preference pairs from `data/reviews.csv`, and train a pairwise Bradley–Terry reward model from scratch.
+
+#### Step 1 — Build chosen/rejected preference pairs
+
+For each review in our train and validation splits, pair the truthful completion (`chosen`) with a plausible-looking wrong completion (`rejected`) that flips the sentiment label.
+
+```python
+def make_pref_pairs(frame: pd.DataFrame) -> list[tuple[str, str, str]]:
+    """Return list of (prompt, chosen_response, rejected_response)."""
+    pairs = []
+    for _, row in frame.iterrows():
+        prod = row["product"].lower()
+        prompt = f"<USER> product {prod} review {row['clean_text']} <ASST>"
+        good_sent = row["sentiment"]
+        bad_sent = "negative" if good_sent == "positive" else "positive"
+        cat = row["category"].lower()
+        chosen = f"sentiment {good_sent} category {cat} <EOS>"
+        rejected = f"sentiment {bad_sent} category {cat} <EOS>"
+        pairs.append((prompt, chosen, rejected))
+    return pairs
+
+
+pref_train = make_pref_pairs(train_df)
+pref_val = make_pref_pairs(val_df)
+
+xw_tr, yw_tr, _ = encode_sft_batch([(p, w) for p, w, _ in pref_train])
+xl_tr, yl_tr, _ = encode_sft_batch([(p, lo) for p, _, lo in pref_train])
+xw_va, yw_va, _ = encode_sft_batch([(p, w) for p, w, _ in pref_val])
+xl_va, yl_va, _ = encode_sft_batch([(p, lo) for p, _, lo in pref_val])
+
+print(f"Preference pairs -> train: {len(pref_train)} | val: {len(pref_val)}")
+print(f"Chosen:   {pref_train[0][1]}")
+print(f"Rejected: {pref_train[0][2]}")
+```
+
+```text title="Output"
+Preference pairs -> train: 400 | val: 120
+Chosen:   sentiment negative category electronics <EOS>
+Rejected: sentiment positive category electronics <EOS>
+```
+
+#### Step 2 — Define and train a pairwise Bradley–Terry reward model
+
+Mean-pool the final hidden states of the response tokens (ignoring prompt and padding positions) and project to a scalar reward score $r_\phi(x, y)$.
+
+```python
+class SequenceRewardModel(nn.Module):
+    """Compact reward model that scores a (prompt, response) sequence."""
+
+    def __init__(self, vocab_size: int, d_model: int = 48, n_heads: int = 4) -> None:
+        super().__init__()
+        self.backbone = MiniGPT(
+            vocab_size, d_model=d_model, n_heads=n_heads, n_layers=1
+        )
+        self.score_head = nn.Linear(d_model, 1)
+
+    def forward(self, idx: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        b, t = idx.shape
+        pos = torch.arange(t, device=idx.device)
+        x = self.backbone.tok_emb(idx) + self.backbone.pos_emb(pos)
+        for blk in self.backbone.blocks:
+            x = blk(x)
+        h = self.backbone.ln_f(x)
+        weights = mask.float().unsqueeze(-1)
+        pooled = (h * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1.0)
+        return self.score_head(pooled).squeeze(-1)
+
+
+torch.manual_seed(42)
+rm = SequenceRewardModel(len(itos))
+rm_opt = torch.optim.AdamW(rm.parameters(), lr=4e-3)
+mask_w_tr, mask_l_tr = (yw_tr != -100), (yl_tr != -100)
+mask_w_va, mask_l_va = (yw_va != -100), (yl_va != -100)
+
+gen = torch.Generator().manual_seed(42)
+for _ in range(70):
+    idx = torch.randint(0, xw_tr.size(0), (48,), generator=gen)
+    r_w = rm(xw_tr[idx], mask_w_tr[idx])
+    r_l = rm(xl_tr[idx], mask_l_tr[idx])
+    bt_loss = -F.logsigmoid(r_w - r_l).mean()
+    rm_opt.zero_grad()
+    bt_loss.backward()
+    rm_opt.step()
+
+rm.eval()
+with torch.no_grad():
+    rw_va = rm(xw_va, mask_w_va)
+    rl_va = rm(xl_va, mask_l_va)
+    val_bt_loss = -F.logsigmoid(rw_va - rl_va).mean().item()
+    val_rm_acc = (rw_va > rl_va).float().mean().item()
+    val_rm_margin = (rw_va - rl_va).mean().item()
+
+print(f"Val Bradley-Terry loss: {val_bt_loss:.3f}")
+print(
+    f"Val pairwise accuracy:  {100 * val_rm_acc:.1f}%"
+    f" | mean margin: {val_rm_margin:.2f}"
+)
+```
+
+```text title="Output"
+Val Bradley-Terry loss: 0.588
+Val pairwise accuracy:  77.5% | mean margin: 2.21
+```
+
+#### Step 3 — Check score invariance
+
+Because Bradley–Terry loss depends only on the difference $r(x, y_w) - r(x, y_l)$, adding a constant offset to all rewards leaves the loss unchanged—which is why production RLHF pipelines normalize rewards before running PPO.
+
+**Common mistakes:**
+
+- Feeding only the final padding token's hidden state into `score_head` instead of pooling over the active response tokens (or the `<EOS>` token), which forces the reward model to read padding noise.
+
+### Example 5 — Align MiniGPT with DPO from scratch
+
+**Goal:** Start from our SFT-merged `MiniGPT`, freeze a copy as the reference policy $\pi_{\text{ref}}$, attach fresh LoRA adapters, and optimize the DPO loss so the policy increases its preference margin and win rate while staying anchored to $\pi_{\text{ref}}$.
+
+<Aside type="tip" title="Pause and predict">
+In the DPO objective, $\beta$ controls the stiffness of the elastic tether to $\pi_{\text{ref}}$. What happens if you set $\beta$ extremely large (say $\beta = 10$)? What happens if you set $\beta$ near zero (say $\beta = 0.001$)?
+</Aside>
+
+A huge $\beta$ locks the policy rigidly to $\pi_{\text{ref}}$ so it barely learns from preferences; a tiny $\beta$ lets the policy drift far from $\pi_{\text{ref}}$, raising margin on training pairs while hurting fluency and held-out calibration. Typical production values sit in $\beta \in [0.05, 0.5]$.
+
+#### Step 1 — Compute completion-only sequence log-probabilities
+
+Sum token log-probabilities strictly over positions where `targets != -100` so the prompt length never biases the DPO margin.
+
+```python
+def completion_logps(
+    model: nn.Module, input_ids: torch.Tensor, target_ids: torch.Tensor
+) -> torch.Tensor:
+    """Return sum of log-probabilities over non-masked completion tokens."""
+    logits = model(input_ids)
+    log_probs = F.log_softmax(logits, dim=-1)
+    safe_targets = target_ids.clamp(min=0)
+    token_lp = log_probs.gather(dim=-1, index=safe_targets.unsqueeze(-1)).squeeze(-1)
+    mask = (target_ids != -100).float()
+    return (token_lp * mask).sum(dim=-1)
+
+
+ref_model = copy.deepcopy(sft_merged)
+ref_model.eval()
+for p in ref_model.parameters():
+    p.requires_grad = False
+
+with torch.no_grad():
+    ref_w_tr = completion_logps(ref_model, xw_tr, yw_tr)
+    ref_l_tr = completion_logps(ref_model, xl_tr, yl_tr)
+    ref_w_va = completion_logps(ref_model, xw_va, yw_va)
+    ref_l_va = completion_logps(ref_model, xl_va, yl_va)
+
+init_pref_acc = (ref_w_va > ref_l_va).float().mean().item()
+print(f"Pre-DPO reference val preference accuracy: {100 * init_pref_acc:.1f}%")
+```
+
+```text title="Output"
+Pre-DPO reference val preference accuracy: 60.8%
+```
+
+Notice a huge efficiency bonus of offline DPO: because $\pi_{\text{ref}}$ is frozen, you can pre-compute `ref_w_tr` and `ref_l_tr` **once** before the training loop instead of running the reference model on every step!
+
+#### Step 2 — Run the DPO optimization loop on LoRA adapters
+
+Attach rank-8 LoRA adapters to `sft_merged`, optimize `dpo_loss` with $\beta = 0.2$, and track validation preference margin ($r_w - r_l$) and win rate across steps.
+
+```python
+torch.manual_seed(42)
+dpo_policy = apply_lora(sft_merged, r=8, alpha=16.0)
+dpo_opt = torch.optim.AdamW(
+    [p for p in dpo_policy.parameters() if p.requires_grad],
+    lr=1.2e-3,
+    weight_decay=0.05,
+)
+BETA = 0.25
+dpo_steps, val_margins, val_win_rates = [], [], []
+
+gen = torch.Generator().manual_seed(42)
+for step in range(1, 41):
+    dpo_policy.train()
+    idx = torch.randint(0, xw_tr.size(0), (48,), generator=gen)
+    pi_w = completion_logps(dpo_policy, xw_tr[idx], yw_tr[idx])
+    pi_l = completion_logps(dpo_policy, xl_tr[idx], yl_tr[idx])
+    loss, _, _ = dpo_loss(pi_w, pi_l, ref_w_tr[idx], ref_l_tr[idx], beta=BETA)
+    dpo_opt.zero_grad()
+    loss.backward()
+    dpo_opt.step()
+
+    if step % 4 == 0 or step == 1:
+        dpo_policy.eval()
+        with torch.no_grad():
+            va_pi_w = completion_logps(dpo_policy, xw_va, yw_va)
+            va_pi_l = completion_logps(dpo_policy, xl_va, yl_va)
+            _, va_m, va_wr = dpo_loss(va_pi_w, va_pi_l, ref_w_va, ref_l_va, beta=BETA)
+        dpo_steps.append(step)
+        val_margins.append(va_m.item())
+        val_win_rates.append(100.0 * va_wr.item())
+
+dpo_merged = merge_lora_model(dpo_policy)
+with torch.no_grad():
+    fin_w = completion_logps(dpo_merged, xw_va, yw_va)
+    fin_l = completion_logps(dpo_merged, xl_va, yl_va)
+    fin_pref_acc = (fin_w > fin_l).float().mean().item()
+
+print(
+    f"Step  1 -> val margin: {val_margins[0]:.3f}"
+    f" | DPO win rate: {val_win_rates[0]:.1f}%"
+)
+print(
+    f"Step 40 -> val margin: {val_margins[-1]:.3f}"
+    f" | DPO win rate: {val_win_rates[-1]:.1f}%"
+)
+print(f"Post-DPO policy val preference accuracy: {100 * fin_pref_acc:.1f}%")
+```
+
+```text title="Output"
+Step  1 -> val margin: 0.000 | DPO win rate: 54.2%
+Step 40 -> val margin: 0.164 | DPO win rate: 62.5%
+Post-DPO policy val preference accuracy: 64.2%
+```
+
+#### Step 3 — Visualize preference margin and win-rate progression
+
+Plot both validation implicit reward margin $r_{\text{chosen}} - r_{\text{rejected}}$ and DPO win rate over optimization steps.
+
+```python
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4))
+
+ax1.plot(dpo_steps, val_margins, marker="o", color="#2563eb", linewidth=2)
+ax1.axhline(0.0, color="#6b7280", linestyle="--", linewidth=1)
+ax1.set_title("DPO validation preference margin")
+ax1.set_xlabel("DPO step")
+ax1.set_ylabel("Mean implicit margin (r_chosen - r_rejected)")
+ax1.grid(alpha=0.3)
+
+ax2.plot(dpo_steps, val_win_rates, marker="s", color="#16a34a", linewidth=2)
+ax2.axhline(50.0, color="#6b7280", linestyle="--", linewidth=1)
+ax2.set_title("DPO validation win rate")
+ax2.set_xlabel("DPO step")
+ax2.set_ylabel("Win rate (%)")
+ax2.set_ylim(40, 105)
+ax2.grid(alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/llms/52-finetuning-alignment-and-quantization/index/fig-02.png" alt="Left: DPO validation preference margin climbs smoothly above zero across 40 steps. Right: DPO win rate rises above the 50 percent baseline." caption="Validation DPO implicit reward margin and win-rate progression over 40 optimization steps." />
+
+**Common mistakes:**
+
+- Including prompt token log-probabilities in `completion_logps`—while prompt log-ratios cancel in the difference for identical prompts, computing over completion tokens only keeps gradients cleaner and avoids floating-point noise on long prompts.
+- Updating `ref_model` weights alongside the policy instead of freezing them, which collapses the KL anchor.
+
+### Example 6 — Quantize merged weights to INT8 and 4-bit group-wise INT4
+
+**Goal:** Quantize every linear layer of our DPO-aligned, merged `MiniGPT` using symmetric INT8, per-tensor INT4 and group-wise INT4 ($g=32$), then measure reconstruction MSE, effective bits per weight, and validation completion loss.
+
+#### Step 1 — Quantize all linear layers and measure weight-level and model-level error
+
+Apply simulated quantization-dequantization to every `nn.Linear` layer in the Transformer blocks (`q/k/v/o_proj`, `fc1`, `fc2`) and compare against the FP32 baseline.
+
+```python
+def quantize_model_weights(
+    model: MiniGPT, mode: str, group_size: int = 32
+) -> tuple[MiniGPT, float, float, torch.Tensor, torch.Tensor]:
+    """Return (quantized_model, weight_mse, eff_bits, orig_flat, quant_flat)."""
+    q_model = copy.deepcopy(model)
+    orig_parts, quant_parts = [], []
+    for blk in q_model.blocks:
+        layers = [
+            blk.attn.q_proj,
+            blk.attn.k_proj,
+            blk.attn.v_proj,
+            blk.attn.o_proj,
+            blk.fc1,
+            blk.fc2,
+        ]
+        for layer in layers:
+            w = layer.weight.detach().clone()
+            if mode == "int8_sym":
+                q, s = quantize_symmetric(w, bits=8)
+                w_hat = q.float() * s
+                bits = 8.0
+            elif mode == "int4_tensor":
+                q, s = quantize_symmetric(w, bits=4)
+                w_hat = q.float() * s
+                bits = 4.0
+            elif mode == "int4_group":
+                q, s, sh, pad = quantize_groupwise(w, bits=4, group_size=group_size)
+                w_hat = dequantize_groupwise(q, s, sh, pad)
+                bits = 4.0 + 16.0 / group_size
+            else:
+                raise ValueError(f"Unknown mode: {mode}")
+            with torch.no_grad():
+                layer.weight.copy_(w_hat)
+            orig_parts.append(w.reshape(-1))
+            quant_parts.append(w_hat.reshape(-1))
+    orig_all = torch.cat(orig_parts)
+    quant_all = torch.cat(quant_parts)
+    mse = F.mse_loss(quant_all, orig_all).item()
+    return q_model, mse, bits, orig_all, quant_all
+
+
+fp32_loss, fp32_acc = eval_sft(dpo_merged, x_va, y_va_masked, pos_va)
+q_results = [
+    {
+        "scheme": "FP32 baseline",
+        "eff_bits": 32.0,
+        "weight_mse": 0.0,
+        "val_loss": fp32_loss,
+        "val_acc": 100.0 * fp32_acc,
+    }
+]
+weight_views: dict[str, torch.Tensor] = {}
+
+for scheme, label in [
+    ("int8_sym", "INT8 per-tensor"),
+    ("int4_group", "INT4 group (g=32)"),
+    ("int4_tensor", "INT4 per-tensor"),
+]:
+    qm, w_mse, e_bits, w_orig, w_hat = quantize_model_weights(dpo_merged, scheme, 32)
+    ql, qa = eval_sft(qm, x_va, y_va_masked, pos_va)
+    q_results.append(
+        {
+            "scheme": label,
+            "eff_bits": e_bits,
+            "weight_mse": w_mse,
+            "val_loss": ql,
+            "val_acc": 100.0 * qa,
+        }
+    )
+    weight_views["FP32"] = w_orig
+    weight_views[label] = w_hat
+
+q_df = pd.DataFrame(q_results)
+print(q_df.to_string(index=False))
+```
+
+```text title="Output"
+           scheme  eff_bits  weight_mse  val_loss  val_acc
+    FP32 baseline      32.0   0.000e+00     0.667   63.333
+  INT8 per-tensor       8.0   1.141e-06     0.667   62.500
+INT4 group (g=32)       4.5   1.363e-04     0.662   64.167
+  INT4 per-tensor       4.0   3.759e-04     0.682   63.333
+```
+
+#### Step 2 — Visualize FP32 vs. INT8 and INT4 group-wise weight distributions and MSE
+
+Compare the continuous FP32 histogram against the discrete INT8 and group-wise INT4 histograms alongside a log-scale reconstruction MSE bar chart.
+
+```python
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4))
+
+bins = np.linspace(-0.45, 0.45, 55)
+ax1.hist(
+    weight_views["FP32"].numpy(),
+    bins=bins,
+    density=True,
+    alpha=0.5,
+    color="#6b7280",
+    label="FP32",
+)
+ax1.hist(
+    weight_views["INT8 per-tensor"].numpy(),
+    bins=bins,
+    density=True,
+    histtype="step",
+    linewidth=1.8,
+    color="#2563eb",
+    label="INT8 sym",
+)
+ax1.hist(
+    weight_views["INT4 group (g=32)"].numpy(),
+    bins=bins,
+    density=True,
+    histtype="step",
+    linewidth=1.8,
+    color="#dc2626",
+    label="INT4 group (g=32)",
+)
+ax1.set_title("Weight distribution: FP32 vs. quantized")
+ax1.set_xlabel("Weight value")
+ax1.set_ylabel("Density")
+ax1.legend(frameon=False)
+ax1.grid(alpha=0.3)
+
+mse_subset = q_df[q_df["scheme"] != "FP32 baseline"]
+colors = ["#2563eb", "#16a34a", "#dc2626"]
+ax2.bar(mse_subset["scheme"], mse_subset["weight_mse"], color=colors, alpha=0.85)
+ax2.set_yscale("log")
+ax2.set_title("Weight reconstruction MSE (log scale)")
+ax2.set_ylabel("Mean squared error")
+ax2.tick_params(axis="x", rotation=12)
+ax2.grid(axis="y", alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/llms/52-finetuning-alignment-and-quantization/index/fig-03.png" alt="Left: overlapping histograms of FP32, INT8 symmetric and INT4 group-wise weights showing INT4 snapping onto coarser levels. Right: log-scale bar chart showing INT8 has the lowest MSE and group-wise INT4 beats per-tensor INT4." caption="Original FP32 weight distribution versus INT8 and INT4 group-wise quantized weights, with reconstruction MSE." />
+
+**Common mistakes:**
+
+- Quantizing `LayerNorm` parameters or final `lm_head` embeddings aggressively to 4 bits—those tiny layers carry disproportionate sensitivity and are typically kept in FP16/BF16 in production.
+
+### Example 7 — Budget 7B LLM inference VRAM across precisions and KV-cache
+
+**Goal:** Calculate exact GPU VRAM requirements for a Llama-style 7B parameter model (32 layers, 8 GQA key-value heads, $d_{\text{head}}=128$) at context length 4,096 and batch size 8 across FP32, FP16, INT8 and INT4 group-wise ($g=128$), and plot the budget against 16 GB and 24 GB GPU limits.
+
+#### Step 1 — Compute weights and KV-cache VRAM in gigabytes
+
+Remember the KV-cache formula from [Module 51](/llms/51-building-and-training-gpt/): storing K and V in FP16 (2 bytes) across $L$ layers, $B$ concurrent sequences, $T$ context tokens, and $H_{\text{kv}} \cdot d_{\text{head}}$ key-value channels takes:
+
+$$
+\text{KV bytes} = 2 \times L \times B \times T \times H_{\text{kv}} \times d_{\text{head}} \times 2\text{ bytes}
+$$
+
+```python
+def vram_budget_7b(
+    n_params: float = 7e9,
+    n_layers: int = 32,
+    n_kv_heads: int = 8,
+    d_head: int = 128,
+    seq_len: int = 4096,
+    batch_size: int = 8,
+) -> pd.DataFrame:
+    """Compute weights, FP16 KV-cache, and activation overhead in GiB."""
+    gib = 1024**3
+    kv_bytes = 2 * n_layers * batch_size * seq_len * n_kv_heads * d_head * 2
+    kv_gib = kv_bytes / gib
+    overhead_gib = 1.2  # CUDA context + activation scratchpad
+    specs = [
+        ("FP32", 32.0),
+        ("FP16 / BF16", 16.0),
+        ("INT8", 8.0),
+        ("INT4 (g=128)", 4.0 + 16.0 / 128.0),
+    ]
+    rows = []
+    for label, bits in specs:
+        w_gib = (n_params * bits / 8.0) / gib
+        rows.append(
+            {
+                "precision": label,
+                "weights_gib": round(w_gib, 2),
+                "kv_cache_gib": round(kv_gib, 2),
+                "overhead_gib": overhead_gib,
+                "total_gib": round(w_gib + kv_gib + overhead_gib, 2),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+vram_df = vram_budget_7b()
+print(vram_df.to_string(index=False))
+```
+
+```text title="Output"
+   precision  weights_gib  kv_cache_gib  overhead_gib  total_gib
+        FP32        26.08           4.0           1.2      31.28
+ FP16 / BF16        13.04           4.0           1.2      18.24
+        INT8         6.52           4.0           1.2      11.72
+INT4 (g=128)         3.36           4.0           1.2       8.56
+```
+
+#### Step 2 — Plot the stacked VRAM memory breakdown
+
+Render a stacked bar chart showing how weight quantization moves a 7B model from impossible on a single 24 GB card (FP32) to comfortably fitting inside a 16 GB laptop or workstation GPU (INT4) with room left for concurrent KV-cache slots.
+
+```python
+fig, ax = plt.subplots(figsize=(8.5, 4.2))
+x_pos = np.arange(len(vram_df))
+
+ax.bar(x_pos, vram_df["weights_gib"], label="Model weights", color="#2563eb")
+ax.bar(
+    x_pos,
+    vram_df["kv_cache_gib"],
+    bottom=vram_df["weights_gib"],
+    label="FP16 KV-cache (B=8, T=4096)",
+    color="#f59e0b",
+)
+ax.bar(
+    x_pos,
+    vram_df["overhead_gib"],
+    bottom=vram_df["weights_gib"] + vram_df["kv_cache_gib"],
+    label="Activations + runtime",
+    color="#9ca3af",
+)
+ax.axhline(16.0, color="#16a34a", linestyle="--", linewidth=1.4, label="16 GiB GPU")
+ax.axhline(24.0, color="#dc2626", linestyle=":", linewidth=1.6, label="24 GiB GPU")
+
+for i, total in enumerate(vram_df["total_gib"]):
+    ax.text(
+        i, total + 0.6, f"{total:.1f} GiB", ha="center", fontsize=9, fontweight="bold"
+    )
+
+ax.set_xticks(x_pos)
+ax.set_xticklabels(vram_df["precision"])
+ax.set_ylabel("GPU VRAM (GiB)")
+ax.set_title("7B LLM inference VRAM budget (GQA 8 KV heads, B=8, T=4096)")
+ax.set_ylim(0, vram_df["total_gib"].max() + 4.5)
+ax.legend(frameon=False, ncol=2)
+ax.grid(axis="y", alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/llms/52-finetuning-alignment-and-quantization/index/fig-04.png" alt="Stacked bar chart comparing 7B LLM VRAM across FP32, FP16, INT8 and INT4 plus FP16 KV-cache and runtime overhead, with dashed reference lines at 16 GiB and 24 GiB." caption="7B LLM inference memory budget across weight precisions alongside FP16 KV-cache and runtime overhead." />
+
+**Common mistakes:**
+
+- Counting only weight size (`7B * 0.5 bytes = 3.5 GB`) and forgetting that long contexts and large batch sizes make the FP16 KV-cache rival or exceed quantized weights.
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Omitting `-100` prompt masking in SFT | Model wastes updates memorizing prompts; slow convergence on short answers | Mask prompt and pad targets with `ignore_index=-100` |
+| Initializing both LoRA `A` and `B` randomly | Step-0 loss spikes and destroys pre-trained representations | Initialize `A` with Kaiming/Gaussian and `B` strictly to zeros |
+| Omitting `alpha / r` during `merge()` | Merged model outputs diverge from the LoRA model | Compute `W_merged = W + (alpha / r) * (B @ A)` and verify `allclose` |
+| Training DPO with an unfrozen reference model | Implicit reward margin collapses or drifts erratically | Freeze `ref_model` (`requires_grad=False`) or cache ref log-probs once |
+| Setting DPO $\beta$ too small or too large | Model either hacks/degrades fluency ($\beta \to 0$) or barely moves ($\beta \gg 1$) | Start with $\beta \in [0.1, 0.2]$ and monitor validation margin and win rate |
+| Per-tensor INT4 quantization on outlier weights | Most normal weights collapse to `0` and perplexity explodes | Use group-wise quantization ($g \in \{32, 64, 128\}$) and keep norms in FP16 |
+
+## Where this is used beyond data science
+
+- **IDE coding assistants:** Engineering teams attach domain-specific LoRA adapters trained on internal repositories and style guides onto a shared frozen base model, hot-swapping tiny adapter files per language or team.
+- **Customer support and ticket routing:** SFT with prompt masking plus DPO alignment enforces strict JSON/policy tone while penalizing hallucinated refund promises.
+- **On-device mobile and desktop privacy tools:** 4-bit group-wise quantization (`GGUF Q4_K_M` / `AWQ`) shrinks 7B–8B assistants to ~4.5 GB so legal, medical or personal notes stay 100% offline on a laptop.
+- **Multi-tenant SaaS serving:** Engines like `vLLM` serve one quantized base model in GPU memory while multiplexing dozens of customer-specific LoRA adapters per batch.
+
+## Summary
+
+- **SFT + prompt loss masking** aligns a base GPT to instruction templates by setting prompt and padding targets to `-100`, focusing 100% of gradient updates on assistant tokens.
+- **LoRA** freezes $W_0$ and learns $\frac{\alpha}{r} B A$ with zero-initialized $B$, cutting trainable weights to a tiny fraction while supporting lossless **weight merging** for zero-overhead inference.
+- **Bradley–Terry reward models** turn pairwise preferences into scalar scores; **DPO** folds that objective directly into the policy against a frozen **reference model** with KL anchor $\beta$.
+- **RLHF (PPO)**, **DPO** and **GRPO** trade off online exploration, memory footprint and verifier availability.
+- **Group-wise INT4 quantization** contains weight outliers using per-group scales ($4 + 16/g$ bits/weight), slashing 7B inference VRAM so models fit alongside their KV-cache on consumer GPUs.
+
+## Self-check questions
+
+**Q1.** Why does prompt loss masking still feed the prompt tokens into the Transformer forward pass even though their target labels are `-100`?
+
+<details>
+<summary>Answer</summary>
+
+The assistant tokens need causal self-attention keys and values from the prompt tokens in order to read the question. Setting targets to `-100` removes only the cross-entropy loss on predicting the prompt itself—never the prompt's conditioning context.
+
+</details>
+
+**Q2.** In `LoRALinear`, why do we initialize `B` to zeros and `A` to small random numbers rather than initializing both `A` and `B` to zeros?
+
+<details>
+<summary>Answer</summary>
+
+If `B` is zero and `A` is non-zero, $\Delta W = B A = 0$ at step 0 (preserving the pre-trained model), while $\frac{\partial \mathcal{L}}{\partial B} \propto \frac{\partial \mathcal{L}}{\partial h} (A x)^\top$ is immediately non-zero so learning starts on step 1. If both `A` and `B` were zero, gradients for both would stay zero forever.
+
+</details>
+
+**Q3.** How many trainable parameters does a rank-$r=8$ LoRA adapter add to a $4096 \times 4096$ linear projection, and what percentage of the base layer is that?
+
+<details>
+<summary>Answer</summary>
+
+$A \in \mathbb{R}^{8 \times 4096}$ and $B \in \mathbb{R}^{4096 \times 8}$ give $8 \times (4096 + 4096) = 65{,}536$ parameters, versus $4096^2 = 16{,}777{,}216$ base parameters—just **0.39%**.
+
+</details>
+
+**Q4.** Does merging a LoRA adapter (`W_merged = W + (alpha / r) * B @ A`) introduce any approximation error or extra inference latency?
+
+<details>
+<summary>Answer</summary>
+
+Neither. Because matrix multiplication is linear, $(W + \frac{\alpha}{r} B A) x = W x + \frac{\alpha}{r} B(Ax)$ up to floating-point rounding, and inference executes one standard matrix multiply with zero extra FLOPs.
+
+</details>
+
+**Q5.** What does the Bradley–Terry loss equal when the reward model assigns identical scores to the chosen and rejected responses ($r_w = r_l$)?
+
+<details>
+<summary>Answer</summary>
+
+$-\log \sigma(0) = -\log(0.5) = \ln 2 \approx 0.6931$. The same value holds for DPO at step 0 when $\pi_\theta = \pi_{\text{ref}}$.
+
+</details>
+
+**Q6.** Why does DPO not need a separate reward model or an RL value/critic network?
+
+<details>
+<summary>Answer</summary>
+
+Because the KL-regularized RLHF objective has a closed-form optimal policy, expressing the implicit reward as $\beta \log(\pi_\theta / \pi_{\text{ref}}) + \beta \log Z(x)$. Substituting that into the Bradley–Terry pairwise difference cancels $Z(x)$ and produces a direct supervised loss on $\pi_\theta$.
+
+</details>
+
+**Q7.** How does GRPO differ from PPO when estimating advantages?
+
+<details>
+<summary>Answer</summary>
+
+PPO trains a separate learned critic (value network) to predict the baseline reward, whereas GRPO samples a group of $G$ completions per prompt and normalizes each completion's reward against the group's own mean and standard deviation—eliminating the critic network.
+
+</details>
+
+**Q8.** Why does a single extreme outlier weight hurt per-tensor INT4 quantization far more than group-wise INT4 quantization ($g=32$)?
+
+<details>
+<summary>Answer</summary>
+
+In per-tensor absmax quantization, one outlier stretches the single global scale factor $s = \max \vert W \vert / 7$ for every weight in the tensor, collapsing normal weights onto `0`. With group size $g=32$, the outlier stretches only the 31 neighbors in its own group while every other group keeps a tight scale.
+
+</details>
+
+**Q9.** What is the effective bits per weight of INT4 group-wise quantization with group size $g=64$ and FP16 (16-bit) scale factors?
+
+<details>
+<summary>Answer</summary>
+
+$4 + \frac{16}{64} = 4.25$ bits per weight (about a $7.5\times$ compression over FP32).
+
+</details>
+
+**Q10.** Why can a 7B model quantized to INT4 still run out of memory on a 16 GB GPU if you serve batch size 32 at context length 8,192?
+
+<details>
+<summary>Answer</summary>
+
+Quantizing weights shrinks only the static model footprint (~3.6 GiB), while the FP16 KV-cache scales linearly with batch size and context length and can easily exceed 16 GiB at large batches and long prompts.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m52" />
+
+## Next steps
+
+- Practice every concept with 25 hands-on problems in [52. Exercises](/llms/52-finetuning-alignment-and-quantization/exercises/).
+- Build an end-to-end SFT + LoRA + DPO + quantization pipeline in [52. Mini-project](/llms/52-finetuning-alignment-and-quantization/project/).
+- Keep the formulas, memory math and production mappings handy in the [52. Cheat sheet](/llms/52-finetuning-alignment-and-quantization/cheatsheet/).
+- Continue to [53. RAG, structured outputs, agents and evaluation](/llms/53-rag-agents-and-llm-evaluation/).

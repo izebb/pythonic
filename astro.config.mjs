@@ -115,6 +115,7 @@ function buildSidebar() {
 		['data', 'Data'],
 		['math', 'Math & statistics'],
 		['ml', 'Machine learning'],
+		['llms', 'LLMs & transformers'],
 		['decisions', 'Decision guides'],
 	];
 

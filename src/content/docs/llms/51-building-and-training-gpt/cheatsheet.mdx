@@ -1,0 +1,177 @@
+---
+title: "51. Building and training a GPT model — Cheat sheet"
+description: Quick reference for Pre-LN GPT blocks, RMSNorm, SwiGLU, weight tying, perplexity, bits-per-byte, selective AdamW, cosine warmup, gradient accumulation, Chinchilla scaling, KV-caching, and decoding samplers.
+sidebar:
+  order: 4
+---
+
+The essentials of [module 51](/llms/51-building-and-training-gpt/) on one page. Every runnable block shares one session and is verified against its output:
+
+```python
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+```
+
+## Quick lookup
+
+| I want to… | Use… |
+|---|---|
+| level token activations without mean centering | `x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * weight` (`RMSNorm`) |
+| build a modern gated FFN (SwiGLU) | `w_down(F.silu(w_gate(x)) * w_up(x))` with $d_{\text{ff}} \approx \frac{8}{3} d_{\text{model}}$ |
+| tie token embeddings and LM head | `self.lm_head.weight = self.tok_emb.weight` (assign the `nn.Parameter`, never `.clone()`) |
+| sanity-check a brand-new LM at step 0 | verify `loss ≈ math.log(vocab_size)` and `math.exp(loss) ≈ vocab_size` |
+| compare models with different tokenizers | **Bits-per-byte**: `(loss * n_tokens) / (math.log(2) * n_bytes)` |
+| exclude 1D norms/biases from AdamW decay | `[p for p in model.parameters() if p.ndim >= 2]` vs. `p.ndim < 2` (`weight_decay=0.0`) |
+| prevent gradient spikes in Transformer training | `nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)` before `opt.step()` |
+| simulate a `K×` larger batch under tight RAM | accumulate `(loss / K).backward()` for `K` micro-steps before `opt.step()` + `zero_grad()` |
+| estimate Chinchilla compute-optimal training | $C \approx 6 N D$, $D \approx 20 N \implies N^* \approx \sqrt{C / 120}$ |
+| avoid $O(T^3)$ recomputation during generation | cache `(K, V)` per layer and offset positions by `pos_offset = cache_k.size(2)` |
+| compute KV-cache memory in MiB | `2 * L * B * S * n_kv_heads * head_dim * bytes_per_elem / 1024**2` |
+| break greedy repetition loops safely | sign-aware repetition penalty + temperature + top-$p$ (nucleus) or min-$p$ |
+
+## Architecture blocks and parameter accounting
+
+| Component | Formula / Operation | Parameter count (bias-free) |
+|---|---|---|
+| **Pre-LN block** | $x \leftarrow x + \text{Attn}(\text{RMSNorm}(x))$; $x \leftarrow x + \text{SwiGLU}(\text{RMSNorm}(x))$ | $4 d^2 + 3 d d_{\text{ff}} + 2 d$ |
+| **RMSNorm** | $\frac{x}{\sqrt{\frac{1}{d}\sum x_i^2 + \varepsilon}} \odot \gamma$ | $d$ (1D gain only, no bias) |
+| **SwiGLU** | $(\text{SiLU}(x W_{\text{gate}}) \odot x W_{\text{up}}) W_{\text{down}}$ | $3 d d_{\text{ff}}$ ($d_{\text{ff}} \approx \frac{8}{3} d \Rightarrow 8 d^2$) |
+| **Weight-tied embeddings** | `tok_emb(idx) + pos_emb(pos)` and `lm_head.weight = tok_emb.weight` | $(V + T_{\max}) d$ (saves $V d$) |
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        inv_rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * inv_rms * self.weight
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+x = torch.randn(2, 6, 48)
+y = x + SwiGLU(48, 128)(RMSNorm(48)(x))
+rms_y = y.pow(2).mean().sqrt().item()
+print(f"Pre-LN SwiGLU residual output: shape={tuple(y.shape)}, rms={rms_y:.3f}")
+```
+
+```text title="Output"
+Pre-LN SwiGLU residual output: shape=(2, 6, 48), rms=0.983
+```
+
+## Loss, perplexity, bits-per-byte, and pre-training recipe
+
+- **Cross-entropy (nats):** $\mathcal{L} = -\frac{1}{T}\sum_{t=1}^{T} \log P(x_t \mid x_{\lt t})$ (pass raw logits to `F.cross_entropy`).
+- **Perplexity:** $\text{PPL} = \exp(\mathcal{L})$ — effective branching factor; random init starts at $\text{PPL}_0 \approx V$.
+- **Bits-per-byte:** $\text{BPB} = \frac{\mathcal{L} \cdot N_{\text{tokens}}}{\ln(2) \cdot N_{\text{bytes}}}$ — tokenizer-independent compression rate.
+- **Chinchilla rule:** $C \approx 6 N D$ FLOPs; compute-optimal pre-training pairs $D \approx 20 N$ tokens per parameter.
+
+```python
+def cosine_warmup_lr(
+    step: int, total: int, warmup: int, max_lr: float, min_lr: float
+) -> float:
+    if step < warmup:
+        return max_lr * (step + 1) / warmup
+    prog = (step - warmup) / max(1, total - warmup - 1)
+    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * prog))
+
+
+sample_loss = 1.75
+print(
+    f"PPL={math.exp(sample_loss):.2f}, "
+    f"BPB (5.0 bytes/tok)={sample_loss / (math.log(2) * 5.0):.3f}"
+)
+print(
+    f"LR warmup->peak->end: "
+    f"{cosine_warmup_lr(0, 100, 10, 1e-2, 1e-3):.4f} -> "
+    f"{cosine_warmup_lr(9, 100, 10, 1e-2, 1e-3):.4f} -> "
+    f"{cosine_warmup_lr(99, 100, 10, 1e-2, 1e-3):.4f}"
+)
+```
+
+```text title="Output"
+PPL=5.75, BPB (5.0 bytes/tok)=0.505
+LR warmup->peak->end: 0.0010 -> 0.0100 -> 0.0010
+```
+
+## KV-cache prefill vs. decode
+
+| Phase | Input shape `idx` | Query `q` shape | Cached `K, V` shape | Attention cost (per head) |
+|---|---|---|---|---|
+| **Prefill** ($P$ prompt tokens) | `(B, P)` | `(B, H, P, D)` | `(B, H, P, D)` | $O(P^2)$ with causal mask |
+| **Decode** (step $t$) | `(B, 1)` | `(B, H, 1, D)` | `(B, H, t, D)` | $O(t)$ (no mask needed) |
+
+Total cumulative attention dot products over $T$ generated tokens drop from $O(T^3)$ without a KV-cache to $O(T^2)$ with a KV-cache.
+
+## Decoding and sampling rules
+
+Order of operations at each decode step: **repetition penalty $\to$ temperature $\to$ top-$k$ $\to$ top-$p$ $\to$ min-$p$ $\to$ `softmax` $\to$ `multinomial`**.
+
+| Knob | Formula / Rule | Typical range | Effect |
+|---|---|---|---|
+| **Greedy** | $\arg\max_i z_i$ | `temperature = 0` | Deterministic; risks repetitive loops |
+| **Temperature** $\tau$ | $z_i / \tau$ before softmax | `0.2 – 1.2` | Low = sharp/factual, high = flat/creative |
+| **Top-$k$** | Keep $k$ highest logits | `20 – 100` | Fixed cutoff; prunes long tail |
+| **Top-$p$ (nucleus)** | Smallest prefix with $\sum p \ge p_{\text{cut}}$ | `0.85 – 0.95` | Adaptive pool width; always keep top-1 |
+| **Min-$p$** | Keep $p_i \ge p_{\min} \cdot p_{\max}$ | `0.05 – 0.15` | Scales directly with peak confidence |
+| **Repetition penalty** $\theta$ | $z_i / \theta$ if $z_i \gt 0$ else $z_i \cdot \theta$ | `1.05 – 1.30` | Suppresses previously generated tokens |
+
+```python
+def decode_probs(
+    logits: torch.Tensor,
+    seen: list[int],
+    temperature: float = 0.8,
+    top_p: float = 0.9,
+    min_p: float = 0.05,
+    rep_penalty: float = 1.2,
+) -> torch.Tensor:
+    z = logits.clone()
+    for idx in set(seen):
+        z[idx] = z[idx] / rep_penalty if z[idx] > 0 else z[idx] * rep_penalty
+    z = z / temperature
+    s_z, s_idx = torch.sort(z, descending=True)
+    cum = torch.cumsum(F.softmax(s_z, dim=-1), dim=-1)
+    rem = cum > top_p
+    rem[1:] = rem[:-1].clone()
+    rem[0] = False
+    out = torch.empty_like(z)
+    out[s_idx] = s_z.masked_fill(rem, float("-inf"))
+    p_tmp = F.softmax(out, dim=-1)
+    out = out.masked_fill(p_tmp < min_p * p_tmp.max(), float("-inf"))
+    return F.softmax(out, dim=-1)
+
+
+probs = decode_probs(torch.tensor([3.0, 2.4, 1.5, 0.2, -1.5]), seen=[0])
+print(f"probs={[round(v, 3) for v in probs.tolist()]}, sum={probs.sum().item():.3f}")
+```
+
+```text title="Output"
+probs=[0.461, 0.407, 0.132, 0.0, 0.0], sum=1.000
+```
+
+## Gotchas
+
+- **Applying `softmax` before `F.cross_entropy`:** `F.cross_entropy` expects raw logits and applies `log_softmax` internally; passing probabilities destroys initial loss and gradients.
+- **Weight decay on 1D norms/biases:** Always split AdamW parameters so `RMSNorm.weight` and biases get `weight_decay = 0.0`.
+- **Dividing negative logits by repetition penalty:** Dividing `-2.0` by `1.3` makes it `-1.54` (*higher*!). Multiply negative logits by `penalty` instead.
+- **Missing `pos_offset` in KV-cached decode:** Always index positional embeddings (or RoPE) starting at `kv_caches[0][0].size(2)`, never `0`.
+- **Top-$p$ dropping the top-1 token:** When `top1_prob > p`, a naive `cum_probs > p` mask wipes out *every* token and causes `NaN` in `multinomial`. Shift the mask right by 1 and set `remove[0] = False`.
+- **Comparing perplexity across tokenizers:** Raw perplexity depends on vocabulary granularity; always compare **bits-per-byte (BPB)** across different tokenizers.

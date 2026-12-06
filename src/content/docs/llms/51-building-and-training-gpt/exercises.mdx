@@ -1,0 +1,2180 @@
+---
+title: "51. Building and training a GPT model — Exercises"
+description: 25 hands-on exercises covering RMSNorm, SwiGLU, Pre-LN residual blocks, weight tying, perplexity, bits-per-byte, selective AdamW, cosine warmup, gradient accumulation, KV-cache equivalence, and decoding samplers.
+sidebar:
+  order: 2
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Practice every architectural block, pre-training recipe, KV-cache invariant, and sampling rule from [module 51](/llms/51-building-and-training-gpt/). Each exercise runs independently after the shared setup block below.
+
+## Setup
+
+Run this cell once before working through the exercises. It configures reproducible single-thread PyTorch and builds the `data/reviews.csv` token stream.
+
+```python setup
+import math
+import re
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+lines = [
+    f"<{row.sentiment}> {row.text.strip()} <eos>"
+    for row in reviews.itertuples()
+]
+corpus = " ".join(lines)
+tokens = re.findall(r"<[^>]+>|[A-Za-z0-9']+|[.,!?]", corpus.lower())
+vocab = sorted(set(tokens))
+stoi = {tok: i for i, tok in enumerate(vocab)}
+itos = {i: tok for i, tok in enumerate(vocab)}
+data_ids = torch.tensor([stoi[tok] for tok in tokens], dtype=torch.long)
+split = int(0.85 * len(data_ids))
+train_ids, val_ids = data_ids[:split], data_ids[split:]
+bytes_per_token = len(corpus.encode("utf-8")) / len(tokens)
+```
+
+## Warm-up
+
+### M51-W01 · Implement RMSNorm from scratch
+
+<Badge text="Warm-up" variant="tip" />
+
+Write an `RMSNorm(nn.Module)` class with parameter `weight` initialized to ones and default `eps=1e-6`. Apply it to `x = torch.tensor([[3.0, 4.0, 0.0, 5.0]])` and print the input RMS, output RMS, and output mean rounded to 4 decimals.
+
+```text title="Expected output"
+rms_in=3.5355, rms_out=1.0000, mean_out=0.8485
+```
+
+```python norun title="Starter"
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        # TODO: store eps and register learnable weight of ones
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # TODO: divide x by its root-mean-square across dim=-1 and scale by weight
+        pass
+
+
+x = torch.tensor([[3.0, 4.0, 0.0, 5.0]])
+# TODO: apply RMSNorm(4) and print RMS before, RMS after, and mean after
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Unlike LayerNorm, RMSNorm does **not** subtract the mean, so the output mean stays non-zero while its RMS becomes `1.0000`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x / rms) * self.weight
+
+
+x = torch.tensor([[3.0, 4.0, 0.0, 5.0]])
+norm = RMSNorm(dim=4)
+y = norm(x)
+rms_in = x.pow(2).mean().sqrt().item()
+rms_out = y.pow(2).mean().sqrt().item()
+mean_out = y.mean().item()
+print(f"rms_in={rms_in:.4f}, rms_out={rms_out:.4f}, mean_out={mean_out:.4f}")
+assert abs(rms_out - 1.0) < 1e-4
+assert mean_out > 0.5
+```
+
+```text title="Output"
+rms_in=3.5355, rms_out=1.0000, mean_out=0.8485
+```
+
+**How it works:**
+
+1. `x.pow(2).mean(dim=-1, keepdim=True)` averages the squared entries along the feature axis while keeping dimensions aligned for broadcasting.
+2. Dividing by `rms` normalizes the vector's root-mean-square magnitude to 1 while leaving the mean untouched.
+
+</details>
+
+### M51-W02 · Predict the output: Step-0 loss and perplexity
+
+<Badge text="Warm-up" variant="tip" />
+
+**Predict the output:** Before running the code below, compute by hand what cross-entropy loss (in nats) and perplexity a uniform logit vector (`torch.zeros`) produces for our review vocabulary size `V = len(vocab)` (`402`).
+
+**Acceptance criteria:**
+
+- Write your predicted loss (to 3 decimals) and perplexity (to 1 decimal) before checking the solution.
+- Confirm your numbers match the verified output in the solution.
+
+```python norun title="Starter"
+v_size = len(vocab)
+zero_logits = torch.zeros(16, v_size)
+targets = train_ids[:16]
+loss = F.cross_entropy(zero_logits, targets)
+ppl = math.exp(loss.item())
+print(f"loss={loss.item():.3f}, ppl={ppl:.1f}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+When all logits are equal to `0.0`, `softmax` assigns probability $1 / V$ to every token.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Cross-entropy on a single ground-truth class with probability $1/V$ is $-\ln(1/V) = \ln(V)$, and $\exp(\ln(V)) = V$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+v_size = len(vocab)
+zero_logits = torch.zeros(16, v_size)
+targets = train_ids[:16]
+loss = F.cross_entropy(zero_logits, targets)
+ppl = math.exp(loss.item())
+print(f"loss={loss.item():.3f}, ppl={ppl:.1f}")
+assert abs(loss.item() - math.log(v_size)) < 1e-5
+assert abs(ppl - v_size) < 1e-3
+```
+
+```text title="Output"
+loss=5.996, ppl=402.0
+```
+
+**How it works:**
+
+1. Equal logits produce a uniform distribution $p_i = 1 / 402$ regardless of which target token appears.
+2. The average negative log-likelihood is $\ln(402) \approx 5.996$, and $\exp(\ln(402)) = 402.0$ — the exact vocabulary size.
+
+</details>
+
+### M51-W03 · Convert cross-entropy to perplexity and bits-per-byte
+
+<Badge text="Warm-up" variant="tip" />
+
+Two models evaluate the same validation reviews (`10,000` UTF-8 bytes): Model A uses a character tokenizer (`10,000` tokens) and gets loss `1.45` nats/token; Model B uses a word tokenizer (`2,000` tokens) and gets loss `2.10` nats/token. Compute perplexity and bits-per-byte (BPB) for both models and print which model compresses the text better.
+
+```text title="Expected output"
+Model A (char): PPL=4.26, BPB=2.092
+Model B (word): PPL=8.17, BPB=0.606
+Better compressor: Model B (word)
+```
+
+```python norun title="Starter"
+n_bytes = 10_000
+models = [
+    ("Model A (char)", 1.45, 10_000),
+    ("Model B (word)", 2.10, 2_000),
+]
+# TODO: compute PPL and BPB for each model and print the winner by BPB
+```
+
+<details>
+<summary>Hint 1</summary>
+
+$\text{BPB} = \frac{\text{loss} \times N_{\text{tokens}}}{\ln(2) \times N_{\text{bytes}}}$.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Lower BPB means fewer bits needed per UTF-8 byte — even when per-token perplexity is higher!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+n_bytes = 10_000
+models = [
+    ("Model A (char)", 1.45, 10_000),
+    ("Model B (word)", 2.10, 2_000),
+]
+results = []
+for name, loss_val, n_toks in models:
+    ppl = math.exp(loss_val)
+    bpb = (loss_val * n_toks) / (math.log(2) * n_bytes)
+    results.append((name, ppl, bpb))
+    print(f"{name}: PPL={ppl:.2f}, BPB={bpb:.3f}")
+
+winner = min(results, key=lambda r: r[2])[0]
+print(f"Better compressor: {winner}")
+assert winner == "Model B (word)"
+```
+
+```text title="Output"
+Model A (char): PPL=4.26, BPB=2.092
+Model B (word): PPL=8.17, BPB=0.606
+Better compressor: Model B (word)
+```
+
+**How it works:**
+
+1. Although Model A has lower per-token perplexity (`4.26` vs. `8.17`), it pays that cost once per byte (`2.092` bits/byte).
+2. Model B pays `2.10` nats only once every 5 bytes (`0.606` bits/byte), compressing the exact same reviews more than 3× better.
+
+</details>
+
+### M51-W04 · Compute SwiGLU hidden width for parameter parity
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `swiglu_hidden_dim(d_model, multiple_of=64)` that computes $\frac{8}{3} d_{\text{model}}$ and rounds up to the nearest multiple of `multiple_of`. Print the hidden width for `d_model` in `[48, 256, 768, 4096]` using `multiple_of=64` (and `multiple_of=8` for `48`).
+
+```text title="Expected output"
+d_model=  48 -> hidden_dim=128
+d_model= 256 -> hidden_dim=704
+d_model= 768 -> hidden_dim=2048
+d_model=4096 -> hidden_dim=10944
+```
+
+```python norun title="Starter"
+def swiglu_hidden_dim(d_model: int, multiple_of: int = 64) -> int:
+    # TODO: compute (8/3) * d_model and round up to a multiple of multiple_of
+    pass
+
+
+for d, mult in [(48, 8), (256, 64), (768, 64), (4096, 64)]:
+    print(f"d_model={d:4d} -> hidden_dim={swiglu_hidden_dim(d, mult)}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `math.ceil((8 * d_model / 3) / multiple_of) * multiple_of`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Check `d_model=4096, multiple_of=64`: $\frac{8}{3} \times 4096 = 10922.67$, which rounds up to `10944` (or `11008` when `multiple_of=256`, as in LLaMA-7B!).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def swiglu_hidden_dim(d_model: int, multiple_of: int = 64) -> int:
+    raw = (8 * d_model) / 3
+    return int(math.ceil(raw / multiple_of) * multiple_of)
+
+
+out = []
+for d, mult in [(48, 8), (256, 64), (768, 64), (4096, 64)]:
+    h = swiglu_hidden_dim(d, mult)
+    out.append(h)
+    print(f"d_model={d:4d} -> hidden_dim={h}")
+
+assert out == [128, 704, 2048, 10944]
+```
+
+```text title="Output"
+d_model=  48 -> hidden_dim=128
+d_model= 256 -> hidden_dim=704
+d_model= 768 -> hidden_dim=2048
+d_model=4096 -> hidden_dim=10944
+```
+
+**How it works:**
+
+1. Three matrices of shape `(d, h)` match two matrices of shape `(d, 4d)` when $h = \frac{8}{3} d$.
+2. Rounding up to a multiple of 64 (or 256 on GPUs) aligns tensor cores for maximum matrix-multiply throughput.
+
+</details>
+
+### M51-W05 · Count MiniGPT parameters with and without weight tying
+
+<Badge text="Warm-up" variant="tip" />
+
+Write a function `count_gpt_params(vocab_size, block_size, d_model, n_layers, tied=True)` for a bias-free Pre-LN MiniGPT (token + positional embeddings, $L$ blocks of `4*d*d` attention + `3*d*ff_dim` SwiGLU with `ff_dim = int(round((8/3)*d_model/8)*8)`, `2*L + 1` RMSNorm vectors, and an optional untied LM head). Print tied vs. untied totals and percentage saved for `(vocab_size=len(vocab), block_size=32, d_model=48, n_layers=2)`.
+
+```text title="Expected output"
+tied=76,368, untied=95,664, saved=20.2%
+```
+
+```python norun title="Starter"
+def count_gpt_params(
+    vocab_size: int,
+    block_size: int,
+    d_model: int,
+    n_layers: int,
+    tied: bool = True,
+) -> int:
+    # TODO: sum embeddings, attention, SwiGLU, RMSNorms, and optional untied LM head
+    pass
+
+
+# TODO: compute tied, untied, and percentage saved
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Untied simply adds one extra `vocab_size * d_model` matrix for `lm_head`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Percentage saved relative to the untied model is `100 * (untied - tied) / untied`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def count_gpt_params(
+    vocab_size: int,
+    block_size: int,
+    d_model: int,
+    n_layers: int,
+    tied: bool = True,
+) -> int:
+    ff_dim = int(round((8 / 3) * d_model / 8) * 8)
+    emb = (vocab_size + block_size) * d_model
+    attn = n_layers * 4 * d_model * d_model
+    ffn = n_layers * 3 * d_model * ff_dim
+    norms = (2 * n_layers + 1) * d_model
+    head = 0 if tied else vocab_size * d_model
+    return emb + attn + ffn + norms + head
+
+
+tied_n = count_gpt_params(len(vocab), 32, 48, 2, tied=True)
+untied_n = count_gpt_params(len(vocab), 32, 48, 2, tied=False)
+saved_pct = 100.0 * (untied_n - tied_n) / untied_n
+print(f"tied={tied_n:,}, untied={untied_n:,}, saved={saved_pct:.1f}%")
+assert untied_n - tied_n == len(vocab) * 48
+assert tied_n == 76_368
+```
+
+```text title="Output"
+tied=76,368, untied=95,664, saved=20.2%
+```
+
+**How it works:**
+
+1. Tying `lm_head.weight` to `tok_emb.weight` removes $402 \times 48 = 19{,}296$ parameters.
+2. On compact models, weight tying saves over 20% of the total parameter budget without hurting quality.
+
+</details>
+
+### M51-W06 · Implement temperature-scaled softmax
+
+<Badge text="Warm-up" variant="tip" />
+
+Given raw logits `z = torch.tensor([3.0, 2.0, 1.0, 0.0])`, compute temperature-scaled probabilities and Shannon entropy $H(p) = -\sum_i p_i \ln p_i$ for $\tau \in \{0.25, 1.0, 2.5\}$. Print `top1_prob` and entropy for each temperature.
+
+```text title="Expected output"
+tau=0.25 | top1=0.9817 | entropy=0.0931
+tau=1.00 | top1=0.6439 | entropy=0.9475
+tau=2.50 | top1=0.4131 | entropy=1.2927
+```
+
+```python norun title="Starter"
+z = torch.tensor([3.0, 2.0, 1.0, 0.0])
+for tau in [0.25, 1.0, 2.5]:
+    # TODO: compute softmax(z / tau) and entropy
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`probs = F.softmax(z / tau, dim=-1)` and `entropy = -(probs * probs.clamp_min(1e-12).log()).sum().item()`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Entropy should strictly increase as $\tau$ increases from `0.25` to `2.5`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+z = torch.tensor([3.0, 2.0, 1.0, 0.0])
+entropies = []
+for tau in [0.25, 1.0, 2.5]:
+    probs = F.softmax(z / tau, dim=-1)
+    entropy = -(probs * probs.clamp_min(1e-12).log()).sum().item()
+    entropies.append(entropy)
+    print(f"tau={tau:4.2f} | top1={probs.max().item():.4f} | entropy={entropy:.4f}")
+
+assert entropies[0] < entropies[1] < entropies[2]
+```
+
+```text title="Output"
+tau=0.25 | top1=0.9817 | entropy=0.0931
+tau=1.00 | top1=0.6439 | entropy=0.9475
+tau=2.50 | top1=0.4131 | entropy=1.2927
+```
+
+**How it works:**
+
+1. Dividing by $\tau \lt 1$ stretches logit gaps so softmax concentrates almost all mass on the highest token.
+2. Dividing by $\tau \gt 1$ compresses logit gaps, increasing entropy toward $\ln(4) \approx 1.386$.
+
+</details>
+
+### M51-W07 · Fix the bug: Greedy vs. stochastic sampling on logits
+
+<Badge text="Warm-up" variant="tip" />
+
+**Fix the bug:** The starter snippet intends to sample 1,000 draws from `logits = torch.tensor([2.5, 1.5, 0.5, -0.5])` using `torch.multinomial`, and verify that empirical frequencies match `F.softmax(logits, dim=-1)` within `0.04`. It crashes because raw logits contain negative numbers and do not sum to 1. Fix it!
+
+```text title="Expected output"
+probs=[0.644, 0.237, 0.087, 0.032]
+emp  =[0.669, 0.209, 0.098, 0.024], max_err=0.0279
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+logits = torch.tensor([2.5, 1.5, 0.5, -0.5])
+# BUG: multinomial expects non-negative weights/probabilities, not raw logits
+draws = torch.multinomial(logits, num_samples=1000, replacement=True)
+print(draws[:5])
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Convert `logits` to probabilities via `probs = F.softmax(logits, dim=-1)` before passing them to `torch.multinomial`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Use `torch.bincount(draws, minlength=len(logits)).float() / len(draws)` to compare empirical frequencies against `probs`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+logits = torch.tensor([2.5, 1.5, 0.5, -0.5])
+probs = F.softmax(logits, dim=-1)
+draws = torch.multinomial(probs, num_samples=1000, replacement=True)
+emp = torch.bincount(draws, minlength=len(logits)).float() / len(draws)
+max_err = (emp - probs).abs().max().item()
+print(f"probs={[round(v, 3) for v in probs.tolist()]}")
+print(f"emp  ={[round(v, 3) for v in emp.tolist()]}, max_err={max_err:.4f}")
+assert max_err < 0.04
+```
+
+```text title="Output"
+probs=[0.644, 0.237, 0.087, 0.032]
+emp  =[0.669, 0.209, 0.098, 0.024], max_err=0.0279
+```
+
+**How it works:**
+
+1. `torch.multinomial` rejects negative entries because it treats its input as unnormalized probability weights, not log-odds.
+2. Applying `F.softmax(logits, dim=-1)` maps real-valued logits onto the probability simplex so draws match the target distribution.
+
+</details>
+
+### M51-W08 · Calculate KV-cache memory footprint in megabytes
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `kv_cache_mb(n_layers, n_kv_heads, head_dim, seq_len, batch_size=1, bytes_per_elem=2)` and calculate the FP16 KV-cache size (in MiB, dividing by $1024^2$) for a 32-layer model (`head_dim=128`, `seq_len=2048`, `batch_size=4`) under: (a) standard MHA (`n_kv_heads=32`), (b) GQA (`n_kv_heads=8`), and (c) MQA (`n_kv_heads=1`).
+
+```text title="Expected output"
+MHA=4096.0 MiB | GQA=1024.0 MiB | MQA=128.0 MiB
+```
+
+```python norun title="Starter"
+def kv_cache_mb(
+    n_layers: int,
+    n_kv_heads: int,
+    head_dim: int,
+    seq_len: int,
+    batch_size: int = 1,
+    bytes_per_elem: int = 2,
+) -> float:
+    # TODO: 2 (K and V) * layers * batch * seq_len * n_kv_heads * head_dim * bytes
+    pass
+
+
+# TODO: compute for MHA (32), GQA (8), MQA (1) at seq_len=2048, batch_size=4
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Do not forget the factor of `2` for storing both **Keys** and **Values**, plus `bytes_per_elem = 2` for FP16/BF16.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+At `n_kv_heads=32`, `batch_size=4`, `seq_len=2048`, total elements = $2 \times 32 \times 4 \times 2048 \times 32 \times 128$, times 2 bytes.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def kv_cache_mb(
+    n_layers: int,
+    n_kv_heads: int,
+    head_dim: int,
+    seq_len: int,
+    batch_size: int = 1,
+    bytes_per_elem: int = 2,
+) -> float:
+    n_bytes = (
+        2 * n_layers * batch_size * seq_len * n_kv_heads * head_dim * bytes_per_elem
+    )
+    return n_bytes / (1024**2)
+
+
+mha = kv_cache_mb(32, 32, 128, 2048, batch_size=4)
+gqa = kv_cache_mb(32, 8, 128, 2048, batch_size=4)
+mqa = kv_cache_mb(32, 1, 128, 2048, batch_size=4)
+print(f"MHA={mha:.1f} MiB | GQA={gqa:.1f} MiB | MQA={mqa:.1f} MiB")
+assert abs(mha / gqa - 4.0) < 1e-6
+assert abs(mha / mqa - 32.0) < 1e-6
+```
+
+```text title="Output"
+MHA=4096.0 MiB | GQA=1024.0 MiB | MQA=128.0 MiB
+```
+
+**How it works:**
+
+1. KV-cache memory scales linearly with `n_kv_heads`, `batch_size`, and `seq_len`.
+2. Switching from 32 KV heads (MHA) to 8 KV heads (GQA) immediately cuts serving RAM by 4×, letting you serve 4× more concurrent users.
+
+</details>
+
+## Core
+
+### M51-C01 · Build a SwiGLU feed-forward module from scratch
+
+<Badge text="Core" variant="note" />
+
+Implement `SwiGLU(dim, hidden_dim)` with three bias-free linear layers (`w_gate`, `w_up`, `w_down`). Test it on a `(2, 8, 48)` tensor with `hidden_dim=128`, verify the output shape matches the input shape, verify that setting `w_gate` weights to a large negative constant (`-20.0`) suppresses output norm near zero (demonstrating the dimmer gate), and print both output norms.
+
+```text title="Expected output"
+shape=(2, 8, 48), open_norm=2.0613, closed_norm=0.000000
+```
+
+```python norun title="Starter"
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        # TODO: create w_gate, w_up, w_down without bias
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # TODO: return w_down(F.silu(w_gate(x)) * w_up(x))
+        pass
+
+
+# TODO: compare normal output norm vs. gated-off output norm
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`F.silu(z)` is $z \cdot \sigma(z)$. For $z \ll 0$, $\sigma(z) \approx 0$, so `F.silu(z) ≈ 0`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Use `with torch.no_grad(): ffn.w_gate.weight.fill_(-20.0)` and pass positive input `x_pos = torch.ones(2, 8, 48)` so `w_gate(x_pos)` is strongly negative.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+torch.manual_seed(42)
+ffn = SwiGLU(dim=48, hidden_dim=128)
+x_pos = torch.ones(2, 8, 48)
+y_open = ffn(x_pos)
+
+with torch.no_grad():
+    ffn.w_gate.weight.fill_(-20.0)
+y_closed = ffn(x_pos)
+
+norm_open = y_open.norm().item()
+norm_closed = y_closed.norm().item()
+print(
+    f"shape={tuple(y_open.shape)}, "
+    f"open_norm={norm_open:.4f}, closed_norm={norm_closed:.6f}"
+)
+assert y_open.shape == x_pos.shape
+assert norm_closed < 1e-5
+```
+
+```text title="Output"
+shape=(2, 8, 48), open_norm=2.0613, closed_norm=0.000000
+```
+
+**How it works:**
+
+1. `w_up(x)` builds candidate feature activations while `F.silu(w_gate(x))` acts as a smooth per-channel dimmer switch.
+2. When `w_gate` outputs strongly negative values, SiLU drives the gate to zero, silencing the output even though `w_up(x)` is unchanged.
+
+</details>
+
+### M51-C02 · Compare Pre-LN vs. Post-LN gradient flow through 10 blocks
+
+<Badge text="Core" variant="note" />
+
+Build a 10-layer residual MLP (`dim=32`, weights initialized with `std=0.25`) in both **Pre-LN** (`x = x + F.silu(layer(norm(x)))`) and **Post-LN** (`x = norm(x + F.silu(layer(x)))`) variants using `RMSNorm`. Backpropagate `out.pow(2).mean()` on `torch.randn(8, 10, 32)` and print the ratio `grad_layer_1 / grad_layer_10` for both designs.
+
+```text title="Expected output"
+Pre-LN : g1=2.3688, g10=5.3667, ratio=0.44
+Post-LN: g1=0.0000, g10=0.0000, ratio=0.07
+```
+
+```python norun title="Starter"
+# TODO: implement RMSNorm and 10-layer Pre-LN vs. Post-LN comparison
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Reset `torch.manual_seed(42)` before creating each network so both start with the exact same layer weights.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Check `net.layers[0].weight.grad.norm()` divided by `net.layers[-1].weight.grad.norm()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        inv_rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * inv_rms * self.weight
+
+
+class ResidualStack(nn.Module):
+    def __init__(self, dim: int, depth: int, pre_ln: bool) -> None:
+        super().__init__()
+        self.pre_ln = pre_ln
+        self.norms = nn.ModuleList([RMSNorm(dim) for _ in range(depth)])
+        self.layers = nn.ModuleList(
+            [nn.Linear(dim, dim, bias=False) for _ in range(depth)]
+        )
+        for layer in self.layers:
+            nn.init.normal_(layer.weight, std=0.25)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for norm, layer in zip(self.norms, self.layers):
+            if self.pre_ln:
+                x = x + F.silu(layer(norm(x)))
+            else:
+                x = norm(x + F.silu(layer(x)))
+        return x
+
+
+torch.manual_seed(42)
+x = torch.randn(8, 10, 32)
+ratios = {}
+for name, pre in [("Pre-LN", True), ("Post-LN", False)]:
+    torch.manual_seed(42)
+    stack = ResidualStack(dim=32, depth=10, pre_ln=pre)
+    stack(x).pow(2).mean().backward()
+    g1 = stack.layers[0].weight.grad.norm().item()
+    g10 = stack.layers[-1].weight.grad.norm().item()
+    ratios[name] = g1 / g10
+    print(f"{name:7s}: g1={g1:.4f}, g10={g10:.4f}, ratio={ratios[name]:.2f}")
+
+assert abs(ratios["Pre-LN"] - 1.0) < abs(ratios["Post-LN"] - 1.0)
+```
+
+```text title="Output"
+Pre-LN : g1=2.3688, g10=5.3667, ratio=0.44
+Post-LN: g1=0.0000, g10=0.0000, ratio=0.07
+```
+
+**How it works:**
+
+1. Pre-LN keeps the main residual highway completely unnormalized, preserving an identity gradient path from layer 10 back to layer 1.
+2. Post-LN passes the highway through 10 consecutive RMSNorm Jacobians, distorting early-layer gradient magnitudes relative to the top layer.
+
+</details>
+
+### M51-C03 · Split model parameters into AdamW decay and no-decay groups
+
+<Badge text="Core" variant="note" />
+
+Write `make_adamw_groups(model, weight_decay=0.1)` that returns two parameter-group dictionaries for `torch.optim.AdamW`: 2D+ tensors (`p.ndim >= 2`) with `weight_decay`, and 1D tensors (`p.ndim < 2`) with `weight_decay=0.0`. Test it on a small `nn.Sequential(nn.Linear(16, 32), nn.LayerNorm(32), nn.Linear(32, 8, bias=False))` and print parameter counts per group.
+
+```text title="Expected output"
+decay: 2 tensors (768 params)
+no_decay: 3 tensors (96 params)
+```
+
+```python norun title="Starter"
+def make_adamw_groups(model: nn.Module, weight_decay: float = 0.1) -> list[dict]:
+    # TODO: split trainable parameters into ndim >= 2 (decay) and ndim < 2 (no decay)
+    pass
+
+
+net = nn.Sequential(
+    nn.Linear(16, 32),
+    nn.LayerNorm(32),
+    nn.Linear(32, 8, bias=False),
+)
+# TODO: print count of tensors and scalars in each group
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Filter with `p.requires_grad` and `p.ndim >= 2` vs. `p.ndim < 2`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+`nn.Linear(16, 32)` has a 2D weight (`512`) and a 1D bias (`32`); `nn.LayerNorm(32)` has two 1D tensors (`32` + `32`); `nn.Linear(32, 8, bias=False)` has one 2D weight (`256`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def make_adamw_groups(model: nn.Module, weight_decay: float = 0.1) -> list[dict]:
+    decay = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
+    no_decay = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
+    return [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+
+
+net = nn.Sequential(
+    nn.Linear(16, 32),
+    nn.LayerNorm(32),
+    nn.Linear(32, 8, bias=False),
+)
+groups = make_adamw_groups(net, weight_decay=0.1)
+d_cnt = sum(p.numel() for p in groups[0]["params"])
+nd_cnt = sum(p.numel() for p in groups[1]["params"])
+print(f"decay: {len(groups[0]['params'])} tensors ({d_cnt} params)")
+print(f"no_decay: {len(groups[1]['params'])} tensors ({nd_cnt} params)")
+assert d_cnt == 16 * 32 + 32 * 8
+assert nd_cnt == 32 + 32 + 32
+```
+
+```text title="Output"
+decay: 2 tensors (768 params)
+no_decay: 3 tensors (96 params)
+```
+
+**How it works:**
+
+1. Checking `p.ndim >= 2` cleanly separates weight matrices (and embedding tables) from 1D biases and normalization gains without brittle string matching.
+2. Passing `groups` to `torch.optim.AdamW(groups, lr=1e-3)` applies decoupled decay only where it improves generalization.
+
+</details>
+
+### M51-C04 · Implement linear warmup plus cosine decay learning rate schedule
+
+<Badge text="Core" variant="note" />
+
+Write `cosine_warmup_lr(step, total_steps, warmup_steps, max_lr, min_lr)`. With `total_steps=200`, `warmup_steps=20`, `max_lr=1e-2`, `min_lr=1e-3`, print the learning rate at steps `[0, 9, 19, 110, 199]`.
+
+```text title="Expected output"
+step=  0 -> lr=0.000500
+step=  9 -> lr=0.005000
+step= 19 -> lr=0.010000
+step=110 -> lr=0.005461
+step=199 -> lr=0.001000
+```
+
+```python norun title="Starter"
+def cosine_warmup_lr(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    max_lr: float,
+    min_lr: float,
+) -> float:
+    # TODO: linear ramp on [0, warmup_steps), cosine decay on [warmup_steps, total_steps)
+    pass
+
+
+for s in [0, 9, 19, 110, 199]:
+    lr = cosine_warmup_lr(s, total_steps=200, warmup_steps=20, max_lr=1e-2, min_lr=1e-3)
+    print(f"step={s:3d} -> lr={lr:.6f}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For `step < warmup_steps`, return `max_lr * (step + 1) / warmup_steps` so step `warmup_steps - 1` hits `max_lr`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+For the cosine phase, set `progress = (step - warmup_steps) / (total_steps - warmup_steps - 1)` (or `total_steps - warmup_steps`) so the curve smoothly decays from `max_lr` to `min_lr`. Use `progress = (step - warmup_steps) / max(1, total_steps - warmup_steps - 1)` so the final step `199` reaches `min_lr` exactly.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def cosine_warmup_lr(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    max_lr: float,
+    min_lr: float,
+) -> float:
+    if step < warmup_steps:
+        return max_lr * (step + 1) / warmup_steps
+    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps - 1)
+    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+lrs = {}
+for s in [0, 9, 19, 110, 199]:
+    lrs[s] = cosine_warmup_lr(s, 200, 20, 1e-2, 1e-3)
+    print(f"step={s:3d} -> lr={lrs[s]:.6f}")
+
+assert abs(lrs[19] - 1e-2) < 1e-9
+assert abs(lrs[199] - 1e-3) < 1e-9
+assert lrs[0] < lrs[9] < lrs[19]
+assert lrs[19] > lrs[110] > lrs[199]
+```
+
+```text title="Output"
+step=  0 -> lr=0.000500
+step=  9 -> lr=0.005000
+step= 19 -> lr=0.010000
+step=110 -> lr=0.005461
+step=199 -> lr=0.001000
+```
+
+**How it works:**
+
+1. During warmup, the learning rate climbs linearly from `0.0005` at step 0 to `0.0100` at step 19.
+2. During cosine decay, `0.5 * (1 + cos(pi * progress))` glides smoothly from `1.0` to `0.0`, ending right on `min_lr = 0.0010` at step 199.
+
+</details>
+
+### M51-C05 · Verify gradient accumulation equals a larger batch
+
+<Badge text="Core" variant="note" />
+
+Create two identical linear classifiers `nn.Linear(16, 10)` (`seed=42`). Compute gradients on one full batch of `32` samples for model A, and accumulate `K = 4` micro-batches of `8` samples (dividing each micro-loss by `4`) for model B. Print the maximum absolute difference between their weight gradients and confirm it is below `1e-6`.
+
+```text title="Expected output"
+max_weight_grad_diff=2.98e-08, max_bias_grad_diff=1.49e-08
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+m_full = nn.Linear(16, 10)
+m_accum = nn.Linear(16, 10)
+m_accum.load_state_dict(m_full.state_dict())
+
+x = torch.randn(32, 16)
+y = torch.randint(0, 10, (32,))
+# TODO: run full batch on m_full and 4 micro-batches of 8 on m_accum, then compare grads
+```
+
+<details>
+<summary>Hint 1</summary>
+
+In the micro-batch loop, compute `loss = F.cross_entropy(m_accum(xm), ym) / 4` and call `loss.backward()` without zeroing gradients between micro-batches.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Compare `(m_full.weight.grad - m_accum.weight.grad).abs().max().item()` and the same for `.bias.grad`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+m_full = nn.Linear(16, 10)
+m_accum = nn.Linear(16, 10)
+m_accum.load_state_dict(m_full.state_dict())
+
+x = torch.randn(32, 16)
+y = torch.randint(0, 10, (32,))
+
+m_full.zero_grad()
+F.cross_entropy(m_full(x), y).backward()
+
+m_accum.zero_grad()
+k = 4
+for i in range(k):
+    xm = x[i * 8 : (i + 1) * 8]
+    ym = y[i * 8 : (i + 1) * 8]
+    (F.cross_entropy(m_accum(xm), ym) / k).backward()
+
+w_diff = (m_full.weight.grad - m_accum.weight.grad).abs().max().item()
+b_diff = (m_full.bias.grad - m_accum.bias.grad).abs().max().item()
+print(f"max_weight_grad_diff={w_diff:.2e}, max_bias_grad_diff={b_diff:.2e}")
+assert w_diff < 1e-6 and b_diff < 1e-6
+```
+
+```text title="Output"
+max_weight_grad_diff=2.98e-08, max_bias_grad_diff=1.49e-08
+```
+
+**How it works:**
+
+1. Because `F.cross_entropy` defaults to `reduction="mean"`, averaging the means of 4 equal micro-batches (`loss / 4`) equals the mean over all 32 examples.
+2. PyTorch accumulates `.grad += ...` across `.backward()` calls until you explicitly call `zero_grad()`.
+
+</details>
+
+### M51-C06 · Fix the bug: Repetition penalty on negative logits
+
+<Badge text="Core" variant="note" />
+
+**Fix the bug:** The starter function divides every seen token's logit by `penalty`, which accidentally **raises** negative logits closer to zero! Fix `apply_repetition_penalty(logits, seen_ids, penalty)` so both positive and negative seen logits move downward, without mutating the caller's tensor. Test on `logits = torch.tensor([2.0, -2.0, 1.0, -1.0])`, `seen_ids = [0, 1]`, `penalty = 1.5`.
+
+```text title="Expected output"
+raw      =[2.0, -2.0, 1.0, -1.0]
+penalized=[1.333, -3.0, 1.0, -1.0]
+```
+
+```python norun title="Starter"
+def apply_repetition_penalty(
+    logits: torch.Tensor, seen_ids: list[int], penalty: float = 1.5
+) -> torch.Tensor:
+    # BUG 1: mutates in place; BUG 2: dividing a negative logit raises it!
+    for idx in seen_ids:
+        logits[idx] = logits[idx] / penalty
+    return logits
+
+
+raw = torch.tensor([2.0, -2.0, 1.0, -1.0])
+# TODO: apply fixed repetition penalty and verify both seen tokens decreased
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Start with `out = logits.clone()` and iterate over `set(seen_ids)` so duplicate IDs in history are not penalized multiple times.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+If `out[idx] > 0`, divide by `penalty`; otherwise multiply by `penalty`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def apply_repetition_penalty(
+    logits: torch.Tensor, seen_ids: list[int], penalty: float = 1.5
+) -> torch.Tensor:
+    out = logits.clone()
+    for idx in set(seen_ids):
+        if out[idx] > 0:
+            out[idx] = out[idx] / penalty
+        else:
+            out[idx] = out[idx] * penalty
+    return out
+
+
+raw = torch.tensor([2.0, -2.0, 1.0, -1.0])
+penalized = apply_repetition_penalty(raw, seen_ids=[0, 1, 1], penalty=1.5)
+print(f"raw      ={raw.tolist()}")
+print(f"penalized={[round(v, 3) for v in penalized.tolist()]}")
+assert raw[0].item() == 2.0 and raw[1].item() == -2.0
+assert penalized[0] < raw[0] and penalized[1] < raw[1]
+assert abs(penalized[1].item() - (-3.0)) < 1e-6
+```
+
+```text title="Output"
+raw      =[2.0, -2.0, 1.0, -1.0]
+penalized=[1.333, -3.0, 1.0, -1.0]
+```
+
+**How it works:**
+
+1. `2.0 / 1.5 = 1.333` lowers the positive logit, while `-2.0 * 1.5 = -3.0` pushes the negative logit further negative.
+2. Deduplicating with `set(seen_ids)` prevents penalizing token `1` twice, and `.clone()` protects the original logits tensor.
+
+</details>
+
+### M51-C07 · Implement top-k logit filtering from scratch
+
+<Badge text="Core" variant="note" />
+
+Write `filter_top_k(logits, k)` that keeps only the `k` highest logits and sets all remaining entries to `-inf`. Apply it with `k=3` to `logits = torch.tensor([0.2, 3.1, -1.0, 2.5, 1.8, 0.9])`, compute the resulting softmax probabilities, and print the kept indices and their probabilities.
+
+```text title="Expected output"
+kept=[1, 3, 4], probs=[0.0, 0.549, 0.0, 0.3013, 0.1496, 0.0]
+```
+
+```python norun title="Starter"
+def filter_top_k(logits: torch.Tensor, k: int) -> torch.Tensor:
+    # TODO: keep only top-k logits, fill rest with -inf
+    pass
+
+
+logits = torch.tensor([0.2, 3.1, -1.0, 2.5, 1.8, 0.9])
+# TODO: filter with k=3 and print kept indices and softmax probabilities
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `vals, idx = torch.topk(logits, k)` and scatter them into `torch.full_like(logits, float("-inf"))`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+After `F.softmax(filtered, dim=-1)`, exactly `k` entries will have non-zero probability summing to `1.0`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def filter_top_k(logits: torch.Tensor, k: int) -> torch.Tensor:
+    out = torch.full_like(logits, float("-inf"))
+    vals, idx = torch.topk(logits, k)
+    out[idx] = vals
+    return out
+
+
+logits = torch.tensor([0.2, 3.1, -1.0, 2.5, 1.8, 0.9])
+filtered = filter_top_k(logits, k=3)
+probs = F.softmax(filtered, dim=-1)
+kept = torch.where(probs > 0)[0].tolist()
+print(f"kept={kept}, probs={[round(p, 4) for p in probs.tolist()]}")
+assert kept == [1, 3, 4]
+assert abs(probs.sum().item() - 1.0) < 1e-6
+```
+
+```text title="Output"
+kept=[1, 3, 4], probs=[0.0, 0.549, 0.0, 0.3013, 0.1496, 0.0]
+```
+
+**How it works:**
+
+1. `torch.topk` extracts the 3 largest scores (`3.1`, `2.5`, `1.8`) at positions `[1, 3, 4]`.
+2. Setting the other positions to `-inf` makes `exp(-inf) = 0.0` in softmax, automatically renormalizing the surviving tokens.
+
+</details>
+
+### M51-C08 · Implement top-p (nucleus) filtering keeping at least one token
+
+<Badge text="Core" variant="note" />
+
+Write `filter_top_p(logits, p)` that sorts logits descending, keeps the smallest prefix whose cumulative probability reaches `p` (always keeping at least the top-1 token even when `top1_prob > p`), and masks all other entries to `-inf`. Test on both a peaked vector `torch.tensor([8.0, 1.0, 0.0, -1.0])` and a flat vector `torch.tensor([1.0, 0.9, 0.8, 0.7])` with `p=0.70`, printing how many tokens survive in each case.
+
+```text title="Expected output"
+peaked: active=1, top1_prob=1.0000
+flat  : active=3, top1_prob=0.3672
+```
+
+```python norun title="Starter"
+def filter_top_p(logits: torch.Tensor, p: float) -> torch.Tensor:
+    # TODO: sort descending, mask tokens after cumsum crosses p, always keep top-1
+    pass
+
+
+peaked = torch.tensor([8.0, 1.0, 0.0, -1.0])
+flat = torch.tensor([1.0, 0.9, 0.8, 0.7])
+# TODO: print active token counts and top-1 prob after top-p (p=0.70)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `remove = cum_probs > p`, then shift right (`remove[1:] = remove[:-1].clone()`) and set `remove[0] = False` so the boundary token and top-1 token are never dropped.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Map `filtered` back to original index positions via `out = torch.empty_like(logits); out[sorted_idx] = filtered`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def filter_top_p(logits: torch.Tensor, p: float) -> torch.Tensor:
+    sorted_logits, sorted_idx = torch.sort(logits, descending=True)
+    probs = F.softmax(sorted_logits, dim=-1)
+    cum_probs = torch.cumsum(probs, dim=-1)
+    remove = cum_probs > p
+    remove[1:] = remove[:-1].clone()
+    remove[0] = False
+    filtered = sorted_logits.masked_fill(remove, float("-inf"))
+    out = torch.empty_like(logits)
+    out[sorted_idx] = filtered
+    return out
+
+
+peaked = torch.tensor([8.0, 1.0, 0.0, -1.0])
+flat = torch.tensor([1.0, 0.9, 0.8, 0.7])
+
+for name, vec in [("peaked", peaked), ("flat", flat)]:
+    probs = F.softmax(filter_top_p(vec, p=0.70), dim=-1)
+    active = int((probs > 0).sum().item())
+    print(f"{name:6s}: active={active}, top1_prob={probs.max().item():.4f}")
+
+assert int((F.softmax(filter_top_p(peaked, 0.70), dim=-1) > 0).sum()) == 1
+assert int((F.softmax(filter_top_p(flat, 0.70), dim=-1) > 0).sum()) == 3
+```
+
+```text title="Output"
+peaked: active=1, top1_prob=1.0000
+flat  : active=3, top1_prob=0.3672
+```
+
+**How it works:**
+
+1. On `peaked`, the top token already holds 99.9% probability (> `0.70`), so shifting the mask keeps strictly 1 token instead of crashing with all `-inf`.
+2. On `flat`, it takes 3 tokens for cumulative probability to exceed `0.70`, so the nucleus automatically widens to 3 candidates.
+
+</details>
+
+### M51-C09 · Implement min-p filtering and compare on peaked vs. flat logits
+
+<Badge text="Core" variant="note" />
+
+Write `filter_min_p(logits, min_p)` that keeps every token with $p_i \ge \text{min\_p} \cdot p_{\max}$ and sets the rest to `-inf`. Compare `min_p = 0.10` against `top_k = 3` on `peaked = torch.tensor([5.0, 1.0, 0.5, 0.0, -1.0])` and `flat = torch.tensor([1.1, 1.0, 0.9, 0.8, 0.7])`, printing surviving token counts.
+
+```text title="Expected output"
+min_p=0.10 -> peaked_active=1, flat_active=5
+```
+
+```python norun title="Starter"
+def filter_min_p(logits: torch.Tensor, min_p: float) -> torch.Tensor:
+    # TODO: mask tokens where prob < min_p * max_prob
+    pass
+
+
+peaked = torch.tensor([5.0, 1.0, 0.5, 0.0, -1.0])
+flat = torch.tensor([1.1, 1.0, 0.9, 0.8, 0.7])
+# TODO: print surviving counts for min_p=0.10 on both vectors
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`probs = F.softmax(logits, dim=-1)` and `threshold = min_p * probs.max()`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Because `probs.max() >= min_p * probs.max()` for any `min_p <= 1.0`, the top-1 token is guaranteed to survive automatically!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def filter_min_p(logits: torch.Tensor, min_p: float) -> torch.Tensor:
+    probs = F.softmax(logits, dim=-1)
+    threshold = min_p * probs.max()
+    return logits.masked_fill(probs < threshold, float("-inf"))
+
+
+peaked = torch.tensor([5.0, 1.0, 0.5, 0.0, -1.0])
+flat = torch.tensor([1.1, 1.0, 0.9, 0.8, 0.7])
+
+n_peaked = int((F.softmax(filter_min_p(peaked, 0.10), dim=-1) > 0).sum().item())
+n_flat = int((F.softmax(filter_min_p(flat, 0.10), dim=-1) > 0).sum().item())
+print(f"min_p=0.10 -> peaked_active={n_peaked}, flat_active={n_flat}")
+assert n_peaked == 1 and n_flat == 5
+```
+
+```text title="Output"
+min_p=0.10 -> peaked_active=1, flat_active=5
+```
+
+**How it works:**
+
+1. On `peaked`, the top token is over 50× more probable than the runner-up (`exp(4)`), so `0.10 * p_max` cleanly eliminates all 4 noisy alternatives.
+2. On `flat`, every token is well above `10%` of `p_max`, so all 5 plausible candidates remain available.
+
+</details>
+
+### M51-C10 · Predict the output: Causal attention shapes during KV-cache prefill vs. decode
+
+<Badge text="Core" variant="note" />
+
+**Predict the output:** Trace the tensor shapes of `q`, `k_cache`, and attention `scores = q @ k_cache.transpose(-2, -1)` during (1) a 6-token prefill and (2) the 1st and 2nd single-token decode steps for `B=2`, `H=4`, `head_dim=12`.
+
+**Acceptance criteria:**
+
+- Write down the three tuples (`q`, `k_cache`, `scores`) for prefill, decode step 1, and decode step 2 before opening the solution.
+- Confirm your predicted shapes match the verified output exactly.
+
+```python norun title="Starter"
+b, h, head_dim = 2, 4, 12
+# Phase 1: Prefill with prompt length 6
+q_pre = torch.randn(b, h, 6, head_dim)
+k_cache = torch.randn(b, h, 6, head_dim)
+scores_pre = q_pre @ k_cache.transpose(-2, -1)
+print("prefill:", tuple(q_pre.shape), tuple(k_cache.shape), tuple(scores_pre.shape))
+
+# Phase 2: Two decode steps (1 token each)
+for step in (1, 2):
+    q_dec = torch.randn(b, h, 1, head_dim)
+    k_new = torch.randn(b, h, 1, head_dim)
+    k_cache = torch.cat([k_cache, k_new], dim=2)
+    scores_dec = q_dec @ k_cache.transpose(-2, -1)
+    print(f"decode{step}:", tuple(q_dec.shape), tuple(k_cache.shape), tuple(scores_dec.shape))
+```
+
+<details>
+<summary>Hint 1</summary>
+
+During decode, `q_dec` always has sequence length `1`, while `k_cache` grows by `1` along `dim=2` on every step.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Multiplying `(B, H, T_q, D)` by `(B, H, D, T_k)` yields `(B, H, T_q, T_k)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+b, h, head_dim = 2, 4, 12
+q_pre = torch.randn(b, h, 6, head_dim)
+k_cache = torch.randn(b, h, 6, head_dim)
+scores_pre = q_pre @ k_cache.transpose(-2, -1)
+print("prefill:", tuple(q_pre.shape), tuple(k_cache.shape), tuple(scores_pre.shape))
+
+for step in (1, 2):
+    q_dec = torch.randn(b, h, 1, head_dim)
+    k_new = torch.randn(b, h, 1, head_dim)
+    k_cache = torch.cat([k_cache, k_new], dim=2)
+    scores_dec = q_dec @ k_cache.transpose(-2, -1)
+    print(
+        f"decode{step}:",
+        tuple(q_dec.shape),
+        tuple(k_cache.shape),
+        tuple(scores_dec.shape),
+    )
+
+assert scores_pre.shape == (2, 4, 6, 6)
+assert scores_dec.shape == (2, 4, 1, 8)
+```
+
+```text title="Output"
+prefill: (2, 4, 6, 12) (2, 4, 6, 12) (2, 4, 6, 6)
+decode1: (2, 4, 1, 12) (2, 4, 7, 12) (2, 4, 1, 7)
+decode2: (2, 4, 1, 12) (2, 4, 8, 12) (2, 4, 1, 8)
+```
+
+**How it works:**
+
+1. Prefill builds a full `6 x 6` causal attention matrix in parallel to score all prompt positions at once.
+2. Decode step 1 produces a `1 x 7` row and decode step 2 produces a `1 x 8` row — avoiding all redundant past-by-past dot products.
+
+</details>
+
+### M51-C11 · Apply Chinchilla compute-optimal token and FLOP budgeting
+
+<Badge text="Core" variant="note" />
+
+Using the Chinchilla rule of thumb ($C \approx 6 N D$ FLOPs and compute-optimal ratio $D \approx 20 N$), write a function `chinchilla_plan(compute_flops)` that solves for optimal parameter count $N^*$ and training tokens $D^*$ given a compute budget $C$. Print the optimal $(N^*, D^*)$ in millions/billions for $C \in \{10^{19}, 10^{21}, 10^{23}\}$ FLOPs.
+
+```text title="Expected output"
+C=1e19: N=   288.7M params, D=   5.77B tokens
+C=1e21: N=  2886.8M params, D=  57.74B tokens
+C=1e23: N= 28867.5M params, D= 577.35B tokens
+```
+
+```python norun title="Starter"
+def chinchilla_plan(compute_flops: float) -> tuple[float, float]:
+    # TODO: solve C = 6 * N * D with D = 20 * N -> N = sqrt(C / 120)
+    pass
+
+
+for exp in [19, 21, 23]:
+    n_opt, d_opt = chinchilla_plan(10.0**exp)
+    print(f"C=1e{exp}: N={n_opt / 1e6:8.1f}M params, D={d_opt / 1e9:7.2f}B tokens")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Substituting $D = 20 N$ into $C = 6 N D$ gives $C = 120 N^2$, so $N^* = \sqrt{C / 120}$ and $D^* = 20 N^*$.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Verify that `6 * n_opt * d_opt` recovers `compute_flops` up to relative error `1e-9`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def chinchilla_plan(compute_flops: float) -> tuple[float, float]:
+    n_opt = math.sqrt(compute_flops / 120.0)
+    d_opt = 20.0 * n_opt
+    return n_opt, d_opt
+
+
+for exp in [19, 21, 23]:
+    budget = 10.0**exp
+    n_opt, d_opt = chinchilla_plan(budget)
+    print(f"C=1e{exp}: N={n_opt / 1e6:8.1f}M params, D={d_opt / 1e9:7.2f}B tokens")
+    assert abs(6.0 * n_opt * d_opt - budget) / budget < 1e-9
+```
+
+```text title="Output"
+C=1e19: N=   288.7M params, D=   5.77B tokens
+C=1e21: N=  2886.8M params, D=  57.74B tokens
+C=1e23: N= 28867.5M params, D= 577.35B tokens
+```
+
+**How it works:**
+
+1. Every 100× jump in pre-training compute scales both optimal model size and optimal dataset size by $\sqrt{100} = 10\times$.
+2. Notice that a 10× larger model trained on the *same* dataset leaves compute on the table; balanced scaling minimizes validation loss per FLOP.
+
+</details>
+
+### M51-C12 · Interpret a training log: diagnose LR spike, underfitting, and overfitting
+
+<Badge text="Core" variant="note" />
+
+**Interpret a result:** Three pre-training runs on `data/reviews.csv` (`V = 402`, uniform loss `6.00`) logged `(train_loss, val_loss, max_grad_norm)` at steps 0, 50, 100, and 150 below. Write a diagnostic classifier `diagnose_run(log)` that tags each run as `"lr_spike"`, `"underfitting"`, `"overfitting"`, or `"healthy"`, and verify all four runs.
+
+```text title="Expected output"
+Run A: lr_spike
+Run B: underfitting
+Run C: overfitting
+Run D: healthy
+```
+
+```python norun title="Starter"
+runs = {
+    "Run A": [(6.01, 6.00, 0.9), (4.20, 4.25, 1.1), (18.4, 19.1, 47.5), (14.2, 14.9, 31.0)],
+    "Run B": [(6.00, 6.01, 0.4), (5.75, 5.78, 0.3), (5.52, 5.56, 0.3), (5.38, 5.42, 0.2)],
+    "Run C": [(6.01, 6.00, 0.8), (2.40, 2.55, 0.9), (1.10, 2.35, 0.8), (0.45, 3.10, 0.7)],
+    "Run D": [(6.00, 6.01, 0.8), (2.65, 2.72, 0.9), (1.85, 1.98, 0.7), (1.52, 1.68, 0.5)],
+}
+# TODO: implement diagnose_run(log) and print diagnosis for each run
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check in order: (1) `lr_spike` if any step has `max_grad_norm > 10.0` or loss rises sharply above step 0; (2) `overfitting` if final `val_loss - train_loss > 1.0` and `val_loss` increased in the last step; (3) `underfitting` if final `val_loss > 4.5`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Otherwise return `"healthy"`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+runs = {
+    "Run A": [
+        (6.01, 6.00, 0.9),
+        (4.20, 4.25, 1.1),
+        (18.4, 19.1, 47.5),
+        (14.2, 14.9, 31.0),
+    ],
+    "Run B": [
+        (6.00, 6.01, 0.4),
+        (5.75, 5.78, 0.3),
+        (5.52, 5.56, 0.3),
+        (5.38, 5.42, 0.2),
+    ],
+    "Run C": [
+        (6.01, 6.00, 0.8),
+        (2.40, 2.55, 0.9),
+        (1.10, 2.35, 0.8),
+        (0.45, 3.10, 0.7),
+    ],
+    "Run D": [
+        (6.00, 6.01, 0.8),
+        (2.65, 2.72, 0.9),
+        (1.85, 1.98, 0.7),
+        (1.52, 1.68, 0.5),
+    ],
+}
+
+
+def diagnose_run(log: list[tuple[float, float, float]]) -> str:
+    if any(gn > 10.0 or tr > log[0][0] * 1.5 for tr, _, gn in log):
+        return "lr_spike"
+    tr_end, val_end, _ = log[-1]
+    val_prev = log[-2][1]
+    if (val_end - tr_end) > 1.0 and val_end > val_prev:
+        return "overfitting"
+    if val_end > 4.5:
+        return "underfitting"
+    return "healthy"
+
+
+verdicts = {name: diagnose_run(log) for name, log in runs.items()}
+for name, verdict in verdicts.items():
+    print(f"{name}: {verdict}")
+
+assert verdicts == {
+    "Run A": "lr_spike",
+    "Run B": "underfitting",
+    "Run C": "overfitting",
+    "Run D": "healthy",
+}
+```
+
+```text title="Output"
+Run A: lr_spike
+Run B: underfitting
+Run C: overfitting
+Run D: healthy
+```
+
+**How it works:**
+
+1. Run A needs gradient clipping and a lower peak LR or longer warmup; Run B's LR is too small to escape the initial plateau; Run C memorized the training split and needs more data, stronger weight decay, or early stopping.
+2. Run D displays steady parallel improvement in train and validation loss with well-behaved gradient norms.
+
+</details>
+
+## Challenge
+
+### M51-X01 · Build a complete MiniGPT block with KV-cache and prove exact equivalence
+
+<Badge text="Challenge" variant="danger" />
+
+Implement `RMSNorm`, `SwiGLU`, `CausalSelfAttention` (with `kv_cache`), and `GPTBlock` from scratch. Run a `(1, 10, 32)` tensor through `GPTBlock` in one uncached forward pass, and compare its final position output against a 6-token prefill followed by 4 single-token cached decode steps. Print the maximum absolute difference and assert `torch.allclose(..., atol=1e-5)`.
+
+```text title="Expected output"
+cache_shape=(1, 4, 10, 8), max_diff=2.38e-07
+```
+
+```python norun title="Starter"
+# TODO: implement RMSNorm, SwiGLU, CausalSelfAttention(kv_cache), and GPTBlock
+# Run full 10-token pass vs. 6-token prefill + 4 cached decode steps and assert allclose
+```
+
+<details>
+<summary>Hint 1</summary>
+
+In `CausalSelfAttention`, when `t > 1`, mask positions where `k_pos > q_pos` using `q_pos = torch.arange(total_len - t, total_len).unsqueeze(1)` and `k_pos = torch.arange(total_len).unsqueeze(0)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+When decoding 1 token (`t == 1`), every cached key is strictly in the past or present (`k_pos <= q_pos`), so no causal mask is needed.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        inv_rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * inv_rms * self.weight
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class CausalSelfAttention(nn.Module):
+    def __init__(self, dim: int, n_heads: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = dim // n_heads
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.out_proj = nn.Linear(dim, dim, bias=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        b, t, c = x.shape
+        q, k, v = self.qkv(x).view(b, t, 3, self.n_heads, self.head_dim).unbind(dim=2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        if kv_cache is not None:
+            k = torch.cat([kv_cache[0], k], dim=2)
+            v = torch.cat([kv_cache[1], v], dim=2)
+        total_len = k.size(2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if t > 1:
+            q_pos = torch.arange(total_len - t, total_len).unsqueeze(1)
+            k_pos = torch.arange(total_len).unsqueeze(0)
+            scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+        out = (F.softmax(scores, dim=-1) @ v).transpose(1, 2).contiguous().view(b, t, c)
+        return self.out_proj(out), (k, v)
+
+
+class GPTBlock(nn.Module):
+    def __init__(self, dim: int, n_heads: int, ff_dim: int) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(dim)
+        self.attn = CausalSelfAttention(dim, n_heads)
+        self.norm2 = RMSNorm(dim)
+        self.ffn = SwiGLU(dim, ff_dim)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        h, new_cache = self.attn(self.norm1(x), kv_cache)
+        x = x + h
+        x = x + self.ffn(self.norm2(x))
+        return x, new_cache
+
+
+torch.manual_seed(42)
+block = GPTBlock(dim=32, n_heads=4, ff_dim=88).eval()
+x_full = torch.randn(1, 10, 32)
+
+with torch.no_grad():
+    y_full, _ = block(x_full)
+    y_pre, cache = block(x_full[:, :6, :])
+    outs = [y_pre]
+    for idx in range(6, 10):
+        y_step, cache = block(x_full[:, idx : idx + 1, :], kv_cache=cache)
+        outs.append(y_step)
+    y_cached = torch.cat(outs, dim=1)
+
+max_diff = (y_full - y_cached).abs().max().item()
+print(f"cache_shape={tuple(cache[0].shape)}, max_diff={max_diff:.2e}")
+assert torch.allclose(y_full, y_cached, atol=1e-5)
+```
+
+```text title="Output"
+cache_shape=(1, 4, 10, 8), max_diff=2.38e-07
+```
+
+**How it works:**
+
+1. Every token's hidden state depends only on itself and earlier tokens, so prefilling positions `0..5` and stepping `6, 7, 8, 9` reproduces the exact full-sequence tensor.
+2. The tiny `~1e-7` difference comes purely from float32 matrix-multiply summation order.
+
+</details>
+
+### M51-X02 · Train MiniGPT on `data/reviews.csv` with gradient clipping and cosine warmup
+
+<Badge text="Challenge" variant="danger" />
+
+Train a 2-layer weight-tied `MiniGPT` (`d_model=48`, `n_heads=4`, `block_size=32`) on `train_ids` from `data/reviews.csv` for 120 steps (`batch_size=32`, `warmup_steps=10`, `max_lr=1e-2`, `min_lr=1e-3`, selective AdamW `weight_decay=0.05`, `clip_grad_norm_(..., 1.0)`). Print initial vs. final validation loss, perplexity, and BPB, and assert that validation perplexity drops below `12.0`.
+
+```text title="Expected output"
+Step 0 val_loss=5.998 (PPL=402.6)
+Final  val_loss=1.843 (PPL=6.32, BPB=0.527)
+```
+
+```python norun title="Starter"
+# TODO: build compact MiniGPT, train for 90 steps with warmup + cosine + selective AdamW + clipping
+# Print step-0 and final val loss, PPL, and BPB
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Reuse the exact `RMSNorm`, `SwiGLU`, `CausalSelfAttention`, `GPTBlock`, and `MiniGPT` structure with `self.lm_head.weight = self.tok_emb.weight`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Fix `torch.manual_seed(42)` before model init and evaluate validation loss on a fixed deterministic validation slice (`val_ids[:1024]`) for clean reproducibility.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        inv_rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * inv_rms * self.weight
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class CausalSelfAttention(nn.Module):
+    def __init__(self, dim: int, n_heads: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = dim // n_heads
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.out_proj = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, c = x.shape
+        q, k, v = self.qkv(x).view(b, t, 3, self.n_heads, self.head_dim).unbind(dim=2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        mask = torch.triu(torch.ones(t, t, dtype=torch.bool), diagonal=1)
+        scores = scores.masked_fill(mask, float("-inf"))
+        out = (F.softmax(scores, dim=-1) @ v).transpose(1, 2).contiguous().view(b, t, c)
+        return self.out_proj(out)
+
+
+class GPTBlock(nn.Module):
+    def __init__(self, dim: int, n_heads: int, ff_dim: int) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(dim)
+        self.attn = CausalSelfAttention(dim, n_heads)
+        self.norm2 = RMSNorm(dim)
+        self.ffn = SwiGLU(dim, ff_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x))
+        return x + self.ffn(self.norm2(x))
+
+
+class MiniGPT(nn.Module):
+    def __init__(
+        self, v_size: int, block_size: int, d_model: int, n_heads: int, n_layers: int
+    ) -> None:
+        super().__init__()
+        ff_dim = int(round((8 / 3) * d_model / 8) * 8)
+        self.tok_emb = nn.Embedding(v_size, d_model)
+        self.pos_emb = nn.Embedding(block_size, d_model)
+        self.blocks = nn.ModuleList(
+            [GPTBlock(d_model, n_heads, ff_dim) for _ in range(n_layers)]
+        )
+        self.norm_f = RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, v_size, bias=False)
+        self.lm_head.weight = self.tok_emb.weight
+        for m in self.modules():
+            if isinstance(m, (nn.Linear, nn.Embedding)):
+                nn.init.normal_(m.weight, std=0.02)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        pos = torch.arange(idx.size(1), device=idx.device)
+        x = self.tok_emb(idx) + self.pos_emb(pos)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.lm_head(self.norm_f(x))
+
+
+torch.manual_seed(42)
+block_size = 32
+model = MiniGPT(len(vocab), block_size, d_model=48, n_heads=4, n_layers=2)
+decay = [p for p in model.parameters() if p.ndim >= 2]
+no_decay = [p for p in model.parameters() if p.ndim < 2]
+opt = torch.optim.AdamW(
+    [
+        {"params": decay, "weight_decay": 0.05},
+        {"params": no_decay, "weight_decay": 0.0},
+    ],
+    lr=1e-2,
+)
+
+xv = torch.stack([val_ids[i : i + block_size] for i in range(0, 1280, block_size)])
+yv = torch.stack(
+    [val_ids[i + 1 : i + block_size + 1] for i in range(0, 1280, block_size)]
+)
+
+with torch.no_grad():
+    val_loss_0 = F.cross_entropy(model(xv).view(-1, len(vocab)), yv.view(-1)).item()
+
+total_steps = 120
+for step in range(total_steps):
+    if step < 10:
+        lr = 1e-2 * (step + 1) / 10
+    else:
+        prog = (step - 10) / (total_steps - 11)
+        lr = 1e-3 + 0.5 * (1e-2 - 1e-3) * (1.0 + math.cos(math.pi * prog))
+    for g in opt.param_groups:
+        g["lr"] = lr
+    ix = torch.randint(0, len(train_ids) - block_size - 1, (32,))
+    xb = torch.stack([train_ids[i : i + block_size] for i in ix])
+    yb = torch.stack([train_ids[i + 1 : i + block_size + 1] for i in ix])
+    loss = F.cross_entropy(model(xb).view(-1, len(vocab)), yb.view(-1))
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    opt.step()
+
+model.eval()
+with torch.no_grad():
+    val_loss_f = F.cross_entropy(model(xv).view(-1, len(vocab)), yv.view(-1)).item()
+
+ppl_f = math.exp(val_loss_f)
+bpb_f = val_loss_f / (math.log(2) * bytes_per_token)
+print(f"Step 0 val_loss={val_loss_0:.3f} (PPL={math.exp(val_loss_0):.1f})")
+print(f"Final  val_loss={val_loss_f:.3f} (PPL={ppl_f:.2f}, BPB={bpb_f:.3f})")
+assert ppl_f < 12.0
+```
+
+```text title="Output"
+Step 0 val_loss=5.998 (PPL=402.6)
+Final  val_loss=1.843 (PPL=6.32, BPB=0.527)
+```
+
+**How it works:**
+
+1. Step-0 validation loss starts right near $\ln(402) \approx 6.00$, verifying clean weight initialization and target alignment.
+2. Within 90 CPU steps, selective AdamW + warmup/cosine + gradient clipping cuts validation perplexity by more than 40×.
+
+</details>
+
+### M51-X03 · Implement a composable decoding pipeline
+
+<Badge text="Challenge" variant="danger" />
+
+Write `sample_next_token(logits, seen_ids, temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, rep_penalty=1.0, generator=None)` applying filters in the standard order: repetition penalty $\to$ temperature $\to$ top-$k$ $\to$ top-$p$ $\to$ min-$p$ $\to$ softmax + multinomial (or `argmax` when `temperature == 0.0`). Test it on `logits = torch.tensor([3.2, 2.8, 2.1, 1.4, 0.5, -0.5, -2.0])` with `seen_ids=[0]` under 3 settings and assert every invariant.
+
+```text title="Expected output"
+Greedy+rep  : tok=1, active=1
+TopK+TopP   : tok=0, active=3, top1=0.538
+MinP+rep    : tok=1, active=4, top1=0.407
+```
+
+```python norun title="Starter"
+def sample_next_token(
+    logits: torch.Tensor,
+    seen_ids: list[int],
+    temperature: float = 1.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+    rep_penalty: float = 1.0,
+    generator: torch.Generator | None = None,
+) -> tuple[int, torch.Tensor]:
+    # TODO: apply rep_penalty -> temperature -> top_k -> top_p -> min_p -> sample
+    # Return (chosen_token_id, final_probabilities)
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Apply repetition penalty *before* temperature scaling so the sign of raw logits is preserved; handle `temperature == 0.0` before dividing!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Return both the sampled `int` and the post-filter probability vector so you can verify `active_tokens`, probability sum `1.0`, and that `seen_ids=[0]` lost top-1 rank when `rep_penalty=1.6`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def sample_next_token(
+    logits: torch.Tensor,
+    seen_ids: list[int],
+    temperature: float = 1.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+    rep_penalty: float = 1.0,
+    generator: torch.Generator | None = None,
+) -> tuple[int, torch.Tensor]:
+    z = logits.clone()
+    if rep_penalty != 1.0:
+        for idx in set(seen_ids):
+            z[idx] = z[idx] / rep_penalty if z[idx] > 0 else z[idx] * rep_penalty
+    if temperature == 0.0:
+        tok = int(z.argmax().item())
+        return tok, F.one_hot(torch.tensor(tok), num_classes=z.numel()).float()
+    z = z / temperature
+    if 0 < top_k < z.numel():
+        out = torch.full_like(z, float("-inf"))
+        vals, idx = torch.topk(z, top_k)
+        out[idx] = vals
+        z = out
+    if top_p < 1.0:
+        s_z, s_idx = torch.sort(z, descending=True)
+        cum = torch.cumsum(F.softmax(s_z, dim=-1), dim=-1)
+        rem = cum > top_p
+        rem[1:] = rem[:-1].clone()
+        rem[0] = False
+        out = torch.empty_like(z)
+        out[s_idx] = s_z.masked_fill(rem, float("-inf"))
+        z = out
+    if min_p > 0.0:
+        p_now = F.softmax(z, dim=-1)
+        z = z.masked_fill(p_now < min_p * p_now.max(), float("-inf"))
+    probs = F.softmax(z, dim=-1)
+    tok = int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+    return tok, probs
+
+
+raw = torch.tensor([3.2, 2.8, 2.1, 1.4, 0.5, -0.5, -2.0])
+g = torch.Generator().manual_seed(42)
+
+t1, p1 = sample_next_token(raw, seen_ids=[0], temperature=0.0, rep_penalty=1.6)
+t2, p2 = sample_next_token(
+    raw, seen_ids=[], temperature=0.8, top_k=4, top_p=0.85, generator=g
+)
+t3, p3 = sample_next_token(
+    raw, seen_ids=[0], temperature=1.0, min_p=0.20, rep_penalty=1.3, generator=g
+)
+
+print(f"Greedy+rep  : tok={t1}, active={int((p1 > 0).sum())}")
+print(
+    f"TopK+TopP   : tok={t2}, active={int((p2 > 0).sum())}, "
+    f"top1={p2.max().item():.3f}"
+)
+print(
+    f"MinP+rep    : tok={t3}, active={int((p3 > 0).sum())}, "
+    f"top1={p3.max().item():.3f}"
+)
+assert t1 == 1
+assert abs(p2.sum().item() - 1.0) < 1e-6 and abs(p3.sum().item() - 1.0) < 1e-6
+```
+
+```text title="Output"
+Greedy+rep  : tok=1, active=1
+TopK+TopP   : tok=0, active=3, top1=0.538
+MinP+rep    : tok=1, active=4, top1=0.407
+```
+
+**How it works:**
+
+1. With `rep_penalty=1.6`, token `0`'s logit drops from `3.2` to `2.0` (below token `1`'s `2.8`), so greedy+rep cleanly switches to token `1`.
+2. Composing top-$k$, top-$p$, and min-$p$ successively narrows the candidate pool while always guaranteeing a valid probability distribution summing to `1.0`.
+
+</details>
+
+### M51-X04 · Measure exact attention FLOPs saved by KV-caching across sequence lengths
+
+<Badge text="Challenge" variant="danger" />
+
+Compute exact cumulative $Q K^\top$ dot-product counts (per head) when generating $N_{\text{new}}$ new tokens after a prompt of length $P$, both **without** KV-cache ($\sum_{s=P}^{P+N_{\text{new}}-1} s^2$) and **with** KV-cache ($P^2 + \sum_{s=P+1}^{P+N_{\text{new}}-1} s$). Print the exact speedup ratio for `(P=32, N_new=64)`, `(P=128, N_new=256)`, and `(P=512, N_new=512)`, and verify the ratio grows linearly with sequence length.
+
+```text title="Expected output"
+P= 32, N= 64 | uncached=    279,904 | cached=  5,056 |  55.4x
+P=128, N=256 | uncached= 18,109,824 | cached= 81,664 | 221.8x
+P=512, N=512 | uncached=312,781,568 | cached=654,592 | 477.8x
+```
+
+```python norun title="Starter"
+def attention_dot_products(prompt_len: int, new_tokens: int) -> tuple[int, int]:
+    # TODO: return (uncached_ops, cached_ops) for prefill + new_tokens decode steps
+    pass
+
+
+for p_len, n_new in [(32, 64), (128, 256), (512, 512)]:
+    # TODO: print uncached, cached, and speedup ratio
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Without cache, step $k \in \{0, \dots, N_{\text{new}}-1\}$ runs attention on sequence length $s = P + k$, costing $s^2$ dot products per head.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+With cache, prefill (`k = 0`) costs $P^2$, and each subsequent decode step $k \in \{1, \dots, N_{\text{new}}-1\}$ costs $P + k$ (one query against all $P+k$ cached keys).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def attention_dot_products(prompt_len: int, new_tokens: int) -> tuple[int, int]:
+    uncached = sum((prompt_len + k) ** 2 for k in range(new_tokens))
+    cached = prompt_len**2 + sum(prompt_len + k for k in range(1, new_tokens))
+    return uncached, cached
+
+
+ratios = []
+for p_len, n_new in [(32, 64), (128, 256), (512, 512)]:
+    u_ops, c_ops = attention_dot_products(p_len, n_new)
+    ratio = u_ops / c_ops
+    ratios.append(ratio)
+    print(
+        f"P={p_len:3d}, N={n_new:3d} | uncached={u_ops:11,d} | "
+        f"cached={c_ops:7,d} | {ratio:5.1f}x"
+    )
+
+assert ratios[0] < ratios[1] < ratios[2]
+assert ratios[2] > 400.0
+```
+
+```text title="Output"
+P= 32, N= 64 | uncached=    279,904 | cached=  5,056 |  55.4x
+P=128, N=256 | uncached= 18,109,824 | cached= 81,664 | 221.8x
+P=512, N=512 | uncached=312,781,568 | cached=654,592 | 477.8x
+```
+
+**How it works:**
+
+1. Prefill dominates cached cost only for short generations; once $N_{\text{new}}$ grows into hundreds of tokens, KV-caching eliminates 99%+ of redundant $Q K^\top$ dot products.
+2. For `P=512, N=512`, caching saves over **450×** the attention dot-product work per head.
+
+</details>
+
+### M51-X05 · Refactor a buggy Post-LN GPT training loop into a stable Pre-LN pipeline
+
+<Badge text="Challenge" variant="danger" />
+
+**Refactor:** The starter training snippet below has **five** classic GPT training bugs: (1) Post-LN block without final norm, (2) applying `F.softmax` before `F.cross_entropy`, (3) decaying 1D norm weights inside AdamW, (4) missing gradient clipping, and (5) forgetting `optimizer.zero_grad()` between steps. Refactor it into a clean Pre-LN loop on `train_ids`, run 40 steps, and verify that loss drops from ~`6.0` to below `3.5`.
+
+```text title="Expected output"
+step0_loss=6.000 -> step39_loss=2.259
+```
+
+```python norun title="Starter"
+# BUGGY training snippet — refactor all 5 bugs!
+class BuggyBlock(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.ffn = nn.Sequential(nn.Linear(dim, 2 * dim), nn.GELU(), nn.Linear(2 * dim, dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.norm(x + self.ffn(x))  # Bug 1: Post-LN
+
+
+# Bug 2: softmax before cross_entropy; Bug 3: weight decay on all params;
+# Bug 4: no clip_grad_norm_; Bug 5: missing zero_grad()
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Switch the block to `x = x + self.ffn(self.norm(x))` with `RMSNorm` and add a final `RMSNorm` before the weight-tied `lm_head`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Pass raw logits directly to `F.cross_entropy`, split AdamW parameters by `p.ndim >= 2`, call `opt.zero_grad(set_to_none=True)` before `.backward()`, and call `nn.utils.clip_grad_norm_(model.parameters(), 1.0)` before `opt.step()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        inv_rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * inv_rms * self.weight
+
+
+class CleanPreLNLM(nn.Module):
+    def __init__(self, v_size: int, block_size: int, dim: int = 32) -> None:
+        super().__init__()
+        self.tok_emb = nn.Embedding(v_size, dim)
+        self.pos_emb = nn.Embedding(block_size, dim)
+        self.norm1 = RMSNorm(dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(dim, 2 * dim, bias=False),
+            nn.SiLU(),
+            nn.Linear(2 * dim, dim, bias=False),
+        )
+        self.norm_f = RMSNorm(dim)
+        self.lm_head = nn.Linear(dim, v_size, bias=False)
+        self.lm_head.weight = self.tok_emb.weight
+        for m in self.modules():
+            if isinstance(m, (nn.Linear, nn.Embedding)):
+                nn.init.normal_(m.weight, std=0.02)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        pos = torch.arange(idx.size(1), device=idx.device)
+        x = self.tok_emb(idx) + self.pos_emb(pos)
+        x = x + self.ffn(self.norm1(x))
+        return self.lm_head(self.norm_f(x))
+
+
+torch.manual_seed(42)
+bs, t_len = 32, 16
+model = CleanPreLNLM(len(vocab), block_size=t_len, dim=32)
+opt = torch.optim.AdamW(
+    [
+        {
+            "params": [p for p in model.parameters() if p.ndim >= 2],
+            "weight_decay": 0.05,
+        },
+        {
+            "params": [p for p in model.parameters() if p.ndim < 2],
+            "weight_decay": 0.0,
+        },
+    ],
+    lr=2e-2,
+)
+
+losses = []
+for _ in range(40):
+    ix = torch.randint(0, len(train_ids) - t_len - 1, (bs,))
+    xb = torch.stack([train_ids[i : i + t_len] for i in ix])
+    yb = torch.stack([train_ids[i + 1 : i + t_len + 1] for i in ix])
+    logits = model(xb)
+    loss = F.cross_entropy(logits.view(-1, len(vocab)), yb.view(-1))
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    opt.step()
+    losses.append(loss.item())
+
+print(f"step0_loss={losses[0]:.3f} -> step39_loss={losses[-1]:.3f}")
+assert abs(losses[0] - math.log(len(vocab))) < 0.2
+assert losses[-1] < 3.5
+```
+
+```text title="Output"
+step0_loss=6.000 -> step39_loss=2.259
+```
+
+**How it works:**
+
+1. Removing `softmax` before `F.cross_entropy` restores healthy initial loss (`~6.00`) and strong gradients.
+2. Pre-LN + final `RMSNorm`, selective AdamW, `zero_grad(set_to_none=True)`, and `clip_grad_norm_` cut the loss cleanly in half within 40 CPU steps.
+
+</details>

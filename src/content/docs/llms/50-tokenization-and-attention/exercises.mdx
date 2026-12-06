@@ -1,0 +1,2070 @@
+---
+title: "50. Tokenization, embeddings and attention — Exercises"
+description: Practice byte-level BPE, Unicode normalization, fertility, embeddings, weight tying, RoPE, scaled dot-product attention, causal and padding masks, MHA, GQA, and online-softmax tiling.
+sidebar:
+  order: 2
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+These 25 exercises take you from counting byte pairs and inspecting Unicode NFD drift all the way to building an incremental GQA KV cache and causal block-tiled online softmax. Each exercise runs in a fresh namespace after the shared setup block below.
+
+## Setup
+
+Run this block once before starting. It pins PyTorch to a single CPU thread for reproducible execution and loads the course datasets used across the exercises.
+
+```python setup
+import math
+import re
+import unicodedata
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv")
+messy_names = Path("data/messy_names.txt").read_text(encoding="utf-8").splitlines()
+```
+
+## Warm-up
+
+### M50-W01 · Count adjacent byte pairs
+
+<Badge text="Warm-up" variant="tip" />
+
+Write a function `top_byte_pair(text: str) -> tuple[tuple[int, int], int]` that converts `text` to UTF-8 byte IDs, counts every adjacent pair of bytes, and returns the most frequent pair along with its count (break ties by smallest pair tuple). Run it on `"banana bandana"`.
+
+```text title="Expected output"
+pair=(97, 110) (an) count=4
+```
+
+```python norun title="Starter"
+def top_byte_pair(text: str) -> tuple[tuple[int, int], int]:
+    # TODO: encode to UTF-8 bytes, count adjacent pairs, return (best_pair, count)
+    raise NotImplementedError
+
+
+pair, count = top_byte_pair("banana bandana")
+print(f"pair={pair} ({bytes(pair).decode()}) count={count}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Convert `text` to a sequence of integers with `ids = list(text.encode("utf-8"))` and iterate over adjacent pairs with `zip(ids, ids[1:])`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Use `Counter(zip(ids, ids[1:]))` and `max(counts.items(), key=lambda kv: (kv[1], -kv[0][0], -kv[0][1]))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def top_byte_pair(text: str) -> tuple[tuple[int, int], int]:
+    ids = list(text.encode("utf-8"))
+    counts = Counter(zip(ids, ids[1:]))
+    best_pair = max(counts, key=lambda p: (counts[p], -p[0], -p[1]))
+    return best_pair, counts[best_pair]
+
+
+pair, count = top_byte_pair("banana bandana")
+print(f"pair={pair} ({bytes(pair).decode()}) count={count}")
+assert pair == (97, 110) and count == 4
+```
+
+```text title="Output"
+pair=(97, 110) (an) count=4
+```
+
+**How it works:**
+
+1. `text.encode("utf-8")` maps each ASCII character to its byte integer (`'a' = 97`, `'n' = 110`).
+2. `zip(ids, ids[1:])` yields every adjacent bigram; `"an"` appears 4 times (`b[an][an]a b[an]d[an]a`), beating `"na"` (2) and `"ba"` (2).
+
+</details>
+
+### M50-W02 · Merge one token pair
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `merge_pair(ids: list[int], pair: tuple[int, int], new_id: int) -> list[int]` that replaces every non-overlapping occurrence of `pair` with `new_id` left-to-right. Test it on `[1, 1, 1, 2, 1, 1]` merging `(1, 1) -> 99` to verify greedy non-overlapping behavior.
+
+```text title="Expected output"
+merged: [99, 1, 2, 99]
+```
+
+```python norun title="Starter"
+def merge_pair(
+    ids: list[int], pair: tuple[int, int], new_id: int
+) -> list[int]:
+    # TODO: scan left-to-right; when ids[i:i+2] matches pair, emit new_id and advance by 2
+    raise NotImplementedError
+
+
+merged = merge_pair([1, 1, 1, 2, 1, 1], (1, 1), 99)
+print("merged:", merged)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use a `while i < len(ids):` loop rather than a `for` loop so you can jump `i += 2` after a match and `i += 1` otherwise.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def merge_pair(
+    ids: list[int], pair: tuple[int, int], new_id: int
+) -> list[int]:
+    out: list[int] = []
+    i = 0
+    while i < len(ids):
+        if i + 1 < len(ids) and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+            out.append(new_id)
+            i += 2
+        else:
+            out.append(ids[i])
+            i += 1
+    return out
+
+
+merged = merge_pair([1, 1, 1, 2, 1, 1], (1, 1), 99)
+print("merged:", merged)
+assert merged == [99, 1, 2, 99]
+```
+
+```text title="Output"
+merged: [99, 1, 2, 99]
+```
+
+**How it works:**
+
+1. At index 0, `(1, 1)` matches, emitting `99` and advancing to index 2.
+2. Index 2 is `1` followed by `2` (no match), so `1` and `2` pass through; indices 4–5 match `(1, 1)` and emit `99`.
+
+</details>
+
+### M50-W03 · Compute fertility and compression ratio
+
+<Badge text="Warm-up" variant="tip" />
+
+Suppose a simple fixed-chunk tokenizer splits every word into 3-byte pieces (`[word[i:i+3] for i in range(0, len(word), 3)]`). Compute its **fertility** (tokens per whitespace word) and **compression ratio** (UTF-8 bytes per token) on the first 200 reviews of `data/reviews.csv`.
+
+```text title="Expected output"
+fertility=1.872 tok/word | compression=3.00 B/tok
+```
+
+```python norun title="Starter"
+sample_texts = reviews["text"].iloc[:200].tolist()
+# TODO: count total words, total UTF-8 bytes, and total 3-byte chunks; print fertility and bytes/tok
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For each `word` in `text.split()`, its UTF-8 byte length is `b = len(word.encode("utf-8"))`, so 3-byte chunking produces `math.ceil(b / 3)` tokens.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+sample_texts = reviews["text"].iloc[:200].tolist()
+total_words = 0
+total_bytes = 0
+total_tokens = 0
+
+for text in sample_texts:
+    words = text.split()
+    total_words += len(words)
+    total_bytes += len(text.encode("utf-8"))
+    for w in words:
+        b = len(w.encode("utf-8"))
+        total_tokens += math.ceil(b / 3)
+
+fertility = total_tokens / total_words
+compression = total_bytes / total_tokens
+print(f"fertility={fertility:.3f} tok/word | compression={compression:.2f} B/tok")
+assert 1.5 < fertility < 2.5
+assert 2.0 < compression < 4.0
+```
+
+```text title="Output"
+fertility=1.872 tok/word | compression=3.00 B/tok
+```
+
+**How it works:**
+
+1. Each whitespace word is cut into `ceil(len_bytes / 3)` chunks.
+2. Fertility divides total tokens by total whitespace words; compression divides total UTF-8 bytes of the raw review strings by total tokens.
+
+</details>
+
+### M50-W04 · Predict the output: NFC vs. NFD byte lengths
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: clean line 1 (`messy_names[0]`) with `" ".join(s.strip().split()).title()` and compare it with line 8 (`messy_names[7]`, already titled `"José García"` in decomposed NFD form). Predict whether the two strings compare equal before and after `unicodedata.normalize("NFC", ...)` and what UTF-8 byte length each has.
+
+**Acceptance criteria:** Write your prediction line by line, then run the code. Your prediction matches the Output in the solution.
+
+```python norun title="Starter"
+a = " ".join(messy_names[0].strip().split()).title()
+b = messy_names[7]
+# Predict all 3 printed lines before running!
+print("raw equal:", a == b)
+print("utf8 bytes:", len(a.encode("utf-8")), len(b.encode("utf-8")))
+print("nfc equal:", unicodedata.normalize("NFC", a) == unicodedata.normalize("NFC", b))
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Line 8 of `data/messy_names.txt` stores accented letters in decomposed Unicode NFD form (`e` + combining acute accent `U+0301`), which takes 1 extra UTF-8 byte per accented vowel.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+a = " ".join(messy_names[0].strip().split()).title()
+b = messy_names[7]
+print("raw equal:", a == b)
+print("utf8 bytes:", len(a.encode("utf-8")), len(b.encode("utf-8")))
+print(
+    "nfc equal:",
+    unicodedata.normalize("NFC", a) == unicodedata.normalize("NFC", b),
+)
+assert a != b
+assert len(b.encode("utf-8")) - len(a.encode("utf-8")) == 2
+assert unicodedata.normalize("NFC", a) == unicodedata.normalize("NFC", b)
+```
+
+```text title="Output"
+raw equal: False
+utf8 bytes: 13 15
+nfc equal: True
+```
+
+**How it works:**
+
+1. Line 1 uses precomposed `é` and `í` (2 UTF-8 bytes each, 13 bytes total).
+2. Line 8 uses decomposed `e + U+0301` and `i + U+0301` (3 UTF-8 bytes each, 15 bytes total), so `==` is `False` until both are normalized to NFC.
+
+</details>
+
+### M50-W05 · Count embedding and tied-head parameters
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `embedding_param_savings(vocab_size: int, d_model: int) -> tuple[int, int]` returning `(untied_params, tied_params)` for an `nn.Embedding(vocab_size, d_model)` paired with a bias-free `nn.Linear(d_model, vocab_size, bias=False)`. Test it on GPT-2 Small dimensions (`vocab_size=50257, d_model=768`).
+
+```text title="Expected output"
+untied=77,194,752 | tied=38,597,376 | saved=38,597,376
+```
+
+```python norun title="Starter"
+def embedding_param_savings(vocab_size: int, d_model: int) -> tuple[int, int]:
+    # TODO: build untied and tied embedding+head pairs and return parameter counts
+    raise NotImplementedError
+
+
+untied, tied = embedding_param_savings(50257, 768)
+print(f"untied={untied:,} | tied={tied:,} | saved={untied - tied:,}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Tie the weights via `head.weight = emb.weight`, then count unique parameters using `sum(p.numel() for p in module.parameters())`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class _EmbPair(nn.Module):
+    def __init__(self, vocab_size: int, d_model: int, tie: bool) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, d_model)
+        self.head = nn.Linear(d_model, vocab_size, bias=False)
+        if tie:
+            self.head.weight = self.emb.weight
+
+
+def embedding_param_savings(vocab_size: int, d_model: int) -> tuple[int, int]:
+    u = _EmbPair(vocab_size, d_model, tie=False)
+    t = _EmbPair(vocab_size, d_model, tie=True)
+    return (
+        sum(p.numel() for p in u.parameters()),
+        sum(p.numel() for p in t.parameters()),
+    )
+
+
+untied, tied = embedding_param_savings(50257, 768)
+print(f"untied={untied:,} | tied={tied:,} | saved={untied - tied:,}")
+assert untied == 2 * tied == 2 * 50257 * 768
+```
+
+```text title="Output"
+untied=77,194,752 | tied=38,597,376 | saved=38,597,376
+```
+
+**How it works:**
+
+1. PyTorch's `nn.Module.parameters()` automatically deduplicates shared `nn.Parameter` objects.
+2. Tying `head.weight = emb.weight` eliminates an entire $50{,}257 \times 768 = 38.6\text{M}$ parameter table.
+
+</details>
+
+### M50-W06 · Predict the output: 2-D RoPE angle invariance
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: let $\mathbf{q} = (1, 0)$ and $\mathbf{k} = (1, 0)$ in 2-D with rotation step $\theta = \pi / 2$ ($90^\circ$ per position). Predict the dot product $\langle R_m \mathbf{q}, R_n \mathbf{k} \rangle$ for pairs $(m=0, n=1)$, $(m=3, n=4)$, and $(m=1, n=3)$.
+
+**Acceptance criteria:** Write your prediction line by line, then run the code. Your prediction matches the Output in the solution.
+
+```python norun title="Starter"
+def rot2d(v: torch.Tensor, angle: float) -> torch.Tensor:
+    c, s = math.cos(angle), math.sin(angle)
+    return torch.tensor([v[0] * c - v[1] * s, v[0] * s + v[1] * c])
+
+
+q = torch.tensor([1.0, 0.0])
+k = torch.tensor([1.0, 0.0])
+theta = math.pi / 2
+
+for m, n in [(0, 1), (3, 4), (1, 3)]:
+    val = float(torch.dot(rot2d(q, m * theta), rot2d(k, n * theta)))
+    print(f"m={m}, n={n} (delta={n - m}) -> dot={val:.1f}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+The angle between $R_m \mathbf{q}$ and $R_n \mathbf{k}$ is $(n - m)\theta$. Remember $\cos(90^\circ) = 0$ and $\cos(180^\circ) = -1$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def rot2d(v: torch.Tensor, angle: float) -> torch.Tensor:
+    c, s = math.cos(angle), math.sin(angle)
+    return torch.tensor([v[0] * c - v[1] * s, v[0] * s + v[1] * c])
+
+
+q = torch.tensor([1.0, 0.0])
+k = torch.tensor([1.0, 0.0])
+theta = math.pi / 2
+
+results: list[float] = []
+for m, n in [(0, 1), (3, 4), (1, 3)]:
+    val = float(torch.dot(rot2d(q, m * theta), rot2d(k, n * theta)))
+    results.append(round(val, 6))
+    print(f"m={m}, n={n} (delta={n - m}) -> dot={val:.1f}")
+
+assert results == [0.0, 0.0, -1.0]
+```
+
+```text title="Output"
+m=0, n=1 (delta=1) -> dot=0.0
+m=3, n=4 (delta=1) -> dot=0.0
+m=1, n=3 (delta=2) -> dot=-1.0
+```
+
+**How it works:**
+
+1. Whenever $n - m = 1$, the two unit vectors stand $90^\circ$ apart, so their dot product is `0.0` regardless of whether $(m, n)$ is `(0, 1)` or `(3, 4)`.
+2. At `(1, 3)`, $n - m = 2$, placing them $180^\circ$ apart with dot product `-1.0`.
+
+</details>
+
+### M50-W07 · Build a lower-triangular causal mask
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `causal_mask(seq_len: int) -> torch.Tensor` that returns a `(seq_len, seq_len)` float tensor containing `0.0` on and below the main diagonal ($j \le i$) and `-inf` strictly above the diagonal ($j \gt i$). Apply softmax to `torch.zeros(4, 4) + causal_mask(4)` and print the resulting weights rounded to 2 decimals.
+
+```text title="Expected output"
+[[1.   0.   0.   0.  ]
+ [0.5  0.5  0.   0.  ]
+ [0.33 0.33 0.33 0.  ]
+ [0.25 0.25 0.25 0.25]]
+```
+
+```python norun title="Starter"
+def causal_mask(seq_len: int) -> torch.Tensor:
+    # TODO: 0.0 on lower triangle + diagonal, -inf above diagonal
+    raise NotImplementedError
+
+
+w = F.softmax(torch.zeros(4, 4) + causal_mask(4), dim=-1)
+print(np.round(w.numpy(), 2))
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Create `torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=1)` and fill `True` positions with `float("-inf")`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def causal_mask(seq_len: int) -> torch.Tensor:
+    future = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=1)
+    return torch.zeros(seq_len, seq_len).masked_fill(future, float("-inf"))
+
+
+w = F.softmax(torch.zeros(4, 4) + causal_mask(4), dim=-1)
+print(np.round(w.numpy(), 2))
+assert torch.allclose(w.sum(dim=-1), torch.ones(4))
+assert float(torch.triu(w, diagonal=1).abs().max()) == 0.0
+```
+
+```text title="Output"
+[[1.   0.   0.   0.  ]
+ [0.5  0.5  0.   0.  ]
+ [0.33 0.33 0.33 0.  ]
+ [0.25 0.25 0.25 0.25]]
+```
+
+**How it works:**
+
+1. Adding `causal_mask(4)` to all-zero scores turns row `i` into `i + 1` zeros followed by `-inf`.
+2. Softmax distributes equal probability $1 / (i + 1)$ across the allowed past tokens and `0.0` to all future positions.
+
+</details>
+
+### M50-W08 · Calculate MHA vs. GQA KV-cache size
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `kv_cache_gb(batch: int, layers: int, seq_len: int, n_kv_heads: int, d_head: int, bytes_per_elem: int = 2) -> float` returning KV-cache memory in gigabytes (`1024**3`). Compare MHA (`n_kv_heads=64`) against GQA (`n_kv_heads=8`) for a 70B-class config (`batch=4, layers=80, seq_len=8192, d_head=128`, float16).
+
+```text title="Expected output"
+MHA=80.00 GiB | GQA=10.00 GiB | ratio=8.0x
+```
+
+```python norun title="Starter"
+def kv_cache_gb(
+    batch: int,
+    layers: int,
+    seq_len: int,
+    n_kv_heads: int,
+    d_head: int,
+    bytes_per_elem: int = 2,
+) -> float:
+    # TODO: 2 * B * L * T * H_kv * d_head * bytes_per_elem in GiB
+    raise NotImplementedError
+
+
+mha_gb = kv_cache_gb(4, 80, 8192, 64, 128)
+gqa_gb = kv_cache_gb(4, 80, 8192, 8, 128)
+print(f"MHA={mha_gb:.2f} GiB | GQA={gqa_gb:.2f} GiB | ratio={mha_gb / gqa_gb:.1f}x")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Do not forget the factor of `2` for storing both Key and Value tensors.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def kv_cache_gb(
+    batch: int,
+    layers: int,
+    seq_len: int,
+    n_kv_heads: int,
+    d_head: int,
+    bytes_per_elem: int = 2,
+) -> float:
+    total = 2 * batch * layers * seq_len * n_kv_heads * d_head * bytes_per_elem
+    return total / (1024**3)
+
+
+mha_gb = kv_cache_gb(4, 80, 8192, 64, 128)
+gqa_gb = kv_cache_gb(4, 80, 8192, 8, 128)
+print(f"MHA={mha_gb:.2f} GiB | GQA={gqa_gb:.2f} GiB | ratio={mha_gb / gqa_gb:.1f}x")
+assert math.isclose(mha_gb, 80.0)
+assert math.isclose(gqa_gb, 10.0)
+```
+
+```text title="Output"
+MHA=80.00 GiB | GQA=10.00 GiB | ratio=8.0x
+```
+
+**How it works:**
+
+1. Full MHA needs 80 GiB of KV cache alone for just 4 concurrent 8k-token requests—an entire H100 GPU!
+2. GQA with 8 KV heads cuts that straight to 10 GiB (8$\times$ reduction).
+
+</details>
+
+---
+
+## Core
+
+### M50-C01 · Train a mini byte-level BPE tokenizer on product names
+
+<Badge text="Core" variant="note" />
+
+Train a byte-level BPE tokenizer (no pre-tokenization needed here; train directly on `"\n".join(products["product"])`) for 30 merges (`vocab_size = 286`). Print the total UTF-8 bytes before merging, the token count after 30 merges, and confirm round-trip decoding is exact on every single product name in `data/products.csv`.
+
+```text title="Expected output"
+raw bytes=619 | after 30 merges=457 | all 30 round-trip=True
+```
+
+```python norun title="Starter"
+corpus = "\n".join(products["product"].tolist())
+# TODO: run 30 BPE merges on list(corpus.encode("utf-8")), then encode & decode all 30 product names
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Maintain `merges: dict[tuple[int, int], int]` and `vocab: dict[int, bytes]`. Break frequency ties deterministically using `key=lambda p: (counts[p], -p[0], -p[1])`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+To encode a single product name, repeatedly pick `min(pairs, key=lambda p: merges.get(p, float("inf")))` until no pair exists in `merges`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def _merge(ids: list[int], pair: tuple[int, int], new_id: int) -> list[int]:
+    out: list[int] = []
+    i = 0
+    while i < len(ids):
+        if i + 1 < len(ids) and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+            out.append(new_id)
+            i += 2
+        else:
+            out.append(ids[i])
+            i += 1
+    return out
+
+
+corpus = "\n".join(products["product"].tolist())
+ids = list(corpus.encode("utf-8"))
+raw_len = len(ids)
+merges: dict[tuple[int, int], int] = {}
+vocab: dict[int, bytes] = {i: bytes([i]) for i in range(256)}
+
+for step in range(30):
+    counts = Counter(zip(ids, ids[1:]))
+    best = max(counts, key=lambda p: (counts[p], -p[0], -p[1]))
+    nid = 256 + step
+    merges[best] = nid
+    vocab[nid] = vocab[best[0]] + vocab[best[1]]
+    ids = _merge(ids, best, nid)
+
+
+def encode(text: str) -> list[int]:
+    seq = list(text.encode("utf-8"))
+    while len(seq) >= 2:
+        pairs = set(zip(seq, seq[1:]))
+        best = min(pairs, key=lambda p: merges.get(p, float("inf")))
+        if best not in merges:
+            break
+        seq = _merge(seq, best, merges[best])
+    return seq
+
+
+def decode(seq: list[int]) -> str:
+    return b"".join(vocab[i] for i in seq).decode("utf-8")
+
+
+all_ok = all(decode(encode(p)) == p for p in products["product"])
+print(f"raw bytes={raw_len} | after 30 merges={len(ids)} | all 30 round-trip={all_ok}")
+assert all_ok
+assert len(ids) < raw_len
+```
+
+```text title="Output"
+raw bytes=619 | after 30 merges=457 | all 30 round-trip=True
+```
+
+**How it works:**
+
+1. Thirty merges shrink the 30-product catalog string by roughly one-third while preserving lossless UTF-8 round-trip decoding—including the apostrophe in `"Chef's Knife Set"`.
+
+</details>
+
+### M50-C02 · Fix the bug: wrong BPE merge priority during encoding
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the `buggy_encode` function below merges the **first** pair in the sequence that appears in `merges` instead of the pair with the **lowest merge ID**. Suppose `merges = {(97, 98): 256, (98, 99): 257, (256, 99): 258}` (learned `"ab"` first, then `"bc"`, then `"abc"`). Fix it so `"abc"` encodes to `[258]` instead of `[97, 257]`.
+
+```text title="Expected output"
+fixed: [258]
+```
+
+```python norun title="Starter"
+merges = {(97, 98): 256, (98, 99): 257, (256, 99): 258}
+
+
+def buggy_encode(text: str, merges: dict[tuple[int, int], int]) -> list[int]:
+    ids = list(text.encode("utf-8"))
+    # BUG: takes the pair with the LARGEST merge ID instead of the SMALLEST
+    while len(ids) >= 2:
+        pairs = [p for p in zip(ids, ids[1:]) if p in merges]
+        if not pairs:
+            break
+        pair = max(pairs, key=lambda p: merges[p])
+        # TODO: fix priority selection and merge correctly
+        out, i = [], 0
+        while i < len(ids):
+            if i + 1 < len(ids) and (ids[i], ids[i + 1]) == pair:
+                out.append(merges[pair])
+                i += 2
+            else:
+                out.append(ids[i])
+                i += 1
+        ids = out
+    return ids
+
+
+print("fixed:", buggy_encode("abc", merges))
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compare `max(pairs, key=lambda p: merges[p])` vs `min(pairs, key=lambda p: merges[p])`. Which merge happened first during training?
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+merges = {(97, 98): 256, (98, 99): 257, (256, 99): 258}
+
+
+def fixed_encode(text: str, merges: dict[tuple[int, int], int]) -> list[int]:
+    ids = list(text.encode("utf-8"))
+    while len(ids) >= 2:
+        pairs = [p for p in zip(ids, ids[1:]) if p in merges]
+        if not pairs:
+            break
+        pair = min(pairs, key=lambda p: merges[p])
+        out, i = [], 0
+        while i < len(ids):
+            if i + 1 < len(ids) and (ids[i], ids[i + 1]) == pair:
+                out.append(merges[pair])
+                i += 2
+            else:
+                out.append(ids[i])
+                i += 1
+        ids = out
+    return ids
+
+
+result = fixed_encode("abc", merges)
+print("fixed:", result)
+assert result == [258]
+```
+
+```text title="Output"
+fixed: [258]
+```
+
+**How it works:**
+
+1. Selecting `min` by merge ID merges `(97, 98) -> 256` first, producing `[256, 99]`.
+2. On the second pass, `(256, 99) -> 258` triggers, collapsing the whole string into one token `[258]`.
+
+</details>
+
+### M50-C03 · Add special tokens with clean decode skipping
+
+<Badge text="Core" variant="note" />
+
+Write two helper functions `encode_with_specials(text, special_map)` and `decode_with_specials(ids, special_map, skip_special=False)` on top of raw UTF-8 bytes (`0..255`) so literal special-token strings inside text (like `"<|bos|>Hi!<|eos|>"`) map to their reserved IDs (`256`, `257`) instead of being split into bytes. Test both `skip_special=False` and `skip_special=True`.
+
+```text title="Expected output"
+ids: [256, 72, 105, 33, 257]
+keep specials: <|bos|>Hi!<|eos|>
+skip specials: Hi!
+```
+
+```python norun title="Starter"
+special_map = {"<|bos|>": 256, "<|eos|>": 257}
+
+# TODO: split text around special tokens with regex, encode non-special parts as UTF-8 bytes
+# TODO: implement decode_with_specials with skip_special toggle
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Build a capturing regex with `"(" + "|".join(re.escape(k) for k in special_map) + ")"` and call `re.split(pattern, text)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+special_map = {"<|bos|>": 256, "<|eos|>": 257}
+
+
+def encode_with_specials(text: str, specials: dict[str, int]) -> list[int]:
+    pattern = "(" + "|".join(re.escape(k) for k in specials) + ")"
+    ids: list[int] = []
+    for part in re.split(pattern, text):
+        if not part:
+            continue
+        if part in specials:
+            ids.append(specials[part])
+        else:
+            ids.extend(part.encode("utf-8"))
+    return ids
+
+
+def decode_with_specials(
+    ids: list[int], specials: dict[str, int], skip_special: bool = False
+) -> str:
+    inv = {v: k for k, v in specials.items()}
+    buf: list[bytes] = []
+    for idx in ids:
+        if idx in inv:
+            if not skip_special:
+                buf.append(inv[idx].encode("utf-8"))
+        else:
+            buf.append(bytes([idx]))
+    return b"".join(buf).decode("utf-8")
+
+
+raw = "<|bos|>Hi!<|eos|>"
+toks = encode_with_specials(raw, special_map)
+print("ids:", toks)
+print("keep specials:", decode_with_specials(toks, special_map, skip_special=False))
+print("skip specials:", decode_with_specials(toks, special_map, skip_special=True))
+assert toks == [256, 72, 105, 33, 257]
+assert decode_with_specials(toks, special_map, skip_special=True) == "Hi!"
+```
+
+```text title="Output"
+ids: [256, 72, 105, 33, 257]
+keep specials: <|bos|>Hi!<|eos|>
+skip specials: Hi!
+```
+
+**How it works:**
+
+1. `re.split` with a capturing group preserves the matched special tokens in the output list so they are mapped directly to `256` and `257`.
+2. Non-special segments are encoded byte-by-byte, and `skip_special=True` cleanly strips control tokens during display.
+
+</details>
+
+### M50-C04 · Compare BPE vs. WordPiece first-merge choice
+
+<Badge text="Core" variant="note" />
+
+Choose a method and compare: given the string `"a " * 20 + "qu" * 5`, compute the **first merge** picked by BPE (highest $\operatorname{count}(a, b)$) versus WordPiece (highest likelihood ratio $\frac{\operatorname{count}(a, b)}{\operatorname{count}(a)\,\operatorname{count}(b)}$) over character bigrams. Print both winners and their scores.
+
+```text title="Expected output"
+BPE winner:       'a ' (count=20)
+WordPiece winner: 'qu' (score=0.200)
+```
+
+```python norun title="Starter"
+text = "a " * 20 + "qu" * 5
+# TODO: count unigrams and adjacent character pairs, then pick BPE winner vs WordPiece winner
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Count single characters with `unigrams = Counter(text)` and pairs with `pairs = Counter(zip(text, text[1:]))`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+WordPiece scores pair `(a, b)` as `pairs[(a, b)] / (unigrams[a] * unigrams[b])`. Break ties by pair tuple.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+text = "a " * 20 + "qu" * 5
+unigrams = Counter(text)
+pairs = Counter(zip(text, text[1:]))
+
+bpe_pair = max(pairs, key=lambda p: (pairs[p], p))
+wp_pair = max(
+    pairs,
+    key=lambda p: (pairs[p] / (unigrams[p[0]] * unigrams[p[1]]), p),
+)
+wp_score = pairs[wp_pair] / (unigrams[wp_pair[0]] * unigrams[wp_pair[1]])
+
+print(f"BPE winner:       {''.join(bpe_pair)!r} (count={pairs[bpe_pair]})")
+print(f"WordPiece winner: {''.join(wp_pair)!r} (score={wp_score:.3f})")
+assert bpe_pair == ("a", " ")
+assert wp_pair == ("q", "u")
+```
+
+```text title="Output"
+BPE winner:       'a ' (count=20)
+WordPiece winner: 'qu' (score=0.200)
+```
+
+**How it works:**
+
+1. BPE picks `"a "` because its raw count is 20, even though `'a'` and `' '` appear frequently on their own.
+2. WordPiece penalizes ubiquitous characters by dividing by $\operatorname{count}(a)\operatorname{count}(b)$, so the tightly bound pair `"qu"` (`5 / (5 * 5) = 0.200`) wins over `"a "` (`20 / (20 * 20) = 0.050`).
+
+</details>
+
+### M50-C05 · Implement sinusoidal positional encoding and check shift dot products
+
+<Badge text="Core" variant="note" />
+
+Write `sinusoidal_encoding(seq_len: int, d_model: int) -> torch.Tensor` using the Transformer formula $\sin(m / 10000^{2i/d})$ for even columns and $\cos(m / 10000^{2i/d})$ for odd columns. Verify on `(seq_len=16, d_model=32)` that:
+1. Every row has squared L2 norm equal to `d_model / 2` (since $\sin^2 + \cos^2 = 1$ for each of the $d_{\text{model}}/2$ pairs).
+2. `dot(pe[1], pe[4])` equals `dot(pe[8], pe[11])` to `1e-5`.
+
+```text title="Expected output"
+row sq-norm min/max: 16.0000 / 16.0000
+dot(1,4)=12.27240 | dot(8,11)=12.27240 | diff=1.91e-06
+```
+
+```python norun title="Starter"
+def sinusoidal_encoding(seq_len: int, d_model: int) -> torch.Tensor:
+    # TODO: build (seq_len, d_model) sinusoidal table
+    raise NotImplementedError
+
+
+pe = sinusoidal_encoding(16, 32)
+# TODO: print row norm squared and both dot products
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `div = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))` and `angles = torch.outer(torch.arange(seq_len).float(), div)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def sinusoidal_encoding(seq_len: int, d_model: int) -> torch.Tensor:
+    pos = torch.arange(seq_len).float()
+    div = torch.exp(
+        torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model)
+    )
+    angles = torch.outer(pos, div)
+    pe = torch.zeros(seq_len, d_model)
+    pe[:, 0::2] = torch.sin(angles)
+    pe[:, 1::2] = torch.cos(angles)
+    return pe
+
+
+pe = sinusoidal_encoding(16, 32)
+sq_norms = (pe**2).sum(dim=-1)
+d1 = float(torch.dot(pe[1], pe[4]))
+d2 = float(torch.dot(pe[8], pe[11]))
+print(f"row sq-norm min/max: {sq_norms.min():.4f} / {sq_norms.max():.4f}")
+print(f"dot(1,4)={d1:.5f} | dot(8,11)={d2:.5f} | diff={abs(d1 - d2):.2e}")
+assert torch.allclose(sq_norms, torch.full((16,), 16.0), atol=1e-5)
+assert abs(d1 - d2) < 1e-5
+```
+
+```text title="Output"
+row sq-norm min/max: 16.0000 / 16.0000
+dot(1,4)=12.27240 | dot(8,11)=12.27240 | diff=1.91e-06
+```
+
+**How it works:**
+
+1. Every $(\sin\theta, \cos\theta)$ pair lies on the unit circle, so summing across 16 pairs yields squared norm exactly `16.0` at every position.
+2. By the cosine subtraction identity $\sin a\sin b + \cos a\cos b = \cos(a - b)$, `dot(pe[m], pe[n])` depends only on $|m - n|$.
+
+</details>
+
+### M50-C06 · Implement RoPE for batched 4-D head tensors
+
+<Badge text="Core" variant="note" />
+
+Write `apply_rope_4d(x: torch.Tensor, base: float = 10000.0) -> torch.Tensor` that accepts a batched multi-head tensor `x` of shape `(B, H, T, d_head)` and returns the RoPE-rotated tensor of the same shape. Verify on a `(2, 4, 10, 16)` tensor that RoPE preserves every vector's L2 norm and preserves relative-position dot products across batch items and heads.
+
+```text title="Expected output"
+shape=(2, 4, 10, 16) | norm_err=4.77e-07 | rel_err=9.54e-07
+```
+
+```python norun title="Starter"
+def apply_rope_4d(x: torch.Tensor, base: float = 10000.0) -> torch.Tensor:
+    # TODO: compute cos/sin for seq_len=x.size(2), head_dim=x.size(3) and rotate even/odd pairs
+    raise NotImplementedError
+
+
+torch.manual_seed(42)
+q = torch.randn(2, 4, 10, 16)
+q_rot = apply_rope_4d(q)
+# TODO: check norm preservation and relative dot-product invariance
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `cos, sin` of shape `(T, d_head // 2)`. Because PyTorch broadcasts trailing dimensions, `(B, H, T, d_head // 2)` multiplies directly with `(T, d_head // 2)`!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def apply_rope_4d(x: torch.Tensor, base: float = 10000.0) -> torch.Tensor:
+    _, _, seq_len, head_dim = x.shape
+    inv_freq = 1.0 / (
+        base ** (torch.arange(0, head_dim, 2, device=x.device).float() / head_dim)
+    )
+    angles = torch.outer(torch.arange(seq_len, device=x.device).float(), inv_freq)
+    cos, sin = torch.cos(angles), torch.sin(angles)
+    xe, xo = x[..., 0::2], x[..., 1::2]
+    out_e = xe * cos - xo * sin
+    out_o = xe * sin + xo * cos
+    return torch.stack((out_e, out_o), dim=-1).flatten(-2)
+
+
+torch.manual_seed(42)
+q = torch.randn(2, 4, 10, 16)
+q_rot = apply_rope_4d(q)
+norm_err = float((q.norm(dim=-1) - q_rot.norm(dim=-1)).abs().max())
+
+# Check same vector placed at (2, 5) vs (6, 9) across all heads
+q_const = q[:, :, :1, :].expand(2, 4, 10, 16)
+k_const = torch.randn(2, 4, 1, 16).expand(2, 4, 10, 16)
+qr, kr = apply_rope_4d(q_const), apply_rope_4d(k_const)
+d_2_5 = (qr[:, :, 2, :] * kr[:, :, 5, :]).sum(dim=-1)
+d_6_9 = (qr[:, :, 6, :] * kr[:, :, 9, :]).sum(dim=-1)
+rel_err = float((d_2_5 - d_6_9).abs().max())
+
+print(f"shape={tuple(q_rot.shape)} | norm_err={norm_err:.2e} | rel_err={rel_err:.2e}")
+assert q_rot.shape == q.shape
+assert norm_err < 1e-5 and rel_err < 1e-5
+```
+
+```text title="Output"
+shape=(2, 4, 10, 16) | norm_err=4.77e-07 | rel_err=9.54e-07
+```
+
+**How it works:**
+
+1. `cos` and `sin` have shape `(T, d_head // 2)`, which automatically broadcasts across `(B, H, T, d_head // 2)`.
+2. Because 2-D rotation matrices are orthogonal, vector lengths stay unchanged (`norm_err ~ 1e-6`) and relative dot products match across every batch item and head.
+
+</details>
+
+### M50-C07 · Prove variance scaling numerically across d_k
+
+<Badge text="Core" variant="note" />
+
+Interpret a result: sample 1,000 random Queries and Keys of sequence length `T = 12` for `d_k in [4, 64, 256]`. Compute the mean **Shannon entropy** $H(p) = -\sum_j p_j \log p_j$ of each attention weight row (uniform entropy is $\log(12) \approx 2.485$) with and without dividing by $\sqrt{d_k}$. Verify that unscaled entropy collapses toward 0 while scaled entropy stays near 2.1.
+
+```text title="Expected output"
+d_k=  4 | unscaled H=1.548 | scaled H=2.110
+d_k= 64 | unscaled H=0.377 | scaled H=2.095
+d_k=256 | unscaled H=0.184 | scaled H=2.090
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+# TODO: for d_k in [4, 64, 256], compute mean row entropy of unscaled vs scaled softmax
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute entropy cleanly as `-(p * p.clamp_min(1e-12).log()).sum(dim=-1).mean()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+entropies: dict[int, tuple[float, float]] = {}
+
+for dk in [4, 64, 256]:
+    q = torch.randn(1000, 1, dk)
+    k = torch.randn(1000, 12, dk)
+    raw = (q @ k.transpose(-2, -1)).squeeze(1)
+    scaled = raw / math.sqrt(dk)
+
+    p_raw = F.softmax(raw, dim=-1)
+    p_scaled = F.softmax(scaled, dim=-1)
+    h_raw = float(-(p_raw * p_raw.clamp_min(1e-12).log()).sum(dim=-1).mean())
+    h_scaled = float(-(p_scaled * p_scaled.clamp_min(1e-12).log()).sum(dim=-1).mean())
+    entropies[dk] = (h_raw, h_scaled)
+    print(f"d_k={dk:3d} | unscaled H={h_raw:.3f} | scaled H={h_scaled:.3f}")
+
+assert entropies[256][0] < 0.35
+assert abs(entropies[256][1] - entropies[4][1]) < 0.1
+```
+
+```text title="Output"
+d_k=  4 | unscaled H=1.548 | scaled H=2.110
+d_k= 64 | unscaled H=0.377 | scaled H=2.095
+d_k=256 | unscaled H=0.184 | scaled H=2.090
+```
+
+**How it works:**
+
+1. Entropy measures how spread out attention weights are: `0.0` means a completely saturated one-hot spike; `log(12) = 2.485` means uniform.
+2. Without scaling, entropy collapses from `1.548` at $d_k=4$ down to `0.184` at $d_k=256$; scaling keeps entropy steady near `2.1` across every head size.
+
+</details>
+
+### M50-C08 · Fix the bug: masking after softmax breaks probability rows
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the function below tries to enforce causality by multiplying attention weights by a lower-triangular `0/1` matrix **after** softmax. Show why the buggy version's row sums fail to equal `1.0`, then fix it by masking with `-inf` **before** softmax.
+
+```text title="Expected output"
+buggy row sums: [0.495 0.661 0.963 1.   ]
+fixed row sums: [1. 1. 1. 1.]
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+scores = torch.randn(4, 4)
+
+# BUGGY version: masks after softmax
+tril = torch.tril(torch.ones(4, 4))
+buggy_w = F.softmax(scores, dim=-1) * tril
+print("buggy row sums:", np.round(buggy_w.sum(dim=-1).numpy(), 3))
+
+# TODO: compute fixed_w by setting upper triangle to -inf BEFORE softmax
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `scores.masked_fill(tril == 0, float("-inf"))` before calling `F.softmax(..., dim=-1)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+scores = torch.randn(4, 4)
+
+tril = torch.tril(torch.ones(4, 4))
+buggy_w = F.softmax(scores, dim=-1) * tril
+print("buggy row sums:", np.round(buggy_w.sum(dim=-1).numpy(), 3))
+
+fixed_w = F.softmax(scores.masked_fill(tril == 0, float("-inf")), dim=-1)
+print("fixed row sums:", np.round(fixed_w.sum(dim=-1).numpy(), 3))
+assert not torch.allclose(buggy_w.sum(dim=-1), torch.ones(4))
+assert torch.allclose(fixed_w.sum(dim=-1), torch.ones(4))
+assert float(torch.triu(fixed_w, diagonal=1).abs().max()) == 0.0
+```
+
+```text title="Output"
+buggy row sums: [0.495 0.661 0.963 1.   ]
+fixed row sums: [1. 1. 1. 1.]
+```
+
+**How it works:**
+
+1. Zeroing future cells *after* softmax throws away probability mass, leaving row 0 summing to only ~`0.495` instead of `1.0`.
+2. Setting forbidden scores to `-inf` *before* softmax guarantees $e^{-\infty} = 0$ and renormalizes the surviving causal cells to sum to exactly `1.0`.
+
+</details>
+
+### M50-C09 · Combine causal and padding masks on variable-length reviews
+
+<Badge text="Core" variant="note" />
+
+Take the first 4 reviews from `data/reviews.csv`, truncate each to its first 12 UTF-8 bytes (or shorter if the review is shorter; simulate lengths `[5, 8, 12, 6]` by slicing bytes `[:L]`), and right-pad them with `pad_id = 0` to `T = 12`. Compute causal + padding-masked attention weights on random embeddings and verify:
+1. Every valid token row sums to `1.0`.
+2. Every `<|pad|>` key column receives strictly `0.0` weight from all valid queries.
+3. Perturbing padded embeddings changes no valid output.
+
+```text title="Expected output"
+valid sums=1: True | max pad weight: 0.0e+00 | leak: 0.0e+00
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+lengths = [5, 8, 12, 6]
+# TODO: build (4, 12) batch tensor padded with 0, compute causal + padding masked attention, check invariants
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `valid = batch != 0` of shape `(4, 12)`. Mask future keys with `triu(..., diagonal=1)` and mask padded key columns with `(~valid).unsqueeze(1)` (shape `(4, 1, 12)`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+lengths = [5, 8, 12, 6]
+max_t = 12
+batch = torch.zeros((4, max_t), dtype=torch.long)
+for i, length in enumerate(lengths):
+    raw = list(reviews["text"].iloc[i].encode("utf-8"))[:length]
+    batch[i, :length] = torch.tensor(raw, dtype=torch.long)
+
+valid = batch != 0  # (4, 12)
+emb = nn.Embedding(256, 16)
+
+
+def masked_attn(
+    x: torch.Tensor, key_valid: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    t = x.size(1)
+    scores = (x @ x.transpose(-2, -1)) / math.sqrt(x.size(-1))
+    future = torch.triu(torch.ones(t, t, dtype=torch.bool), diagonal=1)
+    scores = scores.masked_fill(future, float("-inf"))
+    scores = scores.masked_fill(~key_valid.unsqueeze(1), float("-inf"))
+    w = torch.nan_to_num(F.softmax(scores, dim=-1), nan=0.0)
+    return w @ x, w
+
+
+with torch.no_grad():
+    x = emb(batch)
+    out1, w1 = masked_attn(x, valid)
+    x_pert = x.clone()
+    x_pert[~valid] = 500.0
+    out2, _ = masked_attn(x_pert, valid)
+
+valid_sums_ok = all(
+    torch.allclose(w1[i, :L].sum(dim=-1), torch.ones(L))
+    for i, L in enumerate(lengths)
+)
+pad_col_max = max(
+    float(w1[i, :L, L:].abs().max()) if L < max_t else 0.0
+    for i, L in enumerate(lengths)
+)
+leak = max(
+    float((out1[i, :L] - out2[i, :L]).abs().max())
+    for i, L in enumerate(lengths)
+)
+print(
+    f"valid sums=1: {valid_sums_ok} | max pad weight: {pad_col_max:.1e} | "
+    f"leak: {leak:.1e}"
+)
+assert valid_sums_ok and pad_col_max == 0.0 and leak == 0.0
+```
+
+```text title="Output"
+valid sums=1: True | max pad weight: 0.0e+00 | leak: 0.0e+00
+```
+
+**How it works:**
+
+1. Combining the `(T, T)` causal triangle with the `(B, 1, T)` padding column mask blocks both future tokens and `<|pad|>` slots simultaneously.
+2. Valid token rows remain exact probability distributions and never read a single bit from the padded region.
+
+</details>
+
+### M50-C10 · Implement Multi-Head Self-Attention (MHA) from scratch
+
+<Badge text="Core" variant="note" />
+
+Write an `nn.Module` class `MultiHeadSelfAttention(d_model, n_heads)` from scratch (no `nn.MultiheadAttention`) using bias-free `w_q`, `w_k`, `w_v`, `w_o` linear projections and causal masking. Verify on a `(2, 8, 32)` input with `n_heads=4` that the output has shape `(2, 8, 32)`, total parameters equal `4 * d_model * d_model`, and changing token 6 does not change outputs at positions `0..5`.
+
+```text title="Expected output"
+shape=(2, 8, 32) | params=4096 | causal_leak=0.0e+00
+```
+
+```python norun title="Starter"
+class MultiHeadSelfAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        # TODO: validate divisibility and create w_q, w_k, w_v, w_o
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # TODO: project, split heads, causal scaled dot-product attention, merge, project w_o
+        raise NotImplementedError
+
+
+torch.manual_seed(42)
+mha = MultiHeadSelfAttention(d_model=32, n_heads=4)
+x = torch.randn(2, 8, 32)
+# TODO: run forward, check shape, parameter count, and causal invariance
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Reshape `self.w_q(x)` from `(B, T, d_model)` to `(B, T, n_heads, d_head)` and call `.transpose(1, 2)` to get `(B, n_heads, T, d_head)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+After computing `ctx = weights @ v`, merge heads with `ctx.transpose(1, 2).contiguous().view(B, T, d_model)` before passing to `self.w_o`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class MultiHeadSelfAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError("d_model must be divisible by n_heads")
+        self.n_heads = n_heads
+        self.d_head = d_model // n_heads
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, d_model, bias=False)
+        self.w_v = nn.Linear(d_model, d_model, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bsz, seq_len, d_model = x.shape
+        q = self.w_q(x).view(bsz, seq_len, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x).view(bsz, seq_len, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(x).view(bsz, seq_len, self.n_heads, self.d_head).transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        future = torch.triu(
+            torch.ones(seq_len, seq_len, dtype=torch.bool, device=x.device), diagonal=1
+        )
+        weights = F.softmax(scores.masked_fill(future, float("-inf")), dim=-1)
+        ctx = (weights @ v).transpose(1, 2).contiguous().view(bsz, seq_len, d_model)
+        return self.w_o(ctx)
+
+
+torch.manual_seed(42)
+mha = MultiHeadSelfAttention(d_model=32, n_heads=4)
+x = torch.randn(2, 8, 32)
+with torch.no_grad():
+    y1 = mha(x)
+    x2 = x.clone()
+    x2[:, 6:, :] = 99.0
+    y2 = mha(x2)
+
+params = sum(p.numel() for p in mha.parameters())
+leak = float((y1[:, :6] - y2[:, :6]).abs().max())
+print(f"shape={tuple(y1.shape)} | params={params} | causal_leak={leak:.1e}")
+assert y1.shape == (2, 8, 32)
+assert params == 4 * 32 * 32
+assert leak == 0.0
+```
+
+```text title="Output"
+shape=(2, 8, 32) | params=4096 | causal_leak=0.0e+00
+```
+
+**How it works:**
+
+1. Each of the four `Linear(32, 32, bias=False)` matrices holds `1,024` weights (`4,096` total).
+2. Splitting along `n_heads` lets all 4 heads run in a single batched matrix multiply, and masking future scores keeps earlier positions completely invariant to future edits.
+
+</details>
+
+### M50-C11 · Verify Grouped-Query Attention (GQA) matches MHA when `n_kv_heads == n_heads`
+
+<Badge text="Core" variant="note" />
+
+Write `GQA(d_model, n_heads, n_kv_heads)` from scratch. Prove two facts numerically:
+1. When `n_kv_heads == n_heads` and weights are copied identically into a standard MHA implementation (or PyTorch's `F.scaled_dot_product_attention(..., is_causal=True)`), outputs match to `1e-6`.
+2. When `n_kv_heads = 2` and `n_heads = 8`, the `w_k` and `w_v` projection parameter count drops by exactly `4x`.
+
+```text title="Expected output"
+max diff vs PyTorch SDPA=1.34e-07 | KV weight reduction=4.0x
+```
+
+```python norun title="Starter"
+class GQA(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int) -> None:
+        super().__init__()
+        # TODO: build w_q, w_k, w_v, w_o for GQA
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # TODO: project, repeat_interleave KV heads, causal attention, output projection
+        raise NotImplementedError
+
+
+# TODO: compare GQA(64, 8, 8) against F.scaled_dot_product_attention and check 4x KV savings for GQA(64, 8, 2)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`w_k` and `w_v` have output dimension `n_kv_heads * d_head`. Expand `k` and `v` with `repeat_interleave(n_heads // n_kv_heads, dim=1)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class GQA(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int) -> None:
+        super().__init__()
+        if d_model % n_heads != 0 or n_heads % n_kv_heads != 0:
+            raise ValueError("Invalid head dimensions")
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.group = n_heads // n_kv_heads
+        self.d_head = d_model // n_heads
+        self.w_q = nn.Linear(d_model, n_heads * self.d_head, bias=False)
+        self.w_k = nn.Linear(d_model, n_kv_heads * self.d_head, bias=False)
+        self.w_v = nn.Linear(d_model, n_kv_heads * self.d_head, bias=False)
+        self.w_o = nn.Linear(n_heads * self.d_head, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bsz, seq_len, _ = x.shape
+        q = self.w_q(x).view(bsz, seq_len, self.n_heads, self.d_head).transpose(1, 2)
+        k = (
+            self.w_k(x)
+            .view(bsz, seq_len, self.n_kv_heads, self.d_head)
+            .transpose(1, 2)
+        )
+        v = (
+            self.w_v(x)
+            .view(bsz, seq_len, self.n_kv_heads, self.d_head)
+            .transpose(1, 2)
+        )
+        if self.group > 1:
+            k = k.repeat_interleave(self.group, dim=1)
+            v = v.repeat_interleave(self.group, dim=1)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        future = torch.triu(
+            torch.ones(seq_len, seq_len, dtype=torch.bool, device=x.device), diagonal=1
+        )
+        w = F.softmax(scores.masked_fill(future, float("-inf")), dim=-1)
+        ctx = (w @ v).transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        return self.w_o(ctx)
+
+
+torch.manual_seed(42)
+mha_eq = GQA(64, n_heads=8, n_kv_heads=8)
+gqa_2 = GQA(64, n_heads=8, n_kv_heads=2)
+x = torch.randn(2, 10, 64)
+
+with torch.no_grad():
+    out_custom = mha_eq(x)
+    q = mha_eq.w_q(x).view(2, 10, 8, 8).transpose(1, 2)
+    k = mha_eq.w_k(x).view(2, 10, 8, 8).transpose(1, 2)
+    v = mha_eq.w_v(x).view(2, 10, 8, 8).transpose(1, 2)
+    ref_ctx = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    out_ref = mha_eq.w_o(ref_ctx.transpose(1, 2).contiguous().view(2, 10, 64))
+
+max_diff = float((out_custom - out_ref).abs().max())
+kv_ratio = mha_eq.w_k.weight.numel() / gqa_2.w_k.weight.numel()
+print(f"max diff vs PyTorch SDPA={max_diff:.2e} | KV weight reduction={kv_ratio:.1f}x")
+assert max_diff < 1e-6
+assert kv_ratio == 4.0
+```
+
+```text title="Output"
+max diff vs PyTorch SDPA=1.34e-07 | KV weight reduction=4.0x
+```
+
+**How it works:**
+
+1. Setting `n_kv_heads == n_heads` reduces `GQA` to exact MHA matching PyTorch's native `F.scaled_dot_product_attention` to float32 machine epsilon.
+2. Dropping `n_kv_heads` from 8 to 2 shrinks `w_k` and `w_v` weights—and the runtime KV cache—by exactly `4.0x`.
+
+</details>
+
+### M50-C12 · Refactor: replace Python head loop with vectorized tensor ops
+
+<Badge text="Core" variant="note" />
+
+Refactor: the starter code computes multi-head causal attention by looping over each head `for h in range(n_heads):` in Python. Refactor it into a single vectorized batched matrix multiply (`q @ k.transpose(-2, -1)`) with zero Python loops over heads, and assert the refactored output matches the loop version to `1e-6`.
+
+```text title="Expected output"
+shape=(2, 4, 12, 16) | max_diff=0.00e+00
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+q = torch.randn(2, 4, 12, 16)  # (B, H, T, d_head)
+k = torch.randn(2, 4, 12, 16)
+v = torch.randn(2, 4, 12, 16)
+
+
+def slow_head_loop(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    bsz, n_heads, seq_len, d_head = q.shape
+    mask = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=1)
+    heads = []
+    for h in range(n_heads):
+        s = (q[:, h] @ k[:, h].transpose(-2, -1)) / math.sqrt(d_head)
+        w = F.softmax(s.masked_fill(mask, float("-inf")), dim=-1)
+        heads.append(w @ v[:, h])
+    return torch.stack(heads, dim=1)
+
+
+# TODO: write fast_vectorized(q, k, v) with no loop and compare against slow_head_loop
+```
+
+<details>
+<summary>Hint 1</summary>
+
+PyTorch's `@` operator broadcasts over all leading dimensions (`(B, H)`), so `(q @ k.transpose(-2, -1))` computes all batch items and all heads in one call.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+q = torch.randn(2, 4, 12, 16)
+k = torch.randn(2, 4, 12, 16)
+v = torch.randn(2, 4, 12, 16)
+
+
+def slow_head_loop(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    _, n_heads, seq_len, d_head = q.shape
+    mask = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=1)
+    heads = []
+    for h in range(n_heads):
+        s = (q[:, h] @ k[:, h].transpose(-2, -1)) / math.sqrt(d_head)
+        w = F.softmax(s.masked_fill(mask, float("-inf")), dim=-1)
+        heads.append(w @ v[:, h])
+    return torch.stack(heads, dim=1)
+
+
+def fast_vectorized(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    seq_len, d_head = q.size(-2), q.size(-1)
+    mask = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=1)
+    scores = (q @ k.transpose(-2, -1)) / math.sqrt(d_head)
+    weights = F.softmax(scores.masked_fill(mask, float("-inf")), dim=-1)
+    return weights @ v
+
+
+out_slow = slow_head_loop(q, k, v)
+out_fast = fast_vectorized(q, k, v)
+diff = float((out_slow - out_fast).abs().max())
+print(f"shape={tuple(out_fast.shape)} | max_diff={diff:.2e}")
+assert diff < 1e-6
+```
+
+```text title="Output"
+shape=(2, 4, 12, 16) | max_diff=0.00e+00
+```
+
+**How it works:**
+
+1. Batched matrix multiplication across `(B, H, T, d_head)` executes all heads in parallel inside BLAS instead of dispatching `H` separate Python iterations.
+
+</details>
+
+---
+
+## Challenge
+
+### M50-X01 · Pre-tokenized BPE with NFC normalization and domain fertility audit
+
+<Badge text="Challenge" variant="danger" />
+
+Build a `NormalizedBPE` class that applies `unicodedata.normalize("NFC", text)` inside both `train()` and `encode()`, pre-tokenizes with `r" ?[A-Za-z0-9]+| ?[^\sA-Za-z0-9]+|\s+"`, and trains 200 merges (`vocab_size=456`) on the first 1,000 reviews of `data/reviews.csv`. Verify:
+1. All 20 lines of `data/messy_names.txt` round-trip to their NFC-normalized strings.
+2. Line 8 (`Jose\u0301 Garci\u0301a`, NFD) and its NFC form encode to the **exact same token ID list**.
+3. Print the average fertility on the held-out last 500 reviews of `data/reviews.csv`.
+
+```text title="Expected output"
+names round-trip=True | NFD==NFC ids=True
+held-out fertility=2.410 tok/word
+```
+
+```python norun title="Starter"
+class NormalizedBPE:
+    # TODO: train(texts, vocab_size), encode(text), decode(ids) with NFC normalization
+    pass
+
+
+# TODO: train on reviews["text"].iloc[:1000], test messy_names NFC/NFD match & held-out fertility
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Normalize every text with `unicodedata.normalize("NFC", text)` at the entry of `train()` and `encode()`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Count chunk frequencies with a `Counter` of `tuple(chunk.encode("utf-8"))` so 200 merges finish in under 0.2 seconds.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+CHUNK_RE = re.compile(r" ?[A-Za-z0-9]+| ?[^\sA-Za-z0-9]+|\s+")
+
+
+def _merge_t(
+    ids: tuple[int, ...], pair: tuple[int, int], nid: int
+) -> tuple[int, ...]:
+    out: list[int] = []
+    i = 0
+    while i < len(ids):
+        if i + 1 < len(ids) and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+            out.append(nid)
+            i += 2
+        else:
+            out.append(ids[i])
+            i += 1
+    return tuple(out)
+
+
+class NormalizedBPE:
+    def __init__(self) -> None:
+        self.merges: dict[tuple[int, int], int] = {}
+        self.vocab: dict[int, bytes] = {i: bytes([i]) for i in range(256)}
+
+    def train(self, texts: list[str], vocab_size: int) -> None:
+        freqs: dict[tuple[int, ...], int] = Counter()
+        for t in texts:
+            t_nfc = unicodedata.normalize("NFC", t)
+            for chunk in CHUNK_RE.findall(t_nfc):
+                freqs[tuple(chunk.encode("utf-8"))] += 1
+        for step in range(vocab_size - 256):
+            counts: Counter[tuple[int, int]] = Counter()
+            for ids, f in freqs.items():
+                for pair in zip(ids, ids[1:]):
+                    counts[pair] += f
+            if not counts:
+                break
+            best = max(counts, key=lambda p: (counts[p], -p[0], -p[1]))
+            nid = 256 + step
+            self.merges[best] = nid
+            self.vocab[nid] = self.vocab[best[0]] + self.vocab[best[1]]
+            freqs = {_merge_t(k, best, nid): v for k, v in freqs.items()}
+
+    def encode(self, text: str) -> list[int]:
+        text_nfc = unicodedata.normalize("NFC", text)
+        out: list[int] = []
+        for chunk in CHUNK_RE.findall(text_nfc):
+            ids = tuple(chunk.encode("utf-8"))
+            while len(ids) >= 2:
+                pairs = set(zip(ids, ids[1:]))
+                best = min(pairs, key=lambda p: self.merges.get(p, float("inf")))
+                if best not in self.merges:
+                    break
+                ids = _merge_t(ids, best, self.merges[best])
+            out.extend(ids)
+        return out
+
+    def decode(self, ids: list[int]) -> str:
+        return b"".join(self.vocab[i] for i in ids).decode("utf-8")
+
+
+tok = NormalizedBPE()
+tok.train(reviews["text"].iloc[:1000].tolist(), vocab_size=456)
+
+all_names_ok = all(
+    tok.decode(tok.encode(n)) == unicodedata.normalize("NFC", n)
+    for n in messy_names
+)
+nfd_ids = tok.encode(messy_names[7])
+nfc_ids = tok.encode(unicodedata.normalize("NFC", messy_names[7]))
+
+held_out = reviews["text"].iloc[-500:].tolist()
+n_words = sum(len(t.split()) for t in held_out)
+n_toks = sum(len(tok.encode(t)) for t in held_out)
+print(f"names round-trip={all_names_ok} | NFD==NFC ids={nfd_ids == nfc_ids}")
+print(f"held-out fertility={n_toks / n_words:.3f} tok/word")
+assert all_names_ok and nfd_ids == nfc_ids
+assert 1.5 < n_toks / n_words < 3.0
+```
+
+```text title="Output"
+names round-trip=True | NFD==NFC ids=True
+held-out fertility=2.410 tok/word
+```
+
+**How it works:**
+
+1. Normalizing to NFC inside `encode()` collapses decomposed `U+0301` accents into canonical bytes before chunking, guaranteeing identical token IDs for visually identical names.
+
+</details>
+
+### M50-X02 · Implement an incremental KV cache for single-token GQA decoding
+
+<Badge text="Challenge" variant="danger" />
+
+Extend a RoPE + GQA module with an optional `kv_cache=(k_past, v_past)` and `start_pos: int` parameter so autoregressive decoding can feed **one new token at a time** (applying RoPE at position `start_pos`, concatenating the new `k, v` onto `k_past, v_past`, and attending to the full cached prefix). Verify on a `(1, 10, 32)` sequence (`n_heads=4, n_kv_heads=2`) that feeding tokens 1-by-1 with the KV cache produces the **exact same output** at every position as running one full causal forward pass (tolerance `1e-5`).
+
+```text title="Expected output"
+cache K shape=(1, 2, 10, 8) | max_diff=1.49e-07
+```
+
+```python norun title="Starter"
+class CachedGQA(nn.Module):
+    # TODO: __init__(d_model, n_heads, n_kv_heads, max_seq_len=64)
+    # TODO: forward(x, start_pos=0, kv_cache=None) -> (out, new_kv_cache)
+    pass
+
+
+# TODO: compare full causal pass on (1, 10, 32) vs 10 incremental 1-token steps with KV cache
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Slice the precomputed RoPE tables at `[start_pos : start_pos + seq_len]` so single-token decoding at step `t` rotates by angle `t * inv_freq`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Store the *unexpanded* `(B, n_kv_heads, T_total, d_head)` tensors in the KV cache (after RoPE on `k`), and apply `repeat_interleave` only right before computing attention scores! When `seq_len == 1` (decoding), no causal mask is needed because the single query attends to all cached past keys.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class CachedGQA(nn.Module):
+    def __init__(
+        self, d_model: int, n_heads: int, n_kv_heads: int, max_seq_len: int = 64
+    ) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.group = n_heads // n_kv_heads
+        self.d_head = d_model // n_heads
+        self.w_q = nn.Linear(d_model, n_heads * self.d_head, bias=False)
+        self.w_k = nn.Linear(d_model, n_kv_heads * self.d_head, bias=False)
+        self.w_v = nn.Linear(d_model, n_kv_heads * self.d_head, bias=False)
+        self.w_o = nn.Linear(n_heads * self.d_head, d_model, bias=False)
+
+        inv_freq = 1.0 / (
+            10000.0 ** (torch.arange(0, self.d_head, 2).float() / self.d_head)
+        )
+        angles = torch.outer(torch.arange(max_seq_len).float(), inv_freq)
+        self.register_buffer("cos", torch.cos(angles))
+        self.register_buffer("sin", torch.sin(angles))
+
+    def _rope(self, x: torch.Tensor, start_pos: int) -> torch.Tensor:
+        t = x.size(2)
+        c = self.cos[start_pos : start_pos + t]
+        s = self.sin[start_pos : start_pos + t]
+        xe, xo = x[..., 0::2], x[..., 1::2]
+        return torch.stack((xe * c - xo * s, xe * s + xo * c), dim=-1).flatten(-2)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        start_pos: int = 0,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        bsz, seq_len, _ = x.shape
+        q = self.w_q(x).view(bsz, seq_len, self.n_heads, self.d_head).transpose(1, 2)
+        k = (
+            self.w_k(x)
+            .view(bsz, seq_len, self.n_kv_heads, self.d_head)
+            .transpose(1, 2)
+        )
+        v = (
+            self.w_v(x)
+            .view(bsz, seq_len, self.n_kv_heads, self.d_head)
+            .transpose(1, 2)
+        )
+        q = self._rope(q, start_pos)
+        k = self._rope(k, start_pos)
+
+        if kv_cache is not None:
+            k = torch.cat([kv_cache[0], k], dim=2)
+            v = torch.cat([kv_cache[1], v], dim=2)
+        new_cache = (k, v)
+
+        k_exp = k.repeat_interleave(self.group, dim=1)
+        v_exp = v.repeat_interleave(self.group, dim=1)
+        scores = (q @ k_exp.transpose(-2, -1)) / math.sqrt(self.d_head)
+        if seq_len > 1:
+            t_k = k_exp.size(2)
+            q_pos = torch.arange(start_pos, start_pos + seq_len).unsqueeze(1)
+            k_pos = torch.arange(t_k).unsqueeze(0)
+            scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+        w = F.softmax(scores, dim=-1)
+        ctx = (w @ v_exp).transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        return self.w_o(ctx), new_cache
+
+
+torch.manual_seed(42)
+layer = CachedGQA(d_model=32, n_heads=4, n_kv_heads=2)
+x = torch.randn(1, 10, 32)
+
+with torch.no_grad():
+    full_out, _ = layer(x, start_pos=0)
+    cache = None
+    step_outs = []
+    for t in range(10):
+        step_y, cache = layer(x[:, t : t + 1, :], start_pos=t, kv_cache=cache)
+        step_outs.append(step_y)
+    cached_out = torch.cat(step_outs, dim=1)
+
+diff = float((full_out - cached_out).abs().max())
+print(f"cache K shape={tuple(cache[0].shape)} | max_diff={diff:.2e}")
+assert cache[0].shape == (1, 2, 10, 8)
+assert diff < 1e-5
+```
+
+```text title="Output"
+cache K shape=(1, 2, 10, 8) | max_diff=1.49e-07
+```
+
+**How it works:**
+
+1. Caching the unexpanded `(1, 2, T, 8)` KV tensors saves half the cache memory compared to 4-head MHA while reproducing the full causal forward pass to $10^{-7}$.
+2. This exact pattern is what powers fast token-by-token generation in Module 51.
+
+</details>
+
+### M50-X03 · Causal block-tiled online softmax (FlashAttention with causal mask)
+
+<Badge text="Challenge" variant="danger" />
+
+Extend the online-softmax tiled attention algorithm from the lesson so it supports **causal masking** ($j \le i$) while processing $K, V$ in tiles of `block_size = 8`. Even better: skip any tile entirely when its starting key position exceeds the maximum query position in the current query tile! Verify exact agreement (`< 1e-5`) with standard causal attention on `(T=48, d_k=32)`.
+
+```text title="Expected output"
+tiles computed=21/36 | max_err=3.58e-07
+```
+
+```python norun title="Starter"
+def causal_tiled_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, block_size: int = 8
+) -> tuple[torch.Tensor, int]:
+    # TODO: tile over both Q and K/V blocks; skip upper-triangle blocks; return (out, tiles_computed)
+    raise NotImplementedError
+
+
+# TODO: compare against standard causal attention on (48, 32) and print max error + skipped tiles
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Loop `q_start` in `range(0, T, block_size)` and `k_start` in `range(0, T, block_size)`. If `k_start > q_end - 1`, break out of the inner loop immediately—every key in that tile is strictly in the future!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Inside a diagonal tile where `k_start` overlaps `[q_start, q_end)`, mask keys with `k_idx > q_idx` using `float("-inf")` before computing `m_blk = s_blk.max(dim=-1, keepdim=True).values`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def causal_tiled_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, block_size: int = 8
+) -> tuple[torch.Tensor, int]:
+    seq_len, d_k = q.shape
+    scale = 1.0 / math.sqrt(d_k)
+    out = torch.zeros_like(q)
+    tiles_run = 0
+
+    for qs in range(0, seq_len, block_size):
+        qe = min(qs + block_size, seq_len)
+        q_blk = q[qs:qe]
+        q_pos = torch.arange(qs, qe).unsqueeze(1)
+
+        o_run = torch.zeros_like(q_blk)
+        m_run = torch.full((qe - qs, 1), float("-inf"))
+        l_run = torch.zeros((qe - qs, 1))
+
+        for ks in range(0, seq_len, block_size):
+            if ks >= qe:
+                break  # entire K/V block is strictly in the future
+            ke = min(ks + block_size, seq_len)
+            k_blk, v_blk = k[ks:ke], v[ks:ke]
+            s_blk = (q_blk @ k_blk.T) * scale
+
+            if ke > qs:
+                k_pos = torch.arange(ks, ke).unsqueeze(0)
+                s_blk = s_blk.masked_fill(k_pos > q_pos, float("-inf"))
+
+            m_blk = s_blk.max(dim=-1, keepdim=True).values
+            m_new = torch.maximum(m_run, m_blk)
+            alpha = torch.exp(m_run - m_new)
+            p_blk = torch.exp(s_blk - m_new)
+            l_new = alpha * l_run + p_blk.sum(dim=-1, keepdim=True)
+
+            o_run = (alpha * l_run * o_run + p_blk @ v_blk) / l_new
+            m_run, l_run = m_new, l_new
+            tiles_run += 1
+
+        out[qs:qe] = o_run
+
+    return out, tiles_run
+
+
+torch.manual_seed(42)
+Q = torch.randn(48, 32)
+K = torch.randn(48, 32)
+V = torch.randn(48, 32)
+
+ref_s = (Q @ K.T) / math.sqrt(32)
+ref_mask = torch.triu(torch.ones(48, 48, dtype=torch.bool), diagonal=1)
+ref = F.softmax(ref_s.masked_fill(ref_mask, float("-inf")), dim=-1) @ V
+
+tiled, n_tiles = causal_tiled_attention(Q, K, V, block_size=8)
+total_tiles = (48 // 8) ** 2
+err = float((ref - tiled).abs().max())
+print(f"tiles computed={n_tiles}/{total_tiles} | max_err={err:.2e}")
+assert n_tiles == 21 and err < 1e-5
+```
+
+```text title="Output"
+tiles computed=21/36 | max_err=3.58e-07
+```
+
+**How it works:**
+
+1. Skipping strictly upper-triangular blocks cuts work nearly in half (`21/36` tiles for 6 blocks, approaching 50% savings at long contexts)—one of FlashAttention's biggest real-world speedups for causal LLMs.
+2. Online softmax rescaling matches dense causal attention to `1e-6`.
+
+</details>
+
+### M50-X04 · Sliding-window causal attention mask (Mistral-style)
+
+<Badge text="Challenge" variant="danger" />
+
+Implement `sliding_window_mask(seq_len: int, window: int) -> torch.Tensor` returning a `(seq_len, seq_len)` additive float mask (`0.0` allowed, `-inf` blocked) where position `i` can attend only to positions $j$ satisfying $0 \le i - j \lt \text{window}$ (causal AND within the last `window` tokens). Test with `seq_len=6, window=3`, verify the count of allowed cells per row is `[1, 2, 3, 3, 3, 3]`, and confirm perturbing token 0 does not affect position 4's output.
+
+```text title="Expected output"
+allowed/row=[1, 2, 3, 3, 3, 3] | pos0->pos4 leak=0.0e+00
+```
+
+```python norun title="Starter"
+def sliding_window_mask(seq_len: int, window: int) -> torch.Tensor:
+    # TODO: allow only 0 <= i - j < window
+    raise NotImplementedError
+
+
+# TODO: verify allowed counts per row and zero leakage from token 0 into position 4
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Build `i = torch.arange(seq_len).unsqueeze(1)` and `j = torch.arange(seq_len).unsqueeze(0)`. Allowed cells satisfy `(j <= i) & (i - j < window)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def sliding_window_mask(seq_len: int, window: int) -> torch.Tensor:
+    i = torch.arange(seq_len).unsqueeze(1)
+    j = torch.arange(seq_len).unsqueeze(0)
+    allowed = (j <= i) & ((i - j) < window)
+    return torch.zeros(seq_len, seq_len).masked_fill(~allowed, float("-inf"))
+
+
+torch.manual_seed(42)
+mask = sliding_window_mask(seq_len=6, window=3)
+allowed_per_row = (mask == 0.0).sum(dim=-1).tolist()
+
+x = torch.randn(6, 16)
+w1 = F.softmax((x @ x.T) / 4.0 + mask, dim=-1)
+out1 = w1 @ x
+
+x2 = x.clone()
+x2[0] = 999.0  # distance 4 from position 4 (>= window=3)
+w2 = F.softmax((x2 @ x2.T) / 4.0 + mask, dim=-1)
+out2 = w2 @ x2
+
+leak_pos4 = float((out1[4] - out2[4]).abs().max())
+print(f"allowed/row={allowed_per_row} | pos0->pos4 leak={leak_pos4:.1e}")
+assert allowed_per_row == [1, 2, 3, 3, 3, 3]
+assert leak_pos4 == 0.0
+```
+
+```text title="Output"
+allowed/row=[1, 2, 3, 3, 3, 3] | pos0->pos4 leak=0.0e+00
+```
+
+**How it works:**
+
+1. Sliding-window attention caps each layer's KV cache at `window` tokens instead of `T`, turning attention memory from $O(T^2)$ to $O(T \cdot W)$ while still building an effective receptive field of $L \times W$ across $L$ stacked layers.
+
+</details>
+
+### M50-X05 · End-to-end review tokenizer, RoPE, and GQA invariance suite
+
+<Badge text="Challenge" variant="danger" />
+
+Combine everything from Module 50 on a real batch of 3 reviews from `data/reviews.csv` (`iloc[3], iloc[4], iloc[5]`):
+1. Encode with byte-level tokenization plus `<|pad|> = 256` and `<|bos|> = 257` (truncated to length 16 and right-padded).
+2. Embed into `d_model = 48` with weight tying (`lm_head.weight = tok_emb.weight`).
+3. Run a RoPE + GQA layer (`n_heads=6, n_kv_heads=2`) with both causal and padding masks.
+4. Assert all 4 invariants: (a) weight tying shares `data_ptr()`, (b) upper-triangle weights are strictly `0.0`, (c) padded key columns receive `0.0` weight from valid queries, and (d) logits have shape `(3, 16, 258)` with zero `NaN`s.
+
+```text title="Expected output"
+logits=(3, 16, 258) | tied=True | causal=True | pad=True
+```
+
+```python norun title="Starter"
+# TODO: tokenize & pad 3 reviews, build weight-tied embedding + RoPE GQA + lm_head, verify all 4 invariants
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `pad_id = 256`, `bos_id = 257`, `vocab_size = 258`, `d_model = 48`, `n_heads = 6`, `n_kv_heads = 2` (`d_head = 8`, `group = 3`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+PAD_ID, BOS_ID, VOCAB_SIZE = 256, 257, 258
+
+seqs = [
+    [BOS_ID, *list(reviews["text"].iloc[i].encode("utf-8"))[:15]]
+    for i in [3, 4, 5]
+]
+lengths = [len(s) for s in seqs]
+max_len = max(lengths)
+batch = torch.full((3, max_len), PAD_ID, dtype=torch.long)
+for r, s in enumerate(seqs):
+    batch[r, : len(s)] = torch.tensor(s, dtype=torch.long)
+valid = batch != PAD_ID
+
+
+class MiniFrontEnd(nn.Module):
+    def __init__(self, vocab_size: int, d_model: int, n_heads: int, n_kv: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.n_kv = n_kv
+        self.group = n_heads // n_kv
+        self.d_head = d_model // n_heads
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.w_q = nn.Linear(d_model, n_heads * self.d_head, bias=False)
+        self.w_k = nn.Linear(d_model, n_kv * self.d_head, bias=False)
+        self.w_v = nn.Linear(d_model, n_kv * self.d_head, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.lm_head.weight = self.tok_emb.weight
+
+        inv = 1.0 / (10000.0 ** (torch.arange(0, self.d_head, 2).float() / self.d_head))
+        ang = torch.outer(torch.arange(64).float(), inv)
+        self.register_buffer("cos", torch.cos(ang))
+        self.register_buffer("sin", torch.sin(ang))
+
+    def _rope(self, t: torch.Tensor) -> torch.Tensor:
+        seq = t.size(2)
+        c, s = self.cos[:seq], self.sin[:seq]
+        xe, xo = t[..., 0::2], t[..., 1::2]
+        return torch.stack((xe * c - xo * s, xe * s + xo * c), dim=-1).flatten(-2)
+
+    def forward(
+        self, ids: torch.Tensor, key_valid: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, seq = ids.shape
+        x = self.tok_emb(ids)
+        q = self.w_q(x).view(bsz, seq, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x).view(bsz, seq, self.n_kv, self.d_head).transpose(1, 2)
+        q, k = self._rope(q), self._rope(k)
+        v = self.w_v(x).view(bsz, seq, self.n_kv, self.d_head).transpose(1, 2)
+        k = k.repeat_interleave(self.group, dim=1)
+        v = v.repeat_interleave(self.group, dim=1)
+
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        future = torch.triu(torch.ones(seq, seq, dtype=torch.bool), diagonal=1)
+        scores = scores.masked_fill(future, float("-inf"))
+        scores = scores.masked_fill(~key_valid[:, None, None, :], float("-inf"))
+        w = torch.nan_to_num(F.softmax(scores, dim=-1), nan=0.0)
+        ctx = (w @ v).transpose(1, 2).contiguous().view(bsz, seq, -1)
+        logits = self.lm_head(self.w_o(ctx))
+        return logits, w
+
+
+model = MiniFrontEnd(VOCAB_SIZE, d_model=48, n_heads=6, n_kv=2)
+with torch.no_grad():
+    logits, attn = model(batch, valid)
+
+tied_ok = model.lm_head.weight.data_ptr() == model.tok_emb.weight.data_ptr()
+upper_zero = float(torch.triu(attn, diagonal=1).abs().max()) == 0.0
+pad_zero = all(
+    float(attn[r, :, :L, L:].abs().max()) == 0.0 if L < max_len else True
+    for r, L in enumerate(lengths)
+)
+finite_ok = bool(torch.isfinite(logits).all())
+print(
+    f"logits={tuple(logits.shape)} | tied={tied_ok} | "
+    f"causal={upper_zero} | pad={pad_zero}"
+)
+assert logits.shape == (3, max_len, VOCAB_SIZE)
+assert tied_ok and upper_zero and pad_zero and finite_ok
+```
+
+```text title="Output"
+logits=(3, 16, 258) | tied=True | causal=True | pad=True
+```
+
+**How it works:**
+
+1. Every major piece of Module 50—special tokens, padding masks, weight tying, RoPE, and GQA—slots together cleanly with zero shape mismatches or leakage, ready to become a full GPT block in Module 51.
+
+</details>

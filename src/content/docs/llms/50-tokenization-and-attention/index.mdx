@@ -1,0 +1,1415 @@
+---
+title: "50. Tokenization, embeddings and attention"
+description: Build byte-level BPE tokenizers, embeddings with weight tying, RoPE rotary positional encodings, scaled dot-product attention, causal and padding masks, MHA, and GQA from scratch in PyTorch.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+Every large language model begins with two deceptively simple questions: **how do we turn raw text into numbers a neural network can read**, and **how does each position in a sequence decide which earlier tokens matter right now?** In [module 41](/machine-learning/41-nlp-fundamentals/) you turned product reviews into bag-of-words counts that ignored word order, and in [module 42](/machine-learning/42-deep-learning-pytorch/) you trained neural networks on fixed feature vectors. In this module you build the entire front end and core mixing engine of a modern LLM from scratch in pure Python and PyTorch: byte-level BPE tokenization, token embeddings with weight tying, Rotary Positional Embeddings (RoPE), scaled dot-product attention with causal and padding masks, Multi-Head Self-Attention (MHA), and Grouped-Query Attention (GQA).
+
+## What you will learn
+
+- Build a byte-level Byte Pair Encoding (BPE) tokenizer from scratch (`train`, `encode`, `decode`, special tokens), compare it with WordPiece and Unigram, and diagnose fertility, Unicode NFC/NFD drift, and arithmetic blind spots.
+- Map token IDs to continuous vectors with token embeddings, share parameters via weight tying, and inject position using learned, sinusoidal, and Rotary Positional Embeddings (RoPE).
+- Derive scaled dot-product attention from first principles, prove numerically why dividing by $\sqrt{d_k}$ stops softmax saturation, and enforce sequence structure with causal and padding masks.
+- Implement Multi-Head Self-Attention (MHA) and Grouped-Query Attention (GQA) as PyTorch `nn.Module`s from scratch, quantify KV-cache memory savings, and understand $O(T^2 d)$ scaling alongside FlashAttention tiling.
+
+## Prerequisites
+
+- Strings, UTF-8 encoding, and Unicode normalization: [2. Strings and text](/python-foundations/02-strings-and-text/).
+- Bag-of-words, TF-IDF, and working with `data/reviews.csv`: [41. NLP fundamentals](/machine-learning/41-nlp-fundamentals/).
+- PyTorch tensors, `nn.Module`, and matrix shapes: [42. Deep learning with PyTorch](/machine-learning/42-deep-learning-pytorch/).
+- Dot products, orthogonal rotations, and linear transformations: [46. Linear algebra in depth](/foundations-deep-dive/46-linear-algebra-in-depth/).
+- The course datasets `data/reviews.csv`, `data/products.csv`, and `data/messy_names.txt`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one setup block for the lesson page. It pins PyTorch to a single CPU thread for deterministic, fast execution, sets random seeds, and loads the three course text datasets we will tokenize and inspect throughout the module.
+
+```python
+import math
+import re
+import unicodedata
+from collections import Counter
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.set_printoptions(precision=4, suppress=True)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv")
+messy_names = Path("data/messy_names.txt").read_text(encoding="utf-8").splitlines()
+
+print(
+    f"reviews: {len(reviews)} | products: {len(products)} | names: {len(messy_names)}"
+)
+```
+
+```text title="Output"
+reviews: 3000 | products: 30 | names: 20
+```
+
+### Tokenization and Byte Pair Encoding (BPE)
+
+Before reading a single formula, ask yourself: **if you had to convert 3,000 customer reviews into integer IDs for a neural network, how granular should each integer be?**
+
+- If every **word** gets its own ID, the vocabulary explodes into hundreds of thousands of entries—and a single typo like `"recieved"` or `"batery"` in `data/reviews.csv` becomes an unknown `<UNK>` token, erasing the word completely.
+- If every **raw UTF-8 byte** (0 through 255) gets its own ID, there are zero unknown tokens—any language, typo, or emoji works—but a 16-word review becomes 90+ tokens long. Since Transformer attention costs grow quadratically with sequence length, byte-level sequences burn compute and dilute context.
+
+**Tokenization** solves this trade-off by slicing raw text into a fixed vocabulary of reusable pieces called *subwords*. **Byte Pair Encoding (BPE)** finds those pieces bottom-up. Think of BPE as **carving custom shorthand rubber stamps** for a busy print shop:
+
+1. Start with the 256 single-byte stamps (`0`..`255`). Every UTF-8 string can already be printed without any `<UNK>` fallback.
+2. Scan your training corpus and count every adjacent pair of stamps.
+3. Carve one new stamp (ID `256`, then `257`, and so on) for the **most frequent adjacent pair**—say `('h', 'e')` $\to$ `'he'`—and replace every occurrence of that pair with the new stamp.
+4. Repeat until you reach your target vocabulary size. Common words like `" quality"` become a single stamp, while rare words or typos like `"qualty"` break cleanly into familiar pieces (`"qual"`, `"ty"`).
+
+```mermaid
+flowchart LR
+    A["Raw text (UTF-8)"] --> B["Pre-tokenize into chunks"]
+    B --> C["Encode chunks as bytes (0..255)"]
+    C --> D["Count adjacent token pairs"]
+    D --> E["Mint new stamp for top pair"]
+    E --> F{"Reached vocab_size?"}
+    F -- "No" --> D
+    F -- "Yes" --> G["Ordered merge table + vocab"]
+```
+
+Modern GPT-style tokenizers add two practical refinements you will see in real codebases:
+
+- **Pre-tokenization:** A short regex splits text into word-and-punctuation chunks (keeping a leading space glued to the word, such as `" quality"`) *before* counting pairs. That prevents merges from crossing word boundaries (so `"dog."` and `"dog!"` share `"dog"` instead of minting separate punctuation-glued stamps) and makes training dramatically faster because you count over unique chunks weighted by frequency.
+- **Special tokens:** A **special token** such as `<|bos|>` (beginning of sequence), `<|eos|>` (end of sequence), or `<|pad|>` (batch padding) is a reserved integer ID injected directly during encoding and never split by BPE merge rules.
+
+To evaluate how well a tokenizer compresses text, measure two metrics:
+
+- **Compression ratio:** UTF-8 bytes divided by token count (higher means shorter sequences for the Transformer).
+- **Fertility:** average number of tokens produced per whitespace-delimited word. A fertility near `1.0` means most words fit in a single stamp; a fertility of `3.0` means the tokenizer chops an average word into three pieces, tripling context consumption.
+
+<Aside type="tip" title="Pause and predict">
+
+Suppose we train a byte-level BPE tokenizer on `data/reviews.csv` starting from 256 byte IDs and run 256 merges (total vocabulary size 512). Before running the code below, predict:
+1. Will the **first** merge be a whole English word, or a common 2-byte pair like `"he"` or `" t"`?
+2. Roughly how much will doubling the vocabulary from 256 bytes to 512 tokens shrink total sequence length—by 10%, 50%, or 90%?
+
+</Aside>
+
+Let us build a complete, reusable `ByteBPETokenizer` class from scratch with `train`, `encode`, and `decode`, plus special-token support, and watch it compress `data/reviews.csv`.
+
+```python
+CHUNK_PATTERN = re.compile(r" ?[A-Za-z0-9]+| ?[^\sA-Za-z0-9]+|\s+")
+
+
+def _count_pairs(word_freqs: dict[tuple[int, ...], int]) -> Counter[tuple[int, int]]:
+    counts: Counter[tuple[int, int]] = Counter()
+    for ids, freq in word_freqs.items():
+        for a, b in zip(ids, ids[1:]):
+            counts[(a, b)] += freq
+    return counts
+
+
+def _merge_tuple(
+    ids: tuple[int, ...], pair: tuple[int, int], new_id: int
+) -> tuple[int, ...]:
+    out: list[int] = []
+    i = 0
+    n = len(ids)
+    while i < n:
+        if i + 1 < n and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+            out.append(new_id)
+            i += 2
+        else:
+            out.append(ids[i])
+            i += 1
+    return tuple(out)
+
+
+class ByteBPETokenizer:
+    """From-scratch byte-level BPE tokenizer with special token support."""
+
+    def __init__(self, special_tokens: list[str] | None = None) -> None:
+        self.merges: dict[tuple[int, int], int] = {}
+        self.vocab: dict[int, bytes] = {i: bytes([i]) for i in range(256)}
+        self.special_tokens: dict[str, int] = {}
+        self.id_to_special: dict[int, str] = {}
+        self._pending_specials = list(special_tokens or [])
+
+    def train(self, texts: list[str], vocab_size: int) -> None:
+        n_merges = vocab_size - 256 - len(self._pending_specials)
+        if n_merges < 0:
+            raise ValueError("vocab_size must cover 256 bytes plus special tokens")
+        self.merges.clear()
+        self.vocab = {i: bytes([i]) for i in range(256)}
+
+        word_freqs: dict[tuple[int, ...], int] = Counter()
+        for text in texts:
+            for chunk in CHUNK_PATTERN.findall(text):
+                word_freqs[tuple(chunk.encode("utf-8"))] += 1
+
+        for step in range(n_merges):
+            counts = _count_pairs(word_freqs)
+            if not counts:
+                break
+            best = max(counts, key=lambda p: (counts[p], -p[0], -p[1]))
+            new_id = 256 + step
+            self.merges[best] = new_id
+            self.vocab[new_id] = self.vocab[best[0]] + self.vocab[best[1]]
+            word_freqs = {
+                _merge_tuple(ids, best, new_id): freq
+                for ids, freq in word_freqs.items()
+            }
+
+        self.special_tokens.clear()
+        self.id_to_special.clear()
+        next_id = 256 + len(self.merges)
+        for tok in self._pending_specials:
+            self.special_tokens[tok] = next_id
+            self.id_to_special[next_id] = tok
+            next_id += 1
+
+    def _encode_chunk(self, chunk: str) -> list[int]:
+        ids = tuple(chunk.encode("utf-8"))
+        while len(ids) >= 2:
+            pairs = set(zip(ids, ids[1:]))
+            best = min(pairs, key=lambda p: self.merges.get(p, float("inf")))
+            if best not in self.merges:
+                break
+            ids = _merge_tuple(ids, best, self.merges[best])
+        return list(ids)
+
+    def encode(
+        self, text: str, add_bos: bool = False, add_eos: bool = False
+    ) -> list[int]:
+        ids: list[int] = []
+        if add_bos and "<|bos|>" in self.special_tokens:
+            ids.append(self.special_tokens["<|bos|>"])
+        for chunk in CHUNK_PATTERN.findall(text):
+            ids.extend(self._encode_chunk(chunk))
+        if add_eos and "<|eos|>" in self.special_tokens:
+            ids.append(self.special_tokens["<|eos|>"])
+        return ids
+
+    def decode(self, ids: list[int], skip_special: bool = False) -> str:
+        parts: list[bytes] = []
+        for idx in ids:
+            if idx in self.id_to_special:
+                if not skip_special:
+                    parts.append(self.id_to_special[idx].encode("utf-8"))
+            else:
+                parts.append(self.vocab[idx])
+        return b"".join(parts).decode("utf-8", errors="replace")
+
+
+review_texts = reviews["text"].tolist()
+bpe = ByteBPETokenizer(special_tokens=["<|pad|>", "<|bos|>", "<|eos|>"])
+bpe.train(review_texts, vocab_size=515)
+
+first_four = [
+    f"{bpe.vocab[a].decode('utf-8', 'replace')}+"
+    f"{bpe.vocab[b].decode('utf-8', 'replace')}->"
+    f"{bpe.vocab[nid].decode('utf-8', 'replace')}"
+    for (a, b), nid in list(bpe.merges.items())[:4]
+]
+sample = review_texts[0]
+encoded = bpe.encode(sample, add_bos=True, add_eos=True)
+print("first 4 merges:", first_four)
+print("special tokens:", bpe.special_tokens)
+print("sample chars:", len(sample), "| tokens (with BOS/EOS):", len(encoded))
+print("round-trip exact:", bpe.decode(encoded, skip_special=True) == sample)
+```
+
+```text title="Output"
+first 4 merges: ['h+e->he', ' +t-> t', 'e+r->er', ' +a-> a']
+special tokens: {'<|pad|>': 512, '<|bos|>': 513, '<|eos|>': 514}
+sample chars: 71 | tokens (with BOS/EOS): 40
+round-trip exact: True
+```
+
+Look closely at `_encode_chunk`: why does it pick the pair with the **lowest merge ID** (`min(pairs, key=lambda p: self.merges.get(p, float("inf")))`) rather than merging pairs in arbitrary order? Because during training, merge `256` was stamped *before* merge `257`, and later merges can depend on earlier ones (for example, `'T' + 'he' -> 'The'` can only fire after `'h' + 'e' -> 'he'` has already happened). Replaying merges in training order reproduces the exact merge tree learned from the corpus.
+
+Now let us plot how vocabulary size trades off against sequence length, compression ratio, and fertility across the 3,000 reviews in `data/reviews.csv`.
+
+```python
+sample_subset = review_texts[:500]
+total_bytes = sum(len(t.encode("utf-8")) for t in sample_subset)
+total_words = sum(len(t.split()) for t in sample_subset)
+
+vocab_sizes = [256, 300, 380, 512, 700, 1000]
+ratios: list[float] = []
+fertilities: list[float] = []
+
+for vs in vocab_sizes:
+    tok = ByteBPETokenizer()
+    tok.train(review_texts, vocab_size=vs)
+    n_toks = sum(len(tok.encode(t)) for t in sample_subset)
+    ratios.append(total_bytes / n_toks)
+    fertilities.append(n_toks / total_words)
+    print(
+        f"vocab={vs:4d} | tokens={n_toks:5d} | "
+        f"bytes/tok={total_bytes / n_toks:.2f} | fertility={n_toks / total_words:.2f}"
+    )
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.5, 3.6))
+ax1.plot(vocab_sizes, ratios, marker="o", color="tab:blue", lw=2)
+ax1.set_title("Compression ratio vs. BPE vocab size")
+ax1.set_xlabel("Vocabulary size (256 base bytes + merges)")
+ax1.set_ylabel("Bytes per token (higher = shorter sequences)")
+ax1.grid(alpha=0.3)
+
+ax2.plot(vocab_sizes, fertilities, marker="s", color="tab:orange", lw=2)
+ax2.axhline(1.0, ls="--", color="gray", lw=1, label="1 token / word")
+ax2.set_title("Fertility vs. BPE vocab size")
+ax2.set_xlabel("Vocabulary size")
+ax2.set_ylabel("Tokens per whitespace word (lower = better)")
+ax2.legend()
+ax2.grid(alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+vocab= 256 | tokens=46589 | bytes/tok=1.00 | fertility=5.59
+vocab= 300 | tokens=31794 | bytes/tok=1.47 | fertility=3.82
+vocab= 380 | tokens=23907 | bytes/tok=1.95 | fertility=2.87
+vocab= 512 | tokens=17885 | bytes/tok=2.60 | fertility=2.15
+vocab= 700 | tokens=13731 | bytes/tok=3.39 | fertility=1.65
+vocab=1000 | tokens=11144 | bytes/tok=4.18 | fertility=1.34
+```
+
+<Figure src="generated/llms/50-tokenization-and-attention/index/fig-01.png" alt="Two-panel line chart showing BPE vocabulary size from 256 to 1000 on 500 product reviews: compression ratio rises steeply from 1.00 bytes per token at vocab 256 to above 4 bytes per token by vocab 1000, while fertility drops sharply from over 5 tokens per word toward 1.2 tokens per word with diminishing returns at larger vocabularies." caption="BPE compression ratio and fertility across vocabulary sizes on data/reviews.csv. Early merges harvest huge length reductions; later merges yield diminishing returns." />
+
+Notice the diminishing returns curve: the first 250 merges slash sequence length by more than half because English text repeats common prefixes, suffixes, and function words relentlessly. Going from 700 to 1,000 tokens still helps, though each new stamp also adds a new row to the model's embedding matrix—a direct parameter trade-off you will inspect next.
+
+#### Comparing BPE, WordPiece, and Unigram
+
+BPE is not the only subword algorithm in production. Ask yourself: **if two tokens `'q'` and `'u'` appear together moderately often, should you merge them because the pair count is high, or because `'u'` almost always follows `'q'`?** Different families answer that question differently:
+
+| Algorithm | Direction | Merge / prune criterion | Notable models |
+|---|---|---|---|
+| **Byte Pair Encoding (BPE)** | Bottom-up (start from bytes/chars, merge up) | Highest raw frequency $\operatorname{count}(a, b)$ | GPT-2, GPT-4, Llama 3, Qwen |
+| **WordPiece** | Bottom-up (start from chars, merge up) | Highest likelihood ratio $\frac{\operatorname{count}(a, b)}{\operatorname{count}(a)\,\operatorname{count}(b)}$ | BERT, DistilBERT, Electra |
+| **Unigram language model tokenizer** | Top-down (start from huge candidate set, prune down) | Remove subwords causing smallest drop in corpus log-likelihood via EM | T5, Albert, SentencePiece, XLNet |
+
+- **WordPiece** rewards pairs that are *surprisingly sticky* relative to their individual counts (so `"qu"` beats `"t "` if `"t"` and `" "` are individually everywhere). It marks word continuations with a prefix like `##` (`"play"`, `"##ing"`).
+- A **Unigram language model tokenizer** starts with a giant set of substrings, assigns every piece a probability $P(s)$, uses the Viterbi algorithm to find the most likely segmentation of each word, and repeatedly drops the bottom 10–20% of tokens that contribute least to corpus likelihood. Because multiple segmentations have valid probabilities, Unigram can even sample alternative splits during training (*subword regularization*) to make models more robust to typos.
+
+#### Why tokenizers break spelling, arithmetic, and Unicode
+
+Even a clean byte-level BPE tokenizer creates surprising failure modes that show up in frontier LLMs:
+
+1. **Unicode NFC vs. NFD drift:** Two visually identical strings—`"José"` stored in composed form (NFC, 5 UTF-8 bytes) versus decomposed form (NFD, `'e'` + combining acute accent `U+0301`, 6 UTF-8 bytes)—produce *different byte streams* and therefore different token IDs. Without `unicodedata.normalize("NFC", text)`, a customer name from a macOS export (`NFD`) looks alien compared to the same name from a Linux database (`NFC`).
+2. **Spelling & letter counting:** When `"strawberry"` or `"impressive"` is stamped into a single token (or 2–3 chunks), the model never sees individual characters—it only sees integer IDs like `[412, 319]`. Asking an LLM "how many r's are in this word?" forces it to recall memorized spelling facts about an opaque stamp rather than counting characters.
+3. **Arbitrary number chunking:** Depending on training frequency, `1299` might tokenize as `["12", "99"]` while `1298` tokenizes as `["1", "298"]`. Place-value alignment disappears, making multi-digit arithmetic awkward unless a tokenizer explicitly splits digits (Llama 3 splits numbers into chunks of at most 3 digits; Gemma splits every digit individually).
+
+You will see all three failure modes live on `data/messy_names.txt` and `data/products.csv` in Worked Example 2.
+
+---
+
+### Token embeddings, weight tying, and positional encodings (including RoPE)
+
+Once text is a sequence of token IDs like `[412, 275, 501]`, a neural network still cannot add or multiply IDs directly—token `501` is not "more" than token `275`.
+
+A **token embedding** solves this by placing every vocabulary item onto a **map of meaning**: a learnable lookup matrix $E \in \mathbb{R}^{V \times d_{\text{model}}}$. Looking up token ID $t$ simply grabs row $E[t]$—a dense vector of $d_{\text{model}}$ floating-point numbers. Words that appear in similar contexts (`"durable"` and `"sturdy"`) drift toward nearby neighborhoods during training so their dot products grow large.
+
+Now consider the *other* end of a language model: after the Transformer finishes thinking about a sequence, it must convert a final hidden vector $\mathbf{h} \in \mathbb{R}^{d_{\text{model}}}$ back into scores (logits) over all $V$ vocabulary tokens via a linear layer $W_{\text{out}} \in \mathbb{R}^{V \times d_{\text{model}}}$. Wait—**why learn two giant $V \times d_{\text{model}}$ tables that both translate between token IDs and semantic space?**
+
+**Weight tying** shares a single matrix across both ends: `lm_head.weight = token_emb.weight`. Think of using the same bilingual dictionary in reverse: the input embedding translates token ID $\to$ meaning vector, and the output head computes the dot product between the predicted meaning vector and every token's entry on that same map to pick the next word. On a model with $V = 50{,}000$ and $d_{\text{model}} = 768$, weight tying immediately saves $38.4\text{M}$ parameters and acts as a strong regularizer.
+
+#### Why self-attention is blind to word order—and three ways to fix it
+
+Here is a crucial Socratic puzzle: **if you feed the embeddings for `"not good"` and `"good not"` into pure attention without any position information, what happens to the outputs?**
+
+Attention compares every token with every other token via dot products—it is completely **permutation-equivariant**, like stirring ingredients in a bowl. Without positional signals, `"dog bites man"` and `"man bites dog"` produce the exact same set of vectors! LLMs have evolved through three generations of positional encoding:
+
+1. **Learned absolute positional embeddings (GPT-2):** Add a learnable lookup table $P \in \mathbb{R}^{T_{\max} \times d_{\text{model}}}$ so input position $m$ becomes $\mathbf{x}_m + P[m]$. Simple, but hard-capped at $T_{\max}$: the model has no trained vector for position $T_{\max} + 1$.
+2. **Sinusoidal positional encoding (original Transformer):** Add fixed sine and cosine waves across geometrically spaced wavelengths:
+
+$$
+\text{PE}(m, 2i) = \sin\!\left(\frac{m}{10000^{2i/d}}\right), \qquad
+\text{PE}(m, 2i+1) = \cos\!\left(\frac{m}{10000^{2i/d}}\right)
+$$
+
+   Think of a binary counter made of smooth waves: the first pair of dimensions oscillates fast (like a seconds hand), while the last pair oscillates slowly (like an hours hand), giving every position $m$ a unique fingerprint.
+3. **Rotary Positional Embedding (RoPE) (Llama, Mistral, Qwen, Gemma):** Instead of *adding* a position vector to the token embedding, RoPE **rotates** each 2-D coordinate pair of the Query and Key vectors like **clock hands**!
+
+Why is rotation so much cleaner than addition? Picture a 2-D pair $(x_0, x_1)$ inside a Query vector $\mathbf{q}$ at position $m$ and a Key vector $\mathbf{k}$ at position $n$. Rotate $\mathbf{q}$ by angle $m\theta$ and $\mathbf{k}$ by angle $n\theta$ using the $2 \times 2$ orthogonal rotation matrix from [module 46](/foundations-deep-dive/46-linear-algebra-in-depth/):
+
+$$
+R(m\theta) = \begin{bmatrix} \cos(m\theta) & -\sin(m\theta) \\ \sin(m\theta) & \cos(m\theta) \end{bmatrix}
+$$
+
+Because rotation matrices satisfy $R(m\theta)^\top R(n\theta) = R\big((n - m)\theta\big)$, the dot product between the rotated Query and rotated Key becomes:
+
+$$
+\big(R(m\theta)\mathbf{q}\big)^\top \big(R(n\theta)\mathbf{k}\big)
+= \mathbf{q}^\top R(m\theta)^\top R(n\theta)\mathbf{k}
+= \mathbf{q}^\top R\big((n - m)\theta\big)\mathbf{k}
+$$
+
+Read that identity again! The absolute positions $m$ and $n$ vanish, leaving **only the relative distance $n - m$**. Just as the angle between a clock's minute hand at 2:05 and 2:20 equals the angle between 7:15 and 7:30, RoPE guarantees that `"very"` sitting 1 token before `"durable"` produces the *exact same* geometric interaction whether it appears at position 4 or position 4,004! Across a full head dimension $d_k$ (an even number), RoPE pairs up $(x_{2i}, x_{2i+1})$ for $i = 0, \dots, d_k/2 - 1$ using frequencies $\theta_i = \text{base}^{-2i/d_k}$ (typically $\text{base} = 10000$).
+
+<Aside type="tip" title="Pause and predict">
+
+Suppose we take fixed vectors $\mathbf{q}$ and $\mathbf{k}$ and apply RoPE at positions $(m=2, n=5)$, and then shift both tokens forward by 10 slots to $(m=12, n=15)$.
+1. Will the individual rotated vectors $R_{12}\mathbf{q}$ and $R_2\mathbf{q}$ be equal?
+2. Will the dot product $(R_{12}\mathbf{q})^\top (R_{15}\mathbf{k})$ equal $(R_2\mathbf{q})^\top (R_5\mathbf{k})$?
+
+</Aside>
+
+Let us implement RoPE from scratch in PyTorch, test our prediction numerically, and visualize the rotating clock hands and relative-distance diagonal bands.
+
+```python
+def rope_frequencies(
+    seq_len: int, head_dim: int, base: float = 10000.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute (cos, sin) tables of shape (seq_len, head_dim // 2)."""
+    if head_dim % 2 != 0:
+        raise ValueError("head_dim must be even for RoPE")
+    inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2).float() / head_dim))
+    positions = torch.arange(seq_len).float()
+    angles = torch.outer(positions, inv_freq)  # (seq_len, head_dim // 2)
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_rope(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    """Rotate adjacent 2-D coordinate pairs along the last dimension of x."""
+    # x shape: (..., seq_len, head_dim); cos/sin: (seq_len, head_dim // 2)
+    x_even = x[..., 0::2]
+    x_odd = x[..., 1::2]
+    out_even = x_even * cos - x_odd * sin
+    out_odd = x_even * sin + x_odd * cos
+    return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
+
+
+# Verify relative-position dot-product invariance
+torch.manual_seed(42)
+d_k = 8
+cos_tbl, sin_tbl = rope_frequencies(seq_len=20, head_dim=d_k)
+q_vec = torch.randn(1, d_k)
+k_vec = torch.randn(1, d_k)
+
+q_rot = apply_rope(q_vec.expand(20, -1), cos_tbl, sin_tbl)
+k_rot = apply_rope(k_vec.expand(20, -1), cos_tbl, sin_tbl)
+
+dot_2_5 = float(torch.dot(q_rot[2], k_rot[5]))
+dot_12_15 = float(torch.dot(q_rot[12], k_rot[15]))
+vec_diff = float(torch.norm(q_rot[12] - q_rot[2]))
+print(f"||R_12 q - R_2 q|| = {vec_diff:.4f} (vectors differ)")
+print(f"dot(pos 2, pos 5)   = {dot_2_5:.6f}")
+print(f"dot(pos 12, pos 15) = {dot_12_15:.6f}")
+print(f"abs difference      = {abs(dot_2_5 - dot_12_15):.2e}")
+
+# Visualize 2-D clock hands and relative-distance dot-product matrix
+theta_step = 0.55
+q2 = np.array([1.0, 0.2])
+k2 = np.array([0.4, 0.9])
+pos_list = [0, 1, 2, 3]
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.6, 3.8))
+colors = ["tab:blue", "tab:orange", "tab:green", "tab:red"]
+for p, col in zip(pos_list, colors):
+    ang = p * theta_step
+    rot = np.array([[np.cos(ang), -np.sin(ang)], [np.sin(ang), np.cos(ang)]])
+    qr = rot @ q2
+    ax1.annotate(
+        "",
+        xy=qr,
+        xytext=(0, 0),
+        arrowprops={"arrowstyle": "->", "color": col, "lw": 2},
+    )
+    ax1.text(qr[0] * 1.12, qr[1] * 1.12, f"m={p}", color=col, fontsize=9)
+
+ang_k = 2 * theta_step
+rk2 = np.array([[np.cos(ang_k), -np.sin(ang_k)], [np.sin(ang_k), np.cos(ang_k)]]) @ k2
+ax1.annotate(
+    "",
+    xy=rk2,
+    xytext=(0, 0),
+    arrowprops={"arrowstyle": "->", "color": "black", "lw": 2, "ls": "--"},
+)
+ax1.text(rk2[0] * 1.25 - 0.2, rk2[1] * 1.12, "k (n=2)", color="black", fontsize=9)
+ax1.set_xlim(-1.35, 1.35)
+ax1.set_ylim(-1.35, 1.35)
+ax1.set_aspect("equal")
+ax1.axhline(0, color="lightgray", lw=0.7)
+ax1.axvline(0, color="lightgray", lw=0.7)
+ax1.set_title("RoPE rotates q like a clock hand")
+
+scores_mn = (q_rot[:10] @ k_rot[:10].T).numpy()
+im = ax2.imshow(scores_mn, cmap="coolwarm", aspect="auto")
+ax2.set_title("Dot product <R_m q, R_n k> (constant diagonals)")
+ax2.set_xlabel("Key position n")
+ax2.set_ylabel("Query position m")
+fig.colorbar(im, ax=ax2, fraction=0.046, pad=0.04)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+||R_12 q - R_2 q|| = 0.7686 (vectors differ)
+dot(pos 2, pos 5)   = -3.708029
+dot(pos 12, pos 15) = -3.708029
+abs difference      = 2.38e-07
+```
+
+<Figure src="generated/llms/50-tokenization-and-attention/index/fig-02.png" alt="Two-panel RoPE plot: on the left, four colored arrows show a 2-D Query vector rotating counterclockwise at equal angular steps for positions m=0, 1, 2, 3 beside a dashed Key arrow at n=2; on the right, a 10-by-10 heatmap of rotated dot products displays perfectly constant color stripes along every diagonal where n minus m is constant." caption="RoPE rotates 2-D vector pairs by position-proportional angles (left), making Query–Key dot products depend purely on relative distance n − m (constant diagonals on the right)." />
+
+Look at those diagonal stripes on the right panel: every cell where $n - m = 3$ has the exact same color, down to floating-point precision ($10^{-7}$). And notice RoPE preserves vector norms ($\lVert R_m \mathbf{q}\rVert_2 = \lVert \mathbf{q}\rVert_2$) because $R_m$ is orthogonal.
+
+---
+
+### Scaled dot-product attention, softmax saturation, and masks
+
+Now we reach the heart of the Transformer. Picture a team of researchers sitting around a table reading a product review: `"The battery lasts days, but the strap broke."` When the token `"broke"` tries to understand *what* broke, how does it pull information from `"strap"` instead of `"battery"`?
+
+**Scaled dot-product attention** frames that lookup as a soft, differentiable dictionary built from three projections of every token representation $\mathbf{x}_i$, called **Query, Key, and Value (Q, K, V)**:
+
+- **Query ($\mathbf{q}_i = \mathbf{x}_i W_Q$):** *What am I looking for?* (`"broke"` asks: "which physical part is my subject?")
+- **Key ($\mathbf{k}_j = \mathbf{x}_j W_K$):** *What do I advertise?* (`"strap"` advertises: "I am a physical noun near the end of the clause.")
+- **Value ($\mathbf{v}_j = \mathbf{x}_j W_V$):** *If you attend to me, what information will I hand over?* (`"strap"` carries its semantic content.)
+
+Stacking all $T$ tokens into matrices $Q, K, V \in \mathbb{R}^{T \times d_k}$, attention computes compatibility scores between every Query and every Key, scales them, turns each row into probabilities via softmax, and takes a weighted average of the Values:
+
+$$
+\operatorname{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}} + M\right) V
+$$
+
+```mermaid
+flowchart LR
+    X["Input X (B, T, d_model)"] --> Q["Q = X W_Q (B, T, d_k)"]
+    X --> K["K = X W_K (B, T, d_k)"]
+    X --> V["V = X W_V (B, T, d_v)"]
+    Q --> S["Scores: Q K^T / sqrt(d_k)"]
+    K --> S
+    S --> M["Add mask M (-inf on blocked cells)"]
+    M --> W["Attention weights = softmax(dim=-1)"]
+    W --> O["Output = weights @ V (B, T, d_v)"]
+    V --> O
+```
+
+#### Why divide by $\sqrt{d_k}$?
+
+Pause before memorizing that denominator! **What goes wrong if we drop $\sqrt{d_k}$ and feed raw $Q K^\top$ straight into softmax when $d_k = 64$ or $512$?**
+
+Suppose every entry of $\mathbf{q}$ and $\mathbf{k}$ is independent with mean $0$ and variance $1$. Then each product $q_r k_r$ has mean $0$ and variance $1$, and their sum over $d_k$ dimensions has:
+
+$$
+\operatorname{Var}(\mathbf{q} \cdot \mathbf{k}) = \sum_{r=1}^{d_k} \operatorname{Var}(q_r k_r) = d_k
+$$
+
+So as $d_k$ grows, the raw dot product swings wildly with standard deviation $\sqrt{d_k}$. When $d_k = 512$, typical scores differ by $\pm 22$, and $e^{22}$ dwarfs $e^{0}$ by billions! Softmax saturates into a rigid one-hot spike where one weight is `1.0`, every other weight is `0.0`, and **gradients vanish to nearly zero**. Dividing by $\sqrt{d_k}$ pulls the variance right back to $1$:
+
+$$
+\operatorname{Var}\!\left(\frac{\mathbf{q} \cdot \mathbf{k}}{\sqrt{d_k}}\right) = \frac{d_k}{d_k} = 1
+$$
+
+<Aside type="tip" title="Pause and predict">
+
+Suppose we sample random unit-variance $Q$ and $K$ of length $T = 16$ and sweep $d_k \in \{2, 8, 32, 128, 512\}$.
+1. For **unscaled** $QK^\top$ at $d_k = 512$, will the largest softmax weight in a row be close to $1/16 = 0.0625$ or close to $1.0$?
+2. For **scaled** $QK^\top / \sqrt{d_k}$, will the average maximum softmax weight stay roughly constant across all $d_k$ values?
+
+</Aside>
+
+Let us run a numerical proof and plot both the score variance and softmax saturation across $d_k$.
+
+```python
+torch.manual_seed(42)
+dims = [2, 8, 32, 64, 128, 256, 512]
+seq_t = 16
+n_trials = 400
+
+raw_vars: list[float] = []
+scaled_vars: list[float] = []
+raw_max_p: list[float] = []
+scaled_max_p: list[float] = []
+
+for dk in dims:
+    q = torch.randn(n_trials, 1, dk)
+    k = torch.randn(n_trials, seq_t, dk)
+    raw_scores = (q @ k.transpose(-2, -1)).squeeze(1)  # (n_trials, seq_t)
+    scaled_scores = raw_scores / math.sqrt(dk)
+
+    raw_vars.append(float(raw_scores.var()))
+    scaled_vars.append(float(scaled_scores.var()))
+    raw_max_p.append(float(F.softmax(raw_scores, dim=-1).max(dim=-1).values.mean()))
+    scaled_max_p.append(
+        float(F.softmax(scaled_scores, dim=-1).max(dim=-1).values.mean())
+    )
+
+for dk, rv, sv, rm, sm in zip(dims, raw_vars, scaled_vars, raw_max_p, scaled_max_p):
+    print(
+        f"d_k={dk:3d} | raw var={rv:6.1f}, max_p={rm:.3f} | "
+        f"scaled var={sv:.2f}, max_p={sm:.3f}"
+    )
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.6, 3.6))
+ax1.plot(dims, raw_vars, marker="o", color="tab:red", lw=2, label="Unscaled QK^T")
+ax1.plot(
+    dims,
+    scaled_vars,
+    marker="s",
+    color="tab:blue",
+    lw=2,
+    label="Scaled QK^T / sqrt(d_k)",
+)
+ax1.set_xscale("log", base=2)
+ax1.set_yscale("log")
+ax1.set_title("Score variance vs. head dimension d_k")
+ax1.set_xlabel("Head dimension d_k (log2 scale)")
+ax1.set_ylabel("Empirical score variance (log scale)")
+ax1.legend()
+ax1.grid(alpha=0.3)
+
+ax2.plot(dims, raw_max_p, marker="o", color="tab:red", lw=2, label="Unscaled")
+ax2.plot(dims, scaled_max_p, marker="s", color="tab:blue", lw=2, label="Scaled")
+ax2.axhline(1.0 / seq_t, ls="--", color="gray", lw=1, label="Uniform (1/T)")
+ax2.set_xscale("log", base=2)
+ax2.set_ylim(0, 1.05)
+ax2.set_title("Softmax saturation (mean max attention weight)")
+ax2.set_xlabel("Head dimension d_k (log2 scale)")
+ax2.set_ylabel("Mean max probability per row")
+ax2.legend()
+ax2.grid(alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+d_k=  2 | raw var=   2.0, max_p=0.298 | scaled var=0.98, max_p=0.221
+d_k=  8 | raw var=   8.5, max_p=0.584 | scaled var=1.06, max_p=0.249
+d_k= 32 | raw var=  32.3, max_p=0.783 | scaled var=1.01, max_p=0.251
+d_k= 64 | raw var=  63.4, max_p=0.845 | scaled var=0.99, max_p=0.238
+d_k=128 | raw var= 126.3, max_p=0.884 | scaled var=0.99, max_p=0.246
+d_k=256 | raw var= 261.9, max_p=0.923 | scaled var=1.02, max_p=0.250
+d_k=512 | raw var= 508.2, max_p=0.939 | scaled var=0.99, max_p=0.245
+```
+
+<Figure src="generated/llms/50-tokenization-and-attention/index/fig-03.png" alt="Two-panel plot across head dimension d_k from 2 to 512: on the left, unscaled QK^T score variance rises linearly with d_k up to roughly 500 while scaled score variance stays flat at 1.0; on the right, unscaled mean maximum softmax probability saturates toward 1.0 by d_k=256 while scaled maximum probability stays steady near 0.22." caption="Dividing dot products by sqrt(d_k) keeps score variance at 1.0 across head sizes and prevents softmax from collapsing into a saturated one-hot spike." />
+
+#### Causal masks (blinders) and padding masks
+
+Raw attention lets every token see every other token in the sequence. That works for bidirectional encoders like BERT, but it breaks autoregressive language modeling (GPT, Llama, Claude): if position 2 can peek at position 3 while trying to predict position 3, the model cheats during training and fails at generation time.
+
+Two masks control who is allowed to attend to whom—and both work by setting forbidden score cells to $-\infty$ **before** softmax (since $e^{-\infty} = 0$):
+
+1. **Causal attention mask:** Think of **blinders on a racehorse** that block any glance to the right. For Query position $i$ and Key position $j$, allow attention only when $j \le i$ (the lower triangle) and set $M_{i, j} = -\infty$ whenever $j \gt i$.
+2. **Padding mask:** Reviews have different lengths (3 to 52 words in `data/reviews.csv`). To pack them into one rectangular batch tensor `(B, T)`, shorter reviews are padded with `<|pad|>` tokens. A padding mask marks key positions where `token_id == pad_id` with $-\infty$ so real tokens never leak probability mass onto filler slots.
+
+Why set scores to $-\infty$ *before* softmax instead of zeroing out weights *after* softmax? Because zeroing after softmax leaves rows that no longer sum to 1, distorting the Value mixture. Adding $-\infty$ before softmax guarantees valid probabilities that automatically renormalize over only the allowed positions.
+
+---
+
+### Multi-Head Self-Attention (MHA) and Grouped-Query Attention (GQA)
+
+One attention head computes a single weighted average of Values per token. Ask yourself: **can one single weighted average track syntax ("what noun did 'broke' attach to?"), sentiment modifiers ("is 'not' flipping 'worth'?"), and positional locality ("what was the previous word?") all at the same time?**
+
+**Multi-Head Self-Attention (MHA)** gives the model $H$ parallel spotlights instead of one. Rather than multiplying the cost by $H$, it splits $d_{\text{model}}$ into $H$ smaller subspaces of width $d_{\text{head}} = d_{\text{model}} / H$. Each head $h$ runs its own scaled dot-product attention with its own $(W_Q^{(h)}, W_K^{(h)}, W_V^{(h)})$, and an output projection $W_O \in \mathbb{R}^{d_{\text{model}} \times d_{\text{model}}}$ blends the concatenated results:
+
+$$
+\operatorname{MHA}(X) = \operatorname{Concat}(\text{head}_1, \dots, \text{head}_H)\, W_O
+$$
+
+#### The KV-cache bottleneck and Grouped-Query Attention (GQA)
+
+During generation, an autoregressive LLM produces one token at a time. To avoid recomputing Keys and Values for all previous tokens at every step, inference engines store every past layer's $K$ and $V$ tensors in GPU memory—the **KV cache**.
+
+For a model with $L$ layers, $H_{\text{kv}}$ Key/Value heads, head dimension $d_{\text{head}}$, sequence length $T$, batch size $B$, and 2 bytes per float16 value, the KV cache consumes:
+
+$$
+\text{KV bytes} = 2 \times B \times L \times T \times H_{\text{kv}} \times d_{\text{head}} \times \text{bytes\_per\_elem}
+$$
+
+The leading factor of 2 accounts for storing both $K$ and $V$. In classic MHA, $H_{\text{kv}} = H_q$, so at long context lengths (32k–128k tokens) the KV cache can exceed the memory of the model weights themselves!
+
+**Multi-Query Attention (MQA)** shrinks the cache dramatically by forcing all $H_q$ Query heads to share a single Key head and Value head ($H_{\text{kv}} = 1$), though quality can dip slightly. **Grouped-Query Attention (GQA)**—used by Llama 3, Mistral, Gemma 2, and Qwen—hits the sweet spot: partition the $H_q$ Query heads into $H_{\text{kv}}$ groups (where $H_q$ is divisible by $H_{\text{kv}}$), so every group of $g = H_q / H_{\text{kv}}$ Query heads shares one Key head and one Value head.
+
+```mermaid
+flowchart TD
+    subgraph MHA["Multi-Head Attention (H_q = 4, H_kv = 4)"]
+        MQ1["Q1"] --- MKV1["K1, V1"]
+        MQ2["Q2"] --- MKV2["K2, V2"]
+        MQ3["Q3"] --- MKV3["K3, V3"]
+        MQ4["Q4"] --- MKV4["K4, V4"]
+    end
+    subgraph GQA["Grouped-Query Attention (H_q = 4, H_kv = 2)"]
+        GQ1["Q1"] --- GKV1["Shared K1, V1"]
+        GQ2["Q2"] --- GKV1
+        GQ3["Q3"] --- GKV2["Shared K2, V2"]
+        GQ4["Q4"] --- GKV2
+    end
+```
+
+Notice the elegance of GQA: it is a unified family!
+- Set $H_{\text{kv}} = H_q$ $\implies$ standard **MHA**.
+- Set $1 \lt H_{\text{kv}} \lt H_q$ $\implies$ **GQA** (cuts KV cache by factor $H_q / H_{\text{kv}}$).
+- Set $H_{\text{kv}} = 1$ $\implies$ **MQA** (cuts KV cache by factor $H_q$).
+
+#### Quadratic $O(T^2 d)$ scaling and FlashAttention tiling intuition
+
+Look back at the attention score matrix $S = Q K^\top / \sqrt{d_k}$. Its shape is $(B, H, T, T)$:
+- **Compute complexity:** $Q K^\top$ and $\text{weights} \cdot V$ each cost $O(T^2 d)$ floating-point operations.
+- **Memory complexity (naive PyTorch):** materializing $S$ and $\operatorname{softmax}(S)$ requires $O(B H T^2)$ floats in main GPU memory (HBM). At $T = 32{,}768$ with 32 heads, a single layer's attention matrix would need $32 \times 32768^2 \times 2 \approx 68\text{ GB}$!
+
+How does **FlashAttention** train on 128k-token contexts without running out of memory—while computing the **exact same mathematical output** (not an approximation)?
+
+The secret is hardware memory hierarchy plus **online softmax**:
+1. GPUs have huge but slow main memory (**HBM**, tens of GB) and tiny but blazing-fast on-chip memory (**SRAM**, tens of MB). Standard attention repeatedly reads and writes the giant $T \times T$ matrix to slow HBM.
+2. FlashAttention slices $Q$, $K$, and $V$ into small blocks (tiles) that fit inside fast SRAM.
+3. For each Query block, it streams through Key/Value blocks one tile at a time, maintaining three tiny running statistics per query row: the running maximum score $m$, the running softmax denominator $\ell$, and the running weighted Value sum $o$. Whenever a new block reveals a larger max $m_{\text{new}}$, it rescales the previous running denominator and output by $e^{m_{\text{old}} - m_{\text{new}}}$.
+
+Result: **exact** attention with $O(T)$ memory instead of $O(T^2)$, and 2–4$\times$ faster wall-clock speed because the giant $T \times T$ score matrix is never written to HBM. In Worked Example 6 you will implement block-tiled online softmax in 20 lines of PyTorch and verify it matches standard attention to $10^{-6}$.
+
+---
+
+## Worked examples
+
+Every worked example below uses our real course datasets (`data/reviews.csv`, `data/products.csv`, and `data/messy_names.txt`) so you can verify every invariant on concrete text rather than synthetic toy tensors alone.
+
+### Example 1 — Measure BPE token fertility across product categories
+
+**Goal:** Train our byte-level BPE tokenizer on electronics and home reviews from `data/reviews.csv` and test whether out-of-domain categories (books and beauty) pay a higher fertility penalty.
+
+#### Step 1 — Split reviews by domain and train a domain-specific BPE tokenizer
+
+First train a 600-token BPE tokenizer exclusively on `Electronics` and `Home` reviews, then evaluate fertility on both in-domain reviews and unseen `Books` and `Beauty` reviews.
+
+<Aside type="tip" title="Pause and predict">
+
+If a tokenizer learns its shorthand stamps only from Electronics and Home reviews (words like `"battery"`, `"charge"`, `"vacuum"`), will `Books` and `Beauty` reviews have **higher** or **lower** fertility (tokens per word)?
+
+</Aside>
+
+```python
+in_domain = reviews[reviews["category"].isin(["Electronics", "Home"])]["text"].tolist()
+domain_bpe = ByteBPETokenizer()
+domain_bpe.train(in_domain, vocab_size=600)
+
+for cat in ["Electronics", "Home", "Books", "Beauty"]:
+    cat_texts = reviews[reviews["category"] == cat]["text"].tolist()
+    n_words = sum(len(t.split()) for t in cat_texts)
+    n_toks = sum(len(domain_bpe.encode(t)) for t in cat_texts)
+    n_bytes = sum(len(t.encode("utf-8")) for t in cat_texts)
+    print(
+        f"{cat:12s} | fertility={n_toks / n_words:.3f} tok/word | "
+        f"compression={n_bytes / n_toks:.2f} B/tok"
+    )
+```
+
+```text title="Output"
+Electronics  | fertility=1.828 tok/word | compression=3.06 B/tok
+Home         | fertility=1.893 tok/word | compression=2.95 B/tok
+Books        | fertility=1.961 tok/word | compression=2.94 B/tok
+Beauty       | fertility=1.958 tok/word | compression=2.92 B/tok
+```
+
+#### Step 2 — Inspect how the domain tokenizer slices an unseen product review
+
+Print the actual subword pieces produced for an Electronics review versus a Beauty review to see where extra tokens appear.
+
+```python
+elec_rev = reviews[reviews["category"] == "Electronics"]["text"].iloc[0]
+beauty_rev = reviews[reviews["category"] == "Beauty"]["text"].iloc[0]
+
+for label, text in [("Electronics", elec_rev[:75]), ("Beauty", beauty_rev[:75])]:
+    ids = domain_bpe.encode(text)
+    pieces = [domain_bpe.vocab[i].decode("utf-8", "replace") for i in ids]
+    print(f"{label} ({len(pieces)} tokens):", pieces[:8])
+```
+
+```text title="Output"
+Electronics (28 tokens): ['The', ' battery', ' w', 'on', "'", 't', ' ho', 'ld']
+Beauty (21 tokens): ['This', ' is', ' my', ' second', ' one', '.', ' ', 'Customer']
+```
+
+Domain mismatch directly raises fertility: words the tokenizer saw hundreds of times during training collapse into single stamps, while domain-specific vocabulary from unseen categories fragments into shorter byte pieces. That is the exact reason non-English languages and specialized codebases cost more API tokens and consume context windows faster on English-heavy LLM vocabularies.
+
+**Common mistakes:**
+
+- Measuring tokenizer quality only on the training split instead of out-of-domain text.
+- Ignoring pre-tokenization spaces: `" battery"` and `"battery"` are distinct byte sequences, so sentence-initial capitalized words often split differently from mid-sentence lowercase words.
+
+---
+
+### Example 2 — Diagnose Unicode NFC/NFD drift and arithmetic blind spots
+
+**Goal:** Show how Unicode NFD names in `data/messy_names.txt` and numeric prices in `data/products.csv` produce inconsistent BPE tokenizations—and verify how NFC normalization fixes name drift.
+
+#### Step 1 — Compare NFC and NFD tokenizations on `data/messy_names.txt`
+
+Remember from [module 2](/python-foundations/02-strings-and-text/) that lines 8 (`José García`) and 13 (`Zoë O'Brien`) of `data/messy_names.txt` are stored in Unicode NFD (decomposed accents). Let us encode both forms with our `bpe` tokenizer from earlier.
+
+```python
+nfd_name = messy_names[7]  # line 8: decomposed José García
+nfc_name = unicodedata.normalize("NFC", nfd_name)
+
+ids_nfd = bpe.encode(nfd_name)
+ids_nfc = bpe.encode(nfc_name)
+
+print("raw strings equal?       ", nfd_name == nfc_name)
+print("NFD bytes vs NFC bytes:  ", len(nfd_name.encode()), "vs", len(nfc_name.encode()))
+print("NFD token IDs:           ", ids_nfd)
+print("NFC token IDs:           ", ids_nfc)
+print("token sequences identical?", ids_nfd == ids_nfc)
+```
+
+```text title="Output"
+raw strings equal?        False
+NFD bytes vs NFC bytes:   15 vs 13
+NFD token IDs:            [74, 111, 115, 101, 204, 129, 32, 71, 332, 99, 105, 204, 129, 97]
+NFC token IDs:            [74, 111, 115, 195, 169, 32, 71, 332, 99, 195, 173, 97]
+token sequences identical? False
+```
+
+#### Step 2 — Inspect how BPE fragments product prices and misspelled review words
+
+Now encode prices from `data/products.csv` and a typo-ridden phrase from `data/reviews.csv` to see why LLMs struggle with digit arithmetic and character counting.
+
+```python
+price_samples = [
+    f"{row.product}: ${row.unit_price:.2f}"
+    for row in products.iloc[:4].itertuples()
+]
+for s in price_samples:
+    ids = bpe.encode(s)
+    pieces = [bpe.vocab[i].decode("utf-8", "replace") for i in ids]
+    print(f"{s:38s} -> {len(ids):2d} toks: {pieces[-6:]}")
+
+for pair in [("received", "recieved"), ("battery", "batery"), ("1299", "1298")]:
+    toks_a = [bpe.vocab[i].decode("utf-8", "replace") for i in bpe.encode(pair[0])]
+    toks_b = [bpe.vocab[i].decode("utf-8", "replace") for i in bpe.encode(pair[1])]
+    print(f"{pair[0]:10s} -> {toks_a}   |   {pair[1]:10s} -> {toks_b}")
+```
+
+```text title="Output"
+Wireless Earbuds: $79.99               -> 20 toks: ['$', '7', '9', '.', '9', '9']
+Noise-Cancelling Headphones: $249.00   -> 27 toks: ['2', '4', '9', '.', '0', '0']
+55-inch 4K Smart TV: $1299.00          -> 24 toks: ['2', '9', '9', '.', '0', '0']
+14-inch Ultrabook Laptop: $1149.00     -> 29 toks: ['1', '4', '9', '.', '0', '0']
+received   -> ['re', 'ce', 'i', 'ved']   |   recieved   -> ['re', 'c', 'i', 'e', 'ved']
+battery    -> ['b', 'attery']   |   batery     -> ['b', 'at', 'ery']
+1299       -> ['1', '2', '9', '9']   |   1298       -> ['1', '2', '9', '8']
+```
+
+Because `data/reviews.csv` contains very few 4-digit numbers, every digit stays an unmerged single byte here—whereas in a web-trained LLM, common numbers like `"2024"` become one token while `"2027"` splits unpredictably. Meanwhile, a single typo (`"batery"` vs `"battery"`) shatters a clean token into fragments.
+
+**Common mistakes:**
+
+- Skipping `unicodedata.normalize("NFC", text)` before tokenizing user-supplied names or multilingual corpora.
+- Assuming character-level patterns (like counting letters or aligning decimal columns) are directly visible to an LLM operating on merged subword IDs.
+
+---
+
+### Example 3 — Token embeddings, weight tying, and sinusoidal vs. RoPE positions
+
+**Goal:** Build a PyTorch embedding layer with weight tying for tokenized product names from `data/products.csv`, compare parameter savings, and compare sinusoidal positional encoding with RoPE relative-position invariance.
+
+#### Step 1 — Build a weight-tied embedding and output head
+
+Create a small module with `nn.Embedding(vocab_size, d_model)` and a bias-free `nn.Linear(d_model, vocab_size, bias=False)` whose weights point to the exact same underlying tensor.
+
+```python
+class TiedEmbeddingHead(nn.Module):
+    def __init__(self, vocab_size: int, d_model: int, tie_weights: bool = True) -> None:
+        super().__init__()
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        if tie_weights:
+            self.lm_head.weight = self.tok_emb.weight
+
+    def forward(self, token_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = self.tok_emb(token_ids)
+        logits = self.lm_head(hidden)
+        return hidden, logits
+
+
+vocab_n = 256 + len(bpe.merges) + len(bpe.special_tokens)
+d_model = 64
+
+untied = TiedEmbeddingHead(vocab_n, d_model, tie_weights=False)
+tied = TiedEmbeddingHead(vocab_n, d_model, tie_weights=True)
+
+untied_params = sum(p.numel() for p in untied.parameters())
+tied_params = sum(p.numel() for p in tied.parameters())
+
+prod_ids = torch.tensor([bpe.encode(products["product"].iloc[0])])
+with torch.no_grad():
+    hidden, logits = tied(prod_ids)
+shared_ptr = tied.lm_head.weight.data_ptr() == tied.tok_emb.weight.data_ptr()
+print("untied params:", untied_params, "| tied params:", tied_params)
+print("weights share storage:", shared_ptr)
+print("hidden shape:", tuple(hidden.shape), "| logits shape:", tuple(logits.shape))
+```
+
+```text title="Output"
+untied params: 65920 | tied params: 32960
+weights share storage: True
+hidden shape: (1, 12, 64) | logits shape: (1, 12, 515)
+```
+
+#### Step 2 — Compare sinusoidal positional encoding against RoPE
+
+Compute sinusoidal positional encodings and check how their dot products behave when shifted by a constant offset, contrasting them with RoPE.
+
+```python
+def sinusoidal_pe(seq_len: int, d_model: int) -> torch.Tensor:
+    pos = torch.arange(seq_len).unsqueeze(1).float()
+    div = torch.exp(
+        torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model)
+    )
+    pe = torch.zeros(seq_len, d_model)
+    pe[:, 0::2] = torch.sin(pos * div)
+    pe[:, 1::2] = torch.cos(pos * div)
+    return pe
+
+
+pe = sinusoidal_pe(seq_len=16, d_model=d_model)
+# Sinusoidal PE dot product between positions depends only on |m - n|
+pe_dot_2_5 = float(torch.dot(pe[2], pe[5]))
+pe_dot_10_13 = float(torch.dot(pe[10], pe[13]))
+print(f"sinusoidal PE dot(2,5)={pe_dot_2_5:.4f}, dot(10,13)={pe_dot_10_13:.4f}")
+
+# Once added to token embeddings (x + pe), cross-terms break shift invariance
+torch.manual_seed(42)
+W_q = torch.randn(d_model, d_model) / math.sqrt(d_model)
+W_k = torch.randn(d_model, d_model) / math.sqrt(d_model)
+x_a, x_b = hidden[0, 0].detach(), hidden[0, 1].detach()
+
+add_2_5 = float(torch.dot((x_a + pe[2]) @ W_q, (x_b + pe[5]) @ W_k))
+add_10_13 = float(torch.dot((x_a + pe[10]) @ W_q, (x_b + pe[13]) @ W_k))
+
+cos_p, sin_p = rope_frequencies(seq_len=16, head_dim=d_model)
+q_a, k_b = (x_a @ W_q).expand(16, -1), (x_b @ W_k).expand(16, -1)
+q_a_rot = apply_rope(q_a, cos_p, sin_p)
+k_b_rot = apply_rope(k_b, cos_p, sin_p)
+rope_2_5 = float(torch.dot(q_a_rot[2], k_b_rot[5]))
+rope_10_13 = float(torch.dot(q_a_rot[10], k_b_rot[13]))
+
+print(f"Additive PE score(2,5)={add_2_5:.4f} vs score(10,13)={add_10_13:.4f}")
+print(f"RoPE        score(2,5)={rope_2_5:.4f} vs score(10,13)={rope_10_13:.4f}")
+```
+
+```text title="Output"
+sinusoidal PE dot(2,5)=25.5870, dot(10,13)=25.5870
+Additive PE score(2,5)=5.5130 vs score(10,13)=12.7264
+RoPE        score(2,5)=4.8560 vs score(10,13)=4.8560
+```
+
+That contrast reveals *why* modern LLMs switched to RoPE: even though raw sinusoidal vectors have shift-invariant dot products with each other, **adding** them to token embeddings creates content-position cross terms ($\mathbf{x}_m^\top W_Q^\top W_K \mathbf{p}_n$) that depend on absolute positions $m$ and $n$. RoPE rotates Queries and Keys multiplicatively, eliminating those cross terms so the entire attention logit is strictly relative!
+
+**Common mistakes:**
+
+- Adding a `bias=True` parameter to `lm_head` when tying weights and forgetting that only the weight matrix is shared.
+- Applying RoPE to Value (`V`) vectors as well as `Q` and `K`: RoPE is applied **only** to `Q` and `K` so dot products encode relative distance while `V` carries unrotated content.
+
+---
+
+### Example 4 — Scaled dot-product attention with causal and padding masks
+
+**Goal:** Pack three variable-length product reviews from `data/reviews.csv` into one padded batch, apply both a causal mask and a padding mask in scaled dot-product attention, and prove zero leakage from future or `<|pad|>` tokens.
+
+#### Step 1 — Tokenize and pad a batch of three reviews
+
+Encode three reviews of different lengths, right-pad shorter sequences with `<|pad|>`, and build the boolean padding mask (`True` for real tokens, `False` for padding).
+
+```python
+pad_id = bpe.special_tokens["<|pad|>"]
+batch_texts = [
+    reviews["text"].iloc[3],
+    reviews["text"].iloc[0],
+    reviews["text"].iloc[2],
+]
+encoded_batch = [bpe.encode(t, add_bos=True)[:16] for t in batch_texts]
+lengths = [len(seq) for seq in encoded_batch]
+max_len = max(lengths)
+
+input_ids = torch.full((len(encoded_batch), max_len), pad_id, dtype=torch.long)
+for row_i, seq in enumerate(encoded_batch):
+    input_ids[row_i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+
+valid_mask = input_ids != pad_id  # (B, T): True where token is real
+print("sequence lengths:", lengths, "| batch shape:", tuple(input_ids.shape))
+print("valid token counts per row:", valid_mask.sum(dim=1).tolist())
+```
+
+```text title="Output"
+sequence lengths: [12, 16, 16] | batch shape: (3, 16)
+valid token counts per row: [12, 16, 16]
+```
+
+#### Step 2 — Run masked scaled dot-product attention and verify zero leakage
+
+Implement `scaled_dot_product_attention` from scratch with optional `causal=True` and `key_padding_mask`, then perturb future tokens and padding embeddings to verify the outputs at earlier valid positions do not budge by even $10^{-6}$.
+
+<Aside type="tip" title="Pause and predict">
+
+If we overwrite the embedding vector of a `<|pad|>` slot (or a future token at position `t + 1`) with `999.0`, how much should the attention output at a valid earlier position `t` change?
+
+</Aside>
+
+```python
+def scaled_dot_product_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    causal: bool = True,
+    key_valid_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute scaled dot-product attention with optional causal & padding masks.
+
+    q, k, v: (..., T, d_k)
+    key_valid_mask: (B, T) boolean, True for real tokens and False for padding.
+    """
+    d_k = q.size(-1)
+    seq_len = q.size(-2)
+    scores = (q @ k.transpose(-2, -1)) / math.sqrt(d_k)
+
+    if causal:
+        future = torch.triu(
+            torch.ones(seq_len, seq_len, dtype=torch.bool, device=q.device), diagonal=1
+        )
+        scores = scores.masked_fill(future, float("-inf"))
+
+    if key_valid_mask is not None:
+        # Broadcast (B, T) -> (B, ..., 1, T) to mask blocked key columns
+        pad_cols = ~key_valid_mask
+        while pad_cols.dim() < scores.dim():
+            pad_cols = pad_cols.unsqueeze(1)
+        scores = scores.masked_fill(pad_cols, float("-inf"))
+
+    weights = F.softmax(scores, dim=-1)
+    # Replace NaN rows (if a padded query had all keys masked) safely with 0
+    weights = torch.nan_to_num(weights, nan=0.0)
+    return weights @ v, weights
+
+
+torch.manual_seed(42)
+emb_table = nn.Embedding(vocab_n, 32)
+with torch.no_grad():
+    x = emb_table(input_ids)
+    out_orig, attn_w = scaled_dot_product_attention(
+        x, x, x, causal=True, key_valid_mask=valid_mask
+    )
+
+    # 1) Check upper-triangle weights are strictly zero
+    upper_max = float(torch.triu(attn_w, diagonal=1).abs().max())
+    # 2) Perturb row 0's padding positions and future position 5 with 999.0
+    x_perturbed = x.clone()
+    x_perturbed[0, lengths[0] :] = 999.0  # padding region of shortest review
+    x_perturbed[1, 5:] = 999.0  # future region of review 1
+    out_pert, _ = scaled_dot_product_attention(
+        x_perturbed, x_perturbed, x_perturbed, causal=True, key_valid_mask=valid_mask
+    )
+
+pad_leak = float((out_orig[0, : lengths[0]] - out_pert[0, : lengths[0]]).abs().max())
+future_leak = float((out_orig[1, :5] - out_pert[1, :5]).abs().max())
+print(f"max upper-triangle weight: {upper_max:.1e}")
+print(f"padding leakage on row 0:  {pad_leak:.1e}")
+print(f"future leakage on row 1:   {future_leak:.1e}")
+```
+
+```text title="Output"
+max upper-triangle weight: 0.0e+00
+padding leakage on row 0:  0.0e+00
+future leakage on row 1:   0.0e+00
+```
+
+Both leakage checks return `0.0e+00`—an exact mathematical guarantee. Notice also the `torch.nan_to_num(weights, nan=0.0)` safety line: if you ever pass a left-padded sequence where a padding token at position 0 only sees itself (and itself is masked), softmax of all $-\infty$ produces `NaN`. Handling that explicitly saves hours of silent `NaN` gradient debugging later.
+
+**Common mistakes:**
+
+- Applying the mask *after* softmax instead of before, which leaves attention rows summing to less than 1.
+- Masking the wrong axis of `scores` (`(B, T_q, T_k)`): padding masks must block **key columns** (`dim=-1`), not query rows.
+
+---
+
+### Example 5 — Multi-Head and Grouped-Query Attention with causal head heatmaps
+
+**Goal:** Implement a single clean PyTorch `GroupedQueryAttention` module with RoPE that covers MHA (`n_kv_heads == n_heads`), GQA (`1 < n_kv_heads < n_heads`), and MQA (`n_kv_heads == 1`), compute KV-cache savings for a Llama-scale config, and plot 4 causal attention head heatmaps on a real review from `data/reviews.csv`.
+
+#### Step 1 — Implement `GroupedQueryAttention` with RoPE from scratch
+
+In GQA, `W_q` projects to `n_heads * d_head` while `W_k` and `W_v` project only to `n_kv_heads * d_head`. Before computing attention scores, we repeat each KV head `n_heads // n_kv_heads` times with `repeat_interleave` so every Query head in a group pairs with its assigned Key/Value head.
+
+```python
+class GroupedQueryAttention(nn.Module):
+    """Unified MHA / GQA / MQA self-attention with RoPE and causal masking."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        n_kv_heads: int | None = None,
+        max_seq_len: int = 256,
+    ) -> None:
+        super().__init__()
+        n_kv_heads = n_heads if n_kv_heads is None else n_kv_heads
+        if d_model % n_heads != 0:
+            raise ValueError("d_model must be divisible by n_heads")
+        if n_heads % n_kv_heads != 0:
+            raise ValueError("n_heads must be divisible by n_kv_heads")
+
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.group_size = n_heads // n_kv_heads
+        self.d_head = d_model // n_heads
+
+        self.w_q = nn.Linear(d_model, n_heads * self.d_head, bias=False)
+        self.w_k = nn.Linear(d_model, n_kv_heads * self.d_head, bias=False)
+        self.w_v = nn.Linear(d_model, n_kv_heads * self.d_head, bias=False)
+        self.w_o = nn.Linear(n_heads * self.d_head, d_model, bias=False)
+
+        cos, sin = rope_frequencies(max_seq_len, self.d_head)
+        self.register_buffer("rope_cos", cos)
+        self.register_buffer("rope_sin", sin)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        causal: bool = True,
+        key_valid_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, seq_len, _ = x.shape
+        q = self.w_q(x).view(bsz, seq_len, self.n_heads, self.d_head).transpose(1, 2)
+        k = (
+            self.w_k(x)
+            .view(bsz, seq_len, self.n_kv_heads, self.d_head)
+            .transpose(1, 2)
+        )
+        v = (
+            self.w_v(x)
+            .view(bsz, seq_len, self.n_kv_heads, self.d_head)
+            .transpose(1, 2)
+        )
+
+        # Apply RoPE to Q and K only
+        cos = self.rope_cos[:seq_len]
+        sin = self.rope_sin[:seq_len]
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+
+        # Expand KV heads across each Query group
+        if self.group_size > 1:
+            k = k.repeat_interleave(self.group_size, dim=1)
+            v = v.repeat_interleave(self.group_size, dim=1)
+
+        ctx, weights = scaled_dot_product_attention(
+            q, k, v, causal=causal, key_valid_mask=key_valid_mask
+        )
+        merged = ctx.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        return self.w_o(merged), weights
+
+
+torch.manual_seed(42)
+mha = GroupedQueryAttention(d_model=64, n_heads=4, n_kv_heads=4)
+gqa = GroupedQueryAttention(d_model=64, n_heads=4, n_kv_heads=2)
+mqa = GroupedQueryAttention(d_model=64, n_heads=4, n_kv_heads=1)
+
+for name, mod in [("MHA (4 kv)", mha), ("GQA (2 kv)", gqa), ("MQA (1 kv)", mqa)]:
+    params = sum(p.numel() for p in mod.parameters())
+    kv_params = mod.w_k.weight.numel() * 2
+    print(f"{name:11s} | params={params:5d} | K/V proj params={kv_params:5d}")
+```
+
+```text title="Output"
+MHA (4 kv)  | params=16384 | K/V proj params= 8192
+GQA (2 kv)  | params=12288 | K/V proj params= 4096
+MQA (1 kv)  | params=10240 | K/V proj params= 2048
+```
+
+#### Step 2 — Compare KV-cache memory footprints and plot causal head heatmaps on a real review
+
+Compute the float16 KV-cache size for an 8B-class Transformer (32 layers, 32 Query heads, $d_{\text{head}} = 128$, context length $T = 8{,}192$), then run our 4-head GQA module on a real review from `data/reviews.csv` and inspect all four causal attention maps.
+
+```python
+def kv_cache_mb(
+    layers: int, seq_len: int, n_kv_heads: int, d_head: int, bytes_per: int = 2
+) -> float:
+    return (2 * layers * seq_len * n_kv_heads * d_head * bytes_per) / (1024**2)
+
+
+for label, n_kv in [("MHA (32 KV)", 32), ("GQA (8 KV)", 8), ("MQA (1 KV)", 1)]:
+    mb = kv_cache_mb(layers=32, seq_len=8192, n_kv_heads=n_kv, d_head=128)
+    print(f"{label:12s} | KV cache per request (8k ctx, fp16): {mb:7.1f} MB")
+
+# Visualize 4 causal attention heads on a real review from data/reviews.csv
+review_sample = reviews["text"].iloc[3]  # "The sizing is so comfortable."
+sample_ids = bpe.encode(review_sample, add_bos=True)
+tok_labels = [
+    bpe.id_to_special[i]
+    if i in bpe.id_to_special
+    else bpe.vocab[i].decode("utf-8", "replace")
+    for i in sample_ids
+]
+
+torch.manual_seed(7)
+demo_emb = nn.Embedding(vocab_n, 64)
+demo_gqa = GroupedQueryAttention(d_model=64, n_heads=4, n_kv_heads=2)
+with torch.no_grad():
+    x_rev = demo_emb(torch.tensor([sample_ids]))
+    _, head_weights = demo_gqa(x_rev, causal=True)
+
+w_np = head_weights[0].numpy()  # (4, T, T)
+fig, axes = plt.subplots(1, 4, figsize=(11.2, 3.2))
+for h, ax in enumerate(axes):
+    im = ax.imshow(w_np[h], cmap="Blues", vmin=0.0, vmax=1.0)
+    ax.set_title(f"Head {h} (KV group {h // 2})", fontsize=9)
+    ax.set_xticks(range(len(tok_labels)))
+    ax.set_xticklabels(tok_labels, rotation=60, ha="right", fontsize=7)
+    ax.set_yticks(range(len(tok_labels)))
+    ax.set_yticklabels(tok_labels if h == 0 else [], fontsize=7)
+    ax.set_xlabel("Key token", fontsize=8)
+axes[0].set_ylabel("Query token", fontsize=8)
+fig.colorbar(im, ax=axes, fraction=0.018, pad=0.02)
+fig.suptitle(f'Causal GQA weights on review: "{review_sample}"', fontsize=10)
+plt.show()
+```
+
+```text title="Output"
+MHA (32 KV)  | KV cache per request (8k ctx, fp16):  4096.0 MB
+GQA (8 KV)   | KV cache per request (8k ctx, fp16):  1024.0 MB
+MQA (1 KV)   | KV cache per request (8k ctx, fp16):   128.0 MB
+```
+
+<Figure src="generated/llms/50-tokenization-and-attention/index/fig-04.png" alt="Four side-by-side causal attention heatmaps for Heads 0 through 3 on the tokenized product review 'The sizing is so comfortable.': every upper-right triangle above the diagonal is pure white (zero weight), while each head distributes distinct blue attention weights across earlier tokens even when Heads 0 and 1 share one KV group and Heads 2 and 3 share the second." caption="Causal GQA attention heatmaps on a real review from data/reviews.csv. The crisp white upper triangle is the causal blinder; distinct Query projections let heads within the same KV group attend differently." />
+
+Look at Heads 0 and 1 versus Heads 2 and 3: even though Head 0 and Head 1 read from the exact same shared Key/Value head, their independent Query matrices (`w_q`) still produce different attention patterns—while cutting the 8k-context KV cache from 4,096 MB down to 1,024 MB (a 4$\times$ memory reduction)!
+
+**Common mistakes:**
+
+- Calling `.view(...)` directly after `.transpose(1, 2)` without `.contiguous()`, which raises a PyTorch `RuntimeError` because transposed tensors are non-contiguous in memory.
+- Using `torch.repeat` instead of `torch.repeat_interleave(group_size, dim=1)` when expanding KV heads, which interleaves groups in the wrong order.
+
+---
+
+### Example 6 — Quadratic $O(T^2 d)$ scaling and FlashAttention online-softmax tiling
+
+**Goal:** Measure how naive attention score-matrix memory scales quadratically with sequence length $T$, then implement block-tiled online softmax from scratch and prove it matches full $T \times T$ attention to $10^{-6}$.
+
+#### Step 1 — Verify $O(T^2)$ score-matrix memory growth
+
+Calculate the exact number of elements in the attention matrix $(H \times T \times T)$ as context length doubles from 256 to 4,096.
+
+```python
+for seq_len in [256, 512, 1024, 2048, 4096]:
+    # 8 heads, float32 (4 bytes per element) for one attention score matrix
+    mb = (8 * seq_len * seq_len * 4) / (1024**2)
+    flops_m = (4 * seq_len * seq_len * 512) / 1e6  # QK^T + AV for d_model=512
+    print(
+        f"T={seq_len:4d} | score matrix (8 heads, fp32)={mb:6.1f} MB | "
+        f"attn FLOPs={flops_m:7.1f} M"
+    )
+```
+
+```text title="Output"
+T= 256 | score matrix (8 heads, fp32)=   2.0 MB | attn FLOPs=  134.2 M
+T= 512 | score matrix (8 heads, fp32)=   8.0 MB | attn FLOPs=  536.9 M
+T=1024 | score matrix (8 heads, fp32)=  32.0 MB | attn FLOPs= 2147.5 M
+T=2048 | score matrix (8 heads, fp32)= 128.0 MB | attn FLOPs= 8589.9 M
+T=4096 | score matrix (8 heads, fp32)= 512.0 MB | attn FLOPs=34359.7 M
+```
+
+#### Step 2 — Implement block-tiled online softmax (FlashAttention intuition)
+
+Instead of forming the full $(T, T)$ score matrix in memory, slice `K` and `V` into blocks of size `block_size = 16` and update the running maximum `m`, running normalizer `l`, and running output `o` on the fly.
+
+```python
+def tiled_online_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, block_size: int = 16
+) -> torch.Tensor:
+    """Exact scaled dot-product attention computed in K/V tiles via online softmax."""
+    seq_len, d_k = q.shape
+    scale = 1.0 / math.sqrt(d_k)
+
+    out = torch.zeros_like(q)
+    m_run = torch.full((seq_len, 1), float("-inf"))
+    l_run = torch.zeros((seq_len, 1))
+
+    for start in range(0, seq_len, block_size):
+        k_blk = k[start : start + block_size]  # (B_k, d_k)
+        v_blk = v[start : start + block_size]  # (B_k, d_k)
+        s_blk = (q @ k_blk.T) * scale  # tiny (T, B_k) tile
+
+        m_blk = s_blk.max(dim=-1, keepdim=True).values
+        m_new = torch.maximum(m_run, m_blk)
+
+        # Rescale running sum & output to the new maximum
+        alpha = torch.exp(m_run - m_new)
+        p_blk = torch.exp(s_blk - m_new)
+        l_new = alpha * l_run + p_blk.sum(dim=-1, keepdim=True)
+
+        out = (alpha * l_run * out + p_blk @ v_blk) / l_new
+        m_run = m_new
+        l_run = l_new
+
+    return out
+
+
+torch.manual_seed(42)
+T_demo, d_demo = 64, 32
+Q_demo = torch.randn(T_demo, d_demo)
+K_demo = torch.randn(T_demo, d_demo)
+V_demo = torch.randn(T_demo, d_demo)
+
+ref_out, _ = scaled_dot_product_attention(Q_demo, K_demo, V_demo, causal=False)
+tiled_out = tiled_online_attention(Q_demo, K_demo, V_demo, block_size=16)
+max_err = float((ref_out - tiled_out).abs().max())
+print(f"max |standard - tiled_online_attention| = {max_err:.2e}")
+```
+
+```text title="Output"
+max |standard - tiled_online_attention| = 2.38e-07
+```
+
+Look at that error: on the order of $10^{-7}$ (pure float32 rounding noise), yet the inner loop *never* allocated a $64 \times 64$ matrix—only $64 \times 16$ tiles! On a real GPU, tiling both $Q$ and $K/V$ into SRAM blocks keeps intermediate scores entirely on-chip and unlocks long-context LLMs.
+
+**Common mistakes:**
+
+- Forgetting to rescale the running output `out` by `alpha * l_run / l_new` when a new block raises the running maximum `m_new`.
+- Confusing FlashAttention with sparse or approximate attention: FlashAttention is **100% mathematically exact** (up to floating-point order of operations).
+
+---
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Skipping Unicode NFC normalization before BPE | Identical-looking names (`José` NFC vs. NFD) split into different token IDs and hurt retrieval or deduplication | Normalize input text with `unicodedata.normalize("NFC", text)` before tokenizing |
+| Applying BPE merges in arbitrary order during `encode()` | Encoded token sequences differ from training merges and yield worse compression | Always apply the merge pair with the lowest merge rank/ID first |
+| Omitting the $1/\sqrt{d_k}$ scaling factor | Softmax weights collapse toward one-hot spikes as $d_k$ grows and gradients vanish | Divide $Q K^\top$ by `math.sqrt(d_k)` before masking and softmax |
+| Masking future or padding positions *after* softmax | Attention weight rows no longer sum to 1, shrinking output magnitudes and leaking information | Set blocked cells to `float("-inf")` **before** `F.softmax(..., dim=-1)` |
+| Applying RoPE to `V` in addition to `Q` and `K` | Value representations rotate spuriously by position, degrading training stability | Apply RoPE strictly to `Q` and `K`; keep `V` unrotated |
+| Calling `.view()` right after `.transpose(1, 2)` when merging heads | `RuntimeError: view size is not compatible with input tensor's size and stride` | Call `.transpose(1, 2).contiguous().view(B, T, -1)` |
+| Using `repeat` instead of `repeat_interleave` in GQA | Query heads attach to misaligned KV heads (`[0,1,0,1]` instead of `[0,0,1,1]`) | Use `k.repeat_interleave(n_heads // n_kv_heads, dim=1)` |
+
+## Where this is used beyond data science
+
+- **Code editors and compilers:** Byte-level BPE tokenizers handle arbitrary UTF-8 identifiers, indentation, and punctuation without `<UNK>` tokens, powering code completion models and log compressors.
+- **API billing and rate-limiting gateways:** LLM gateways run fast tokenizers before calling a model to enforce context limits, estimate latency, and meter cost per million tokens.
+- **Multimodal and audio streaming:** Rotary embeddings (including 2-D RoPE for image patches) and GQA KV caches power real-time speech assistants, video models, and vision-language systems.
+- **Database and search indexing:** Subword tokenization and attention-based cross-encoders rerank support tickets, legal documents, and catalog search queries far beyond classical TF-IDF.
+
+## Summary
+
+- **Byte-level BPE** starts from 256 UTF-8 bytes so nothing is ever `<UNK>`, then greedily stamps the most frequent adjacent pairs into a subword vocabulary; pre-tokenization and special tokens keep boundaries clean.
+- **Fertility** (tokens/word) and **compression ratio** (bytes/token) quantify tokenizer efficiency; Unicode NFD/NFC drift, typos, and inconsistent number splits explain many real-world LLM quirks.
+- **Token embeddings** map integer IDs into continuous space, **weight tying** reuses that table for the output head, and **RoPE** rotates 2-D coordinate pairs of $Q$ and $K$ so dot products depend strictly on relative token distance $n - m$.
+- **Scaled dot-product attention** divides $QK^\top$ by $\sqrt{d_k}$ to preserve unit score variance, applies $-\infty$ causal and padding masks *before* softmax, and mixes Values without leaking future or padded content.
+- **MHA** runs parallel attention heads across split subspaces; **GQA** shares KV heads across groups of Query heads to slash KV-cache memory; **FlashAttention** computes exact attention in tiles via online softmax without materializing the $O(T^2)$ matrix in HBM.
+
+## Self-check questions
+
+**Q1.** Why does byte-level BPE start with a base vocabulary of 256 single bytes instead of starting with whole whitespace words?
+
+<details>
+<summary>Answer</summary>
+
+Every valid UTF-8 string—including typos, emojis, rare product codes, and any human language—can be represented as a sequence of bytes `0..255`, so a byte-level BPE tokenizer never produces an unknown `<UNK>` token while keeping the base vocabulary tiny.
+
+</details>
+
+**Q2.** During BPE encoding of new text, two mergeable pairs appear in the same word: one learned at step 12 and one learned at step 180. Which one must you merge first, and why?
+
+<details>
+<summary>Answer</summary>
+
+Merge the step-12 pair first (lowest merge ID). Training built later merges on top of earlier ones, so replaying merges in training priority order preserves the exact subword segmentation the model was trained on.
+
+</details>
+
+**Q3.** How does WordPiece's merge rule differ from BPE, and how does Unigram differ from both?
+
+<details>
+<summary>Answer</summary>
+
+BPE merges the pair with the highest raw count, whereas WordPiece merges the pair with the highest likelihood ratio $\operatorname{count}(a, b) / (\operatorname{count}(a)\operatorname{count}(b))$. Unigram works in the opposite direction—top-down—starting from a large candidate vocabulary and pruning pieces that cause the smallest drop in corpus log-likelihood.
+
+</details>
+
+**Q4.** What does weight tying share, and why does it help small and medium language models?
+
+<details>
+<summary>Answer</summary>
+
+Weight tying shares the same $(V, d_{\text{model}})$ matrix between the input token embedding layer and the final output projection (`lm_head`). It cuts millions of parameters and encourages input and output token representations to live in the same semantic geometry.
+
+</details>
+
+**Q5.** Why is pure self-attention without positional encodings unable to distinguish `"not bad"` from `"bad not"`?
+
+<details>
+<summary>Answer</summary>
+
+Attention computes dot products across all pairs of tokens without referencing their indices, so permuting the input rows simply permutes the output rows identically (permutation equivariance). Positional encodings break this symmetry.
+
+</details>
+
+**Q6.** What geometric property makes RoPE's dot product depend only on relative distance $n - m$?
+
+<details>
+<summary>Answer</summary>
+
+Each 2-D rotation matrix $R(m\theta)$ is orthogonal and satisfies $R(m\theta)^\top R(n\theta) = R((n-m)\theta)$, so $(R_m \mathbf{q})^\top (R_n \mathbf{k}) = \mathbf{q}^\top R_{n-m} \mathbf{k}$, canceling absolute positions $m$ and $n$.
+
+</details>
+
+**Q7.** If entries of $\mathbf{q}$ and $\mathbf{k}$ are i.i.d. with mean 0 and variance 1, what is the variance of $\mathbf{q} \cdot \mathbf{k}$, and what happens to softmax if you omit dividing by $\sqrt{d_k}$?
+
+<details>
+<summary>Answer</summary>
+
+The variance of $\mathbf{q} \cdot \mathbf{k}$ is $d_k$. Without dividing by $\sqrt{d_k}$, large $d_k$ produces huge score magnitudes that push softmax into extreme one-hot saturation where gradients vanish.
+
+</details>
+
+**Q8.** Why must causal and padding masks add $-\infty$ *before* softmax rather than multiplying weights by `0` *after* softmax?
+
+<details>
+<summary>Answer</summary>
+
+Setting scores to $-\infty$ before softmax makes $e^{-\infty} = 0$ and automatically renormalizes the remaining allowed positions so every row still sums to 1. Zeroing after softmax breaks normalization and shrinks the resulting Value sum.
+
+</details>
+
+**Q9.** An LLM has 32 Query heads. How much smaller is its KV cache if it uses GQA with 8 KV heads instead of full MHA? What if it uses MQA?
+
+<details>
+<summary>Answer</summary>
+
+GQA with 8 KV heads shrinks the KV cache by a factor of $32 / 8 = 4\times$ (75% memory saved). MQA (1 KV head) shrinks the KV cache by $32\times$.
+
+</details>
+
+**Q10.** Does FlashAttention approximate attention to achieve $O(T)$ memory?
+
+<details>
+<summary>Answer</summary>
+
+No—FlashAttention computes the exact same mathematical output as standard scaled dot-product attention by tiling $Q$, $K$, and $V$ into fast on-chip SRAM and tracking running softmax statistics (`m` and `l`) block by block without ever writing the $T \times T$ score matrix to HBM.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m50" />
+
+## Next steps
+
+- Practice implementing BPE edge cases, RoPE checks, masks, MHA, GQA, and tiling in [Module 50 — Exercises](/llms/50-tokenization-and-attention/exercises/).
+- Build a verified end-to-end BPE + RoPE + GQA attention library on `data/reviews.csv` in [Module 50 — Mini-project](/llms/50-tokenization-and-attention/project/).
+- Bookmark the formulas, tensor shapes, and idioms in [Module 50 — Cheat sheet](/llms/50-tokenization-and-attention/cheatsheet/).
+- Put these blocks inside a full Transformer decoder and train your own language model in [51. Building and training a GPT model](/llms/51-building-and-training-gpt/).
