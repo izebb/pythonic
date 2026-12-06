@@ -166,7 +166,7 @@ export default defineConfig({
 	},
 	integrations: [
 		starlight({
-			title: 'The Ultimate Python for Data Science & ML Guide',
+			title: 'Pythonic',
 			description:
 				'A hands-on course from Python basics to data analysis and machine learning, with runnable examples, exercises, projects and cheat sheets.',
 			customCss: ['katex/dist/katex.min.css', './src/styles/custom.css'],
