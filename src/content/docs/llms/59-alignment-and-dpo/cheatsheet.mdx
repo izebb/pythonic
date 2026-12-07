@@ -1,0 +1,218 @@
+---
+title: "59. Alignment, reward modeling and DPO — Cheat sheet"
+description: Quick reference for Bradley-Terry reward modeling, KL-regularized RLHF, response-masked sequence log-probabilities, DPO, IPO, SimPO, verifiable-reward GRPO, and Hugging Face TRL trainers.
+sidebar:
+  order: 4
+---
+
+The essentials of [module 59](/llms/59-alignment-and-dpo/) on one page: every preference-alignment formula, masking convention, PyTorch loss implementation, and `trl` production mapping.
+
+## Quick lookup
+
+| I want to… | Use… | Formula / Note |
+|---|---|---|
+| model pairwise win probability | `torch.sigmoid(r_w - r_l)` | Bradley–Terry $P(y_w \succ y_l \mid x)$ |
+| train a scalar reward model | `-F.logsigmoid(r_w - r_l).mean()` | shift-invariant per prompt |
+| prevent proxy reward hacking | maximize $\mathbb{E}[r] - \beta D_{\text{KL}}(\pi_\theta \parallel \pi_{\text{ref}})$ | $\beta \gt 0$ is the elastic KL tether |
+| compute closed-form KL-optimal policy | `F.softmax(ref_logp + reward / beta, dim=-1)` | $\pi^*(y \mid x) \propto \pi_{\text{ref}}\exp(r / \beta)$ |
+| mask prompt & padding tokens | `resp_mask[t] = 1.0` iff `(t + 1) >= prompt_len` | aligns with shifted targets `ids[:, 1:]` |
+| sum response token log-probs | `(F.log_softmax(logits, -1).gather(-1, y.unsqueeze(-1)).squeeze(-1) * mask).sum(-1)` | returns shape `(B,)` sequence log-probs |
+| compute DPO implicit reward | `r_hat = beta * (pi_lp - ref_lp)` | turns policy into reward compass |
+| compute exact DPO loss | `-F.logsigmoid(r_w - r_l).mean()` | $Z(x)$ cancels identically |
+| sanity-check DPO at step 0 | assert `abs(loss0 - math.log(2)) < 1e-5` | holds whenever $\pi_\theta = \pi_{\text{ref}}$ |
+| curb DPO margin overfitting (IPO) | `((log_ratio_diff - 1.0 / (2.0 * beta)) ** 2).mean()` | finite target log-ratio margin |
+| align without a reference model (SimPO) | `-F.logsigmoid(beta * (pi_w/len_w - pi_l/len_l) - gamma).mean()` | length-normalized; typical $\beta \approx 2.0$ |
+| prevent chosen log-prob collapse | `loss_dpo + alpha * nll_chosen` | DPO + NLL anchor (`alpha ≈ 0.1`) |
+| compute GRPO group advantages | `(r - r.mean(1, keepdim=True)) / (r.std(1, unbiased=False, keepdim=True) + 1e-6)` | zero out groups with `std <= 1e-6` |
+| compute GRPO clipped surrogate + KL | `-torch.min(rho * A, rho.clamp(1-e, 1+e) * A).mean() + beta * kl` | critic-free online RL for verifiable tasks |
+| run LoRA-DPO in TRL without 2× VRAM | `DPOTrainer(model=peft_model, ref_model=None, ...)` | disables LoRA adapter to compute $\pi_{\text{ref}}$ |
+
+## Bradley–Terry reward loss and shift invariance
+
+```python
+import math
+
+import torch
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+# Pairwise reward scores for 4 prompts: chosen r_w vs rejected r_l
+r_w = torch.tensor([1.8, 0.9, 2.4, 0.2])
+r_l = torch.tensor([-0.4, 0.1, 0.6, 0.5])
+
+# Bradley-Terry win probability and NLL loss
+win_prob = torch.sigmoid(r_w - r_l)
+bt_loss = -F.logsigmoid(r_w - r_l).mean()
+
+# Adding any prompt-specific offset c(x) leaves BT loss unchanged
+offset = torch.tensor([10.0, -5.0, 42.0, 3.0])
+bt_shifted = -F.logsigmoid((r_w + offset) - (r_l + offset)).mean()
+
+print(f"win_probs={[round(v, 3) for v in win_prob.tolist()]}")
+print(f"bt_loss={bt_loss.item():.6f}, shifted={bt_shifted.item():.6f}")
+```
+
+```text title="Output"
+win_probs=[0.9, 0.69, 0.858, 0.426]
+bt_loss=0.370879, shifted=0.370879
+```
+
+## Response-masked sequence log-probs and DPO loss
+
+```python
+def response_logprobs(
+    logits: torch.Tensor, ids: torch.Tensor, resp_mask: torch.Tensor
+) -> torch.Tensor:
+    """Sum token log-probs over response positions only (aligned to ids[:, 1:])."""
+    log_p = F.log_softmax(logits, dim=-1)
+    tok_lp = log_p.gather(-1, ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+    return (tok_lp * resp_mask).sum(dim=-1)
+
+
+def dpo_loss(
+    pi_w: torch.Tensor,
+    pi_l: torch.Tensor,
+    ref_w: torch.Tensor,
+    ref_l: torch.Tensor,
+    beta: float = 0.1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    margin = beta * ((pi_w - ref_w) - (pi_l - ref_l))
+    return -F.logsigmoid(margin).mean(), margin
+
+
+# Step-0 sanity check: pi == ref -> exact ln(2) = 0.693147
+ref_logits = torch.randn(2, 5, 12)
+ids = torch.randint(0, 12, (2, 6))
+mask = torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0], [0.0, 1.0, 1.0, 1.0, 0.0]])
+
+lp_ref = response_logprobs(ref_logits, ids, mask)
+loss0, margin0 = dpo_loss(lp_ref, lp_ref, lp_ref, lp_ref, beta=0.1)
+print(
+    f"step0_loss={loss0.item():.6f} (ln 2={math.log(2):.6f}), "
+    f"margin0={margin0.mean().item():.4f}"
+)
+```
+
+```text title="Output"
+step0_loss=0.693147 (ln 2=0.693147), margin0=0.0000
+```
+
+## IPO, SimPO and DPO + NLL anchor
+
+```python
+def ipo_loss(
+    pi_w: torch.Tensor,
+    pi_l: torch.Tensor,
+    ref_w: torch.Tensor,
+    ref_l: torch.Tensor,
+    beta: float = 0.1,
+) -> torch.Tensor:
+    diff = (pi_w - ref_w) - (pi_l - ref_l)
+    return ((diff - 1.0 / (2.0 * beta)) ** 2).mean()
+
+
+def simpo_loss(
+    pi_w: torch.Tensor,
+    pi_l: torch.Tensor,
+    len_w: torch.Tensor,
+    len_l: torch.Tensor,
+    beta: float = 2.0,
+    gamma: float = 0.5,
+) -> torch.Tensor:
+    avg_w = pi_w / len_w.clamp(min=1.0)
+    avg_l = pi_l / len_l.clamp(min=1.0)
+    return -F.logsigmoid(beta * (avg_w - avg_l) - gamma).mean()
+
+
+pi_w = torch.tensor([-8.0, -10.0])
+pi_l = torch.tensor([-18.0, -22.0])
+ref_w = torch.tensor([-7.5, -9.0])
+ref_l = torch.tensor([-12.0, -15.0])
+len_w = torch.tensor([10.0, 12.0])
+len_l = torch.tensor([14.0, 16.0])
+
+l_dpo, _ = dpo_loss(pi_w, pi_l, ref_w, ref_l, beta=0.1)
+l_ipo = ipo_loss(pi_w, pi_l, ref_w, ref_l, beta=0.1)
+l_simpo = simpo_loss(pi_w, pi_l, len_w, len_l, beta=2.0, gamma=0.5)
+l_dpo_nll = l_dpo + 0.1 * (-pi_w / len_w).mean()  # NLL anchor on chosen
+print(
+    f"DPO={l_dpo.item():.4f}, IPO={l_ipo.item():.4f}, "
+    f"SimPO={l_simpo.item():.4f}, DPO+NLL={l_dpo_nll.item():.4f}"
+)
+```
+
+```text title="Output"
+DPO=0.4465, IPO=0.6250, SimPO=0.4642, DPO+NLL=0.5282
+```
+
+## GRPO group-relative advantages and clipped loss
+
+```python
+def grpo_advantages(rewards: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Group z-score advantage (N, G); unanimous groups get exact 0 advantage."""
+    mean_r = rewards.mean(dim=1, keepdim=True)
+    std_r = rewards.std(dim=1, unbiased=False, keepdim=True)
+    return torch.where(
+        std_r > eps, (rewards - mean_r) / (std_r + eps), torch.zeros_like(rewards)
+    )
+
+
+def grpo_surrogate_loss(
+    cur_lp: torch.Tensor,
+    old_lp: torch.Tensor,
+    adv: torch.Tensor,
+    kl_nats: torch.Tensor,
+    eps_clip: float = 0.2,
+    beta_kl: float = 0.04,
+) -> torch.Tensor:
+    ratio = torch.exp(cur_lp - old_lp)
+    clipped = torch.clamp(ratio, 1.0 - eps_clip, 1.0 + eps_clip)
+    return -torch.min(ratio * adv, clipped * adv).mean() + beta_kl * kl_nats
+
+
+rewards = torch.tensor([[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]])
+adv = grpo_advantages(rewards)
+print("group 0 advantages:", [round(v, 3) for v in adv[0].tolist()])
+print("group 1 advantages (unanimous):", [round(v, 3) for v in adv[1].tolist()])
+```
+
+```text title="Output"
+group 0 advantages: [1.0, 1.0, -1.0, -1.0]
+group 1 advantages (unanimous): [0.0, 0.0, 0.0, 0.0]
+```
+
+## Production Hugging Face TRL quick reference
+
+```python norun title="TRL alignment trainers"
+from trl import DPOConfig, DPOTrainer, GRPOConfig, GRPOTrainer, RewardConfig, RewardTrainer
+
+# RewardTrainer: Bradley-Terry loss on {"chosen", "rejected"}
+rm_trainer = RewardTrainer(model=rm, args=RewardConfig(output_dir="rm"), train_dataset=ds)
+
+# DPOTrainer: loss_type in {"sigmoid" (DPO), "ipo", "kto_pair"}; ref_model=None reuses PEFT base
+dpo_trainer = DPOTrainer(
+    model=peft_pol,
+    ref_model=None,
+    args=DPOConfig(output_dir="dpo", beta=0.1, loss_type="sigmoid"),
+    train_dataset=ds,
+)
+
+# GRPOTrainer: verifiable reward_funcs list, num_generations=G, no critic network
+grpo_trainer = GRPOTrainer(
+    model=pol,
+    reward_funcs=[exact_math_fn, format_check_fn],
+    args=GRPOConfig(output_dir="grpo", num_generations=8, beta=0.04),
+    train_dataset=prompts_ds,
+)
+```
+
+## Gotchas
+
+- **Step-0 DPO loss $\ne \ln 2$:** Almost always caused by dropout left enabled on `ref_model` (forgot `.eval()`), non-zero LoRA `lora_b` init, or mismatched masks between policy and reference.
+- **Off-by-one response masks:** Causal next-token targets are `ids[:, 1:]`, so the first response token sits at index `prompt_len - 1` of the target tensor (`(t + 1) >= prompt_len`), not `prompt_len`.
+- **Both log-probs collapsing in DPO:** Accuracy and margin can hit `100%` while `log π_θ(y_w)` plunges; track `lp_w` every checkpoint, raise $\beta$, use IPO/SimPO, or add an NLL anchor (`alpha * nll_w`).
+- **Length bias without $\pi_{\text{ref}}$:** Raw summed log-probs penalize every extra token; reference-free methods like SimPO *must* divide by response length `resp_mask.sum(-1)` and use larger $\beta$ (~`2.0`).
+- **NaN gradients in GRPO:** Unanimous groups (all $G$ rollouts correct or all wrong) have $\sigma_G = 0$; guard with `torch.where(std > 1e-6, ...)` so unanimous groups emit exact `0.0` advantage.
+- **Wrong KL direction:** Alignment minimizes reverse KL $D_{\text{KL}}(\pi_\theta \parallel \pi_{\text{ref}}) = \sum_y \pi_\theta(y)\log\frac{\pi_\theta(y)}{\pi_{\text{ref}}(y)}$ (weighted by $\pi_\theta$, not $\pi_{\text{ref}}$).

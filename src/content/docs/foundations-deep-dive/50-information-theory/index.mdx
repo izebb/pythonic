@@ -1,0 +1,1171 @@
+---
+title: "50. Information theory for machine learning"
+description: Master surprise, Shannon entropy, cross-entropy, perplexity, KL and Jensen–Shannon divergence, PSI drift monitoring, mutual information, maximum entropy, and ELBO intuition on real data.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+In [module 49](/foundations-deep-dive/49-probability-and-bayesian-statistics/) you learned how probability distributions describe uncertainty and how Bayes' rule updates beliefs as data arrives. Now ask a deeper question: *how much* uncertainty sits inside a distribution, *how painful* is it to predict with the wrong distribution, and *how much* does one feature actually tell you about a target? **Information theory** answers all three with a single mathematical currency—bits and nats—that turns out to be the exact backbone of classification log-loss, decision-tree splits, production drift monitors, variational autoencoders, and large language model perplexity and alignment in Part 7.
+
+## What you will learn
+
+- Quantify uncertainty with self-information (surprise) and **Shannon entropy** in bits and nats, and interpret the binary entropy curve.
+- Connect **cross-entropy** directly to classification log-loss and interpret **perplexity** as an effective branching factor.
+- Measure distribution mismatch with **KL divergence**, explain why forward and reverse KL behave differently, and stabilize zero-probability bins.
+- Monitor real feature and sensor drift with symmetric **Jensen–Shannon divergence (JSD)** and **Population Stability Index (PSI)**.
+- Detect nonlinear dependencies and rank features with **conditional entropy**, **information gain**, and **mutual information** even when Pearson correlation is near zero.
+- Apply **Maximum Entropy (MaxEnt)** and **ELBO** intuition to see why Gaussian, logistic, and softmax models emerge naturally and how KL penalties anchor generative models and LLMs.
+
+## Prerequisites
+
+- Probability distributions, expectation, and Bayesian updating: [49. Probability distributions and Bayesian statistics](/foundations-deep-dive/49-probability-and-bayesian-statistics/).
+- Logistic regression, log-loss, and tree-based models: [36. Classification](/machine-learning/36-classification/) and [38. Ensembles](/machine-learning/38-ensembles/).
+- Descriptive statistics and correlation: [29. Statistics and probability](/data-analysis/29-statistics-and-probability/).
+- The course datasets `data/customers.csv`, `data/sensors.csv`, `data/reviews.csv`, and `data/houses.csv`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one setup block for the lesson page. It configures compact printing and loads the four course tables used across the concepts and worked examples.
+
+```python
+from collections import Counter
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.spatial.distance import jensenshannon
+from scipy.stats import entropy, norm
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.feature_selection import mutual_info_classif, mutual_info_regression
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+np.set_printoptions(precision=4, suppress=True)
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 4)
+
+customers = pd.read_csv("data/customers.csv")
+sensors = pd.read_csv("data/sensors.csv")
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+houses = pd.read_csv("data/houses.csv")
+```
+
+### Self-information (surprise) and Shannon entropy
+
+Imagine two newspaper headlines on a July morning: *"Sun rises in the east"* versus *"Snowstorm shuts down downtown Miami."* Which headline carries more information? Obviously the second—because an event that happens with probability $1$ tells you nothing you did not already know, whereas a rare event forces a big update to your mental model.
+
+Now imagine two *independent* rare events happen on the same day—a power outage ($p = 1/8$) and a missed delivery ($q = 1/4$). Their joint probability multiplies ($p \cdot q = 1/32$), yet your total surprise should *add*. What mathematical function turns multiplication into addition, equals $0$ at $p = 1$, and grows as $p \to 0$? The negative logarithm.
+
+<Aside type="tip" title="Pause and predict">
+Suppose a sensor fails only 1% of the time ($p = 0.01$), while customer churn happens about 19.3% of the time ($p = 0.1926$). Before running any code, which single event carries more bits of surprise when it occurs? And if you had to guess whether a random customer churned by asking yes/no questions, would you need more or fewer questions on average than guessing a fair coin flip?
+</Aside>
+
+**Self-information** (also called **surprise**) measures how loud an outcome $x$ with probability $p(x)$ is:
+
+$$
+I(x) = -\log_b p(x)
+$$
+
+- When the base is $b = 2$, the unit is **bits**: cutting the remaining possibilities in half costs $1$ bit ($-\log_2(1/2) = 1$).
+- When the base is $b = e$ (natural log $\ln$), the unit is **nats**, which makes calculus derivatives clean in PyTorch and scikit-learn. Convert anytime with $\text{bits} = \text{nats} / \ln(2)$ ($\approx 1.4427 \times \text{nats}$).
+
+Now take the average surprise across every outcome in a discrete distribution $P$. Think of **Shannon entropy** $H(P)$ as the *minimum average number of yes/no questions* needed to identify a draw from $P$ in an optimal game of 20 Questions:
+
+$$
+H(P) = \mathbb{E}_{x \sim P}\!\left[-\log_b p(x)\right] = -\sum_{x} p(x)\log_b p(x)
+$$
+
+with the convention $0 \log 0 = 0$ (impossible events contribute zero average surprise).
+
+Three landmark properties govern entropy on $K$ discrete outcomes:
+
+1. **Non-negative:** $H(P) \ge 0$, with $H(P) = 0$ only when one outcome has probability $1$ (no uncertainty at all).
+2. **Maximized by the uniform distribution:** $H(P) \le \log_b K$, reached when every outcome is equally likely ($p(x) = 1/K$). A fair die ($\log_2 6 \approx 2.585$ bits) is strictly harder to predict than a loaded die.
+3. **Binary entropy curve:** For a Bernoulli variable with probability $p$, $H(p) = -p\log_2 p - (1 - p)\log_2(1 - p)$ is a symmetric arch peaking at $H(0.5) = 1$ bit and dropping to $0$ at $p = 0$ and $p = 1$.
+
+```python
+p_grid = np.linspace(1e-4, 1 - 1e-4, 400)
+surprise_bits = -np.log2(p_grid)
+binary_h = -(p_grid * np.log2(p_grid) + (1 - p_grid) * np.log2(1 - p_grid))
+
+p_churn = float(customers["churned"].mean())
+h_churn = float(-(p_churn * np.log2(p_churn) + (1 - p_churn) * np.log2(1 - p_churn)))
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.6))
+
+axes[0].plot(p_grid, surprise_bits, color="tab:blue", lw=2)
+axes[0].scatter(
+    [0.01, p_churn, 0.5],
+    [-np.log2(0.01), -np.log2(p_churn), -np.log2(0.5)],
+    color="tab:red",
+    zorder=5,
+)
+axes[0].annotate(
+    "Rare failure\n(p=0.01, 6.64 bits)",
+    xy=(0.01, 6.64),
+    xytext=(0.14, 7.6),
+    arrowprops={"arrowstyle": "->", "color": "gray"},
+    fontsize=8,
+)
+axes[0].annotate("Churn\n(p=0.193, 2.38 bits)", xy=(p_churn, -np.log2(p_churn)),
+                 xytext=(0.32, 4.4), arrowprops={"arrowstyle": "->", "color": "gray"},
+                 fontsize=8)
+axes[0].set_title("Self-information (surprise)")
+axes[0].set_xlabel("Event probability p")
+axes[0].set_ylabel("Surprise -log2(p) [bits]")
+axes[0].set_ylim(0, 10)
+axes[0].grid(alpha=0.25)
+
+axes[1].plot(p_grid, binary_h, color="tab:green", lw=2)
+axes[1].scatter([p_churn, 0.5], [h_churn, 1.0], color="tab:red", zorder=5)
+axes[1].annotate(f"customers.csv churn\n(p={p_churn:.3f}, H={h_churn:.3f} bits)",
+                 xy=(p_churn, h_churn), xytext=(0.05, 0.35),
+                 arrowprops={"arrowstyle": "->", "color": "gray"}, fontsize=8)
+axes[1].annotate("Fair coin max\n(p=0.5, H=1.000 bit)", xy=(0.5, 1.0),
+                 xytext=(0.56, 0.78), arrowprops={"arrowstyle": "->", "color": "gray"},
+                 fontsize=8)
+axes[1].set_title("Binary entropy H(p)")
+axes[1].set_xlabel("Probability p of class 1")
+axes[1].set_ylabel("Entropy H(p) [bits]")
+axes[1].set_ylim(0, 1.12)
+axes[1].grid(alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/50-information-theory/index/fig-01.png" alt="Two-panel plot: on the left, self-information decreases steeply from 10 bits near p=0 to 0 bits at p=1, with markers at p=0.01 (6.64 bits), p=0.193 (2.38 bits), and p=0.5 (1 bit); on the right, the symmetric binary entropy arch peaks at 1.0 bit at p=0.5 and marks customers.csv churn at p=0.193 with H=0.707 bits." caption="Self-information spikes for rare outcomes, while binary entropy peaks when both classes are equally likely." />
+
+Notice why imbalanced datasets like `customers.csv` ($p = 0.1926$) have lower entropy ($0.707$ bits) than a 50/50 split ($1.000$ bit): most customers stay, so you are less uncertain before seeing any features.
+
+### Cross-entropy, log-loss and perplexity
+
+Entropy assumes you know the *true* distribution $P$ when designing your yes/no questions (or binary compression code). What happens in machine learning, where you do not know $P$ and instead use a model's predicted probabilities $Q$?
+
+Picture packing your suitcase for a week-long trip using *someone else's* weather forecast $Q$, while nature actually plays out according to the real climate $P$. If $Q$ says "always sunny" when $P$ brings rain half the time, you pay a steep penalty every rainy morning.
+
+<Aside type="tip" title="Pause and predict">
+Suppose the true class is $y = 1$, and Model A predicts $q(1) = 0.90$ while Model B predicts $q(1) = 0.01$. Both models got something wrong (neither said $1.00$), yet one is drastically worse. Roughly how many times larger is Model B's cross-entropy penalty than Model A's?
+</Aside>
+
+**Cross-entropy** $H(P, Q)$ is the average coding length (or surprise) when true events come from $P$, but you score them using the model's distribution $Q$:
+
+$$
+H(P, Q) = \mathbb{E}_{x \sim P}\!\left[-\log_b q(x)\right] = -\sum_{x} p(x)\log_b q(x)
+$$
+
+Now plug in a single labeled training example whose true distribution $P$ is a one-hot vector ($p(y) = 1$ for the observed label $y$, and $0$ for all other classes). The sum collapses to a single term: $-\log q(y)$! Averaged across a dataset of $N$ examples in nats, that is **literally classification log-loss** (`sklearn.metrics.log_loss` and `torch.nn.CrossEntropyLoss`):
+
+$$
+\text{LogLoss}(y, \hat{p}) = -\frac{1}{N}\sum_{i=1}^{N}\left[y_i \ln \hat{p}_i + (1 - y_i)\ln(1 - \hat{p}_i)\right]
+$$
+
+Minimizing cross-entropy is mathematically identical to maximum likelihood estimation from [module 49](/foundations-deep-dive/49-probability-and-bayesian-statistics/)—and it explains why confident wrong predictions ($q = 0.01 \implies -\ln(0.01) = 4.61$ nats vs $-\ln(0.90) = 0.105$ nats, a 44× jump!) get hammered by log-loss.
+
+Bits and nats can still feel abstract when evaluating language models in Part 7. Exponentiating entropy or cross-entropy converts it back into a count of choices called **perplexity**:
+
+$$
+\text{PPL} = 2^{H_{\text{bits}}} = e^{H_{\text{nats}}}
+$$
+
+Perplexity is the model's **effective branching factor**: a language model with a cross-entropy of $3$ bits per token has $\text{PPL} = 2^3 = 8$, meaning predicting the next token feels just as uncertain as rolling a fair 8-sided die. A perfect oracle has $H = 0 \implies \text{PPL} = 1$; a model that guesses uniformly over a 50,000-token vocabulary has $\text{PPL} = 50{,}000$.
+
+The entire module connects into one tight family of quantities derived from surprise:
+
+```mermaid
+flowchart LR
+    S["Surprise<br/>-log p(x)"] --> H["Entropy H(P)<br/>Intrinsic uncertainty"]
+    S --> CE["Cross-Entropy H(P, Q)<br/>Log-loss &amp; coding length"]
+    H --> KL["KL Divergence<br/>D_KL(P || Q) = H(P, Q) - H(P)"]
+    CE --> KL
+    CE --> PPL["Perplexity<br/>2^H or e^H (LLMs)"]
+    KL --> JSD["JSD &amp; PSI<br/>Symmetric drift alerts"]
+    KL --> MI["Mutual Information<br/>D_KL(P_XY || P_X P_Y)"]
+    KL --> ELBO["ELBO &amp; DPO<br/>Generative &amp; LLM anchors"]
+```
+
+### KL divergence and its asymmetry
+
+If $H(P)$ is the shortest average message length using the true weather $P$, and $H(P, Q)$ is the length you actually pay using forecast $Q$, then their difference is the **wasted extra bits** caused by your model's mistake. That excess cost is the **Kullback–Leibler (KL) divergence** (also called relative entropy):
+
+$$
+D_{\text{KL}}(P \parallel Q) = H(P, Q) - H(P) = \sum_{x} p(x)\log_b \frac{p(x)}{q(x)}
+$$
+
+**Gibbs' inequality** guarantees two foundational facts:
+
+- $D_{\text{KL}}(P \parallel Q) \ge 0$ for every pair of distributions $P$ and $Q$.
+- $D_{\text{KL}}(P \parallel Q) = 0$ if and only if $P = Q$ everywhere.
+
+In supervised learning, $H(P)$ is a fixed constant of the data, so minimizing cross-entropy $H(P, Q)$ over model parameters $\theta$ is *identical* to minimizing $D_{\text{KL}}(P \parallel Q_\theta)$.
+
+Now comes the single most important quirk of KL divergence: **it is not symmetric**. In general, $D_{\text{KL}}(P \parallel Q) \ne D_{\text{KL}}(Q \parallel P)$, so KL is a *divergence*, not a true distance metric.
+
+<Aside type="tip" title="Pause and predict">
+Suppose true data $P$ has two sharp peaks (say, budget laptops around USD 400 and pro laptops around USD 1,400), and you force a single Gaussian $Q$ to approximate $P$. If you minimize $D_{\text{KL}}(P \parallel Q)$, where does $Q$ put its bell curve? What if you flip the arguments and minimize $D_{\text{KL}}(Q \parallel P)$ instead?
+</Aside>
+
+Look at the weighting factor outside the logarithm:
+
+- **Forward KL** $D_{\text{KL}}(P \parallel Q) = \mathbb{E}_{P}[\log(P/Q)]$ is **mean-seeking / mode-covering**. Anywhere $P(x) \gt 0$, having $Q(x) \approx 0$ explodes the penalty to $+\infty$. So $Q$ stretches wide to cover *all* modes of $P$, even if it has to put probability mass in the empty valley between them. Maximum likelihood estimation minimizes forward KL.
+- **Reverse KL** $D_{\text{KL}}(Q \parallel P) = \mathbb{E}_{Q}[\log(Q/P)]$ is **mode-seeking / zero-forcing**. Anywhere $P(x) \approx 0$, having $Q(x) \gt 0$ explodes the penalty. So $Q$ avoids the empty valley completely and locks tightly onto a single peak of $P$. Variational inference and RLHF/DPO alignment rely heavily on reverse KL so models avoid generating low-probability nonsense.
+
+Also notice the numerical trap hidden in $\log(p/q)$: if any bin has $p(x) \gt 0$ and $q(x) = 0$, KL divergence becomes `inf`. On empirical histograms, always add small **zero-bin smoothing** (such as Laplace/additive $\epsilon = 10^{-6}$) before normalizing.
+
+```python
+x_grid = np.linspace(-6, 6, 600)
+dx = x_grid[1] - x_grid[0]
+
+# Bimodal target P: equal mix of N(-2.2, 0.7^2) and N(+2.2, 0.7^2)
+p_dens = 0.5 * norm.pdf(x_grid, -2.2, 0.7) + 0.5 * norm.pdf(x_grid, 2.2, 0.7)
+p_prob = p_dens * dx
+p_prob /= p_prob.sum()
+
+# Forward KL minimizer matches mean and variance of P (mode-covering)
+mu_fwd = float(np.sum(x_grid * p_prob))
+sd_fwd = float(np.sqrt(np.sum(((x_grid - mu_fwd) ** 2) * p_prob)))
+q_fwd = norm.pdf(x_grid, mu_fwd, sd_fwd) * dx
+q_fwd /= q_fwd.sum()
+
+# Reverse KL minimizer locks onto one mode (mode-seeking)
+q_rev = norm.pdf(x_grid, 2.2, 0.7) * dx
+q_rev /= q_rev.sum()
+
+eps = 1e-12
+kl_fwd_of_fwd = float(entropy(p_prob + eps, q_fwd + eps, base=2))
+kl_rev_of_fwd = float(entropy(q_fwd + eps, p_prob + eps, base=2))
+kl_fwd_of_rev = float(entropy(p_prob + eps, q_rev + eps, base=2))
+kl_rev_of_rev = float(entropy(q_rev + eps, p_prob + eps, base=2))
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.6), sharey=True)
+
+axes[0].plot(x_grid, p_dens, color="black", lw=2, label="True bimodal P")
+axes[0].fill_between(
+    x_grid, q_fwd / dx, color="tab:blue", alpha=0.35, label="Forward KL Q"
+)
+axes[0].set_title(
+    f"Forward KL: mode-covering\n"
+    f"KL(P||Q)={kl_fwd_of_fwd:.2f}, KL(Q||P)={kl_rev_of_fwd:.2f} bits"
+)
+axes[0].set_xlabel("x")
+axes[0].set_ylabel("Density")
+axes[0].legend(fontsize=8)
+axes[0].grid(alpha=0.25)
+
+axes[1].plot(x_grid, p_dens, color="black", lw=2, label="True bimodal P")
+axes[1].fill_between(
+    x_grid, q_rev / dx, color="tab:orange", alpha=0.35, label="Reverse KL Q"
+)
+axes[1].set_title(
+    f"Reverse KL: mode-seeking\n"
+    f"KL(P||Q)={kl_fwd_of_rev:.2f}, KL(Q||P)={kl_rev_of_rev:.2f} bits"
+)
+axes[1].set_xlabel("x")
+axes[1].legend(fontsize=8)
+axes[1].grid(alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/50-information-theory/index/fig-02.png" alt="Two-panel density comparison of a bimodal target P with two peaks at -2.2 and +2.2: on the left, the forward-KL Gaussian stretches broadly across both peaks and covers the valley at 0; on the right, the reverse-KL Gaussian sits sharply on top of the right peak at +2.2 alone." caption="Forward KL covers all modes (even placing mass in the valley), whereas reverse KL locks tightly onto one mode to avoid low-probability regions of P." />
+
+### Jensen–Shannon divergence and PSI for drift monitoring
+
+When you monitor a production ML pipeline from week 1 ($P$) to week 2 ($Q$), KL divergence has two operational annoyances: it is asymmetric ($D_{\text{KL}}(P \parallel Q) \ne D_{\text{KL}}(Q \parallel P)$) and unbounded (a single empty bin blows it up to $\infty$).
+
+How do you build a fair, bounded, two-way bridge between $P$ and $Q$? Meet halfway! Define the midpoint mixture $M = \frac{1}{2}(P + Q)$ and average each distribution's KL divergence to that midpoint. That gives the **Jensen–Shannon divergence (JSD)**:
+
+$$
+\text{JSD}(P \parallel Q) = \frac{1}{2} D_{\text{KL}}(P \parallel M) + \frac{1}{2} D_{\text{KL}}(Q \parallel M), \qquad M = \frac{1}{2}(P + Q)
+$$
+
+Because $M$ is nonzero wherever either $P$ or $Q$ is nonzero, JSD never divides by zero, is strictly symmetric, and in base 2 is bounded in $[0, 1]$ ($0$ = identical distributions, $1$ = zero overlap). Its square root $\sqrt{\text{JSD}}$ is even a true metric (the **Jensen–Shannon distance**, which satisfies the triangle inequality).
+
+<Aside type="caution" title="SciPy gotcha: distance vs. divergence">
+`scipy.spatial.distance.jensenshannon(p, q, base=2)` returns the **Jensen–Shannon distance** $\sqrt{\text{JSD}}$, not $\text{JSD}$ itself! Square the returned number (`jensenshannon(p, q, base=2) ** 2`) whenever you want the divergence $\text{JSD}(P \parallel Q)$.
+</Aside>
+
+In credit risk and production MLOps, teams also track the **Population Stability Index (PSI)**—which is simply symmetrized KL divergence in nats (also called Jeffreys divergence):
+
+$$
+\text{PSI}(P, Q) = D_{\text{KL}}^{\text{nats}}(P \parallel Q) + D_{\text{KL}}^{\text{nats}}(Q \parallel P) = \sum_{k}(q_k - p_k)\ln\frac{q_k}{p_k}
+$$
+
+Industry monitoring rules of thumb for PSI:
+
+| PSI range | Operational status | Typical action |
+|---|---|---|
+| $\text{PSI} \lt 0.10$ | `OK` (negligible shift) | Keep serving; log metric |
+| $0.10 \le \text{PSI} \lt 0.25$ | `WATCH` (moderate shift) | Investigate feature pipeline and calibration |
+| $\text{PSI} \ge 0.25$ | `ALERT` (major drift) | Trigger recalibration, hardware check, or retraining |
+
+```mermaid
+flowchart LR
+    R["Reference window P<br/>(Week 1: May 1-7)"] --> B["Shared quantile bins<br/>+ epsilon smoothing"]
+    C["Current window Q<br/>(Week 2: May 8-14)"] --> B
+    B --> M["Compute JSD (base 2)<br/>and PSI (nats)"]
+    M --> D{"PSI threshold"}
+    D -->|"PSI < 0.10"| OK["OK: Stable"]
+    D -->|"0.10 <= PSI < 0.25"| W["WATCH: Investigate"]
+    D -->|"PSI >= 0.25"| A["ALERT: Drift / Wear"]
+```
+
+<Aside type="tip" title="Pause and predict">
+In `data/sensors.csv`, four factory sensors (`S1`–`S4`) log temperature, humidity, and vibration every 10 minutes across two weeks (May 1–7 vs. May 8–14). If one sensor suffers slow calibration drift in temperature and another suffers bearing wear in vibration, what should happen to their JSD and PSI compared to the healthy sensors?
+</Aside>
+
+Let's run JSD and PSI across all four sensors right now and visualize the drift.
+
+```python
+sensors_w = sensors.assign(
+    week=np.where(sensors["timestamp"] < "2024-05-08", "week1", "week2")
+)
+
+
+def binned_probs(
+    ref: np.ndarray, cur: np.ndarray, n_bins: int = 10, eps: float = 1e-6
+) -> tuple[np.ndarray, np.ndarray]:
+    edges = np.unique(np.quantile(ref, np.linspace(0.0, 1.0, n_bins + 1)))
+    edges[0] = -np.inf
+    edges[-1] = np.inf
+    p, _ = np.histogram(ref, bins=edges)
+    q, _ = np.histogram(cur, bins=edges)
+    p = (p + eps) / (p.sum() + eps * len(p))
+    q = (q + eps) / (q.sum() + eps * len(q))
+    return p, q
+
+
+sensor_ids = ["S1", "S2", "S3", "S4"]
+temp_jsd, vib_jsd, temp_psi, vib_psi = [], [], [], []
+for sid in sensor_ids:
+    sub = sensors_w[sensors_w["sensor_id"] == sid]
+    for col, j_list, p_list in [
+        ("temperature_c", temp_jsd, temp_psi),
+        ("vibration_mm_s", vib_jsd, vib_psi),
+    ]:
+        w1 = sub.loc[sub["week"] == "week1", col].dropna().to_numpy()
+        w2 = sub.loc[sub["week"] == "week2", col].dropna().to_numpy()
+        p, q = binned_probs(w1, w2)
+        j_list.append(float(jensenshannon(p, q, base=2) ** 2))
+        p_list.append(float(np.sum((q - p) * np.log(q / p))))
+
+fig, axes = plt.subplots(1, 3, figsize=(11.5, 3.4))
+
+s3 = sensors_w[sensors_w["sensor_id"] == "S3"]
+axes[0].hist(s3.loc[s3["week"] == "week1", "temperature_c"].dropna(), bins=24,
+             density=True, alpha=0.55, label="Week 1 (May 1-7)")
+axes[0].hist(s3.loc[s3["week"] == "week2", "temperature_c"].dropna(), bins=24,
+             density=True, alpha=0.55, label="Week 2 (May 8-14)")
+axes[0].set_title(f"S3 temperature drift\nJSD={temp_jsd[2]:.3f}, PSI={temp_psi[2]:.2f}")
+axes[0].set_xlabel("Temperature (C)")
+axes[0].set_ylabel("Density")
+axes[0].legend(fontsize=8)
+
+s4 = sensors_w[sensors_w["sensor_id"] == "S4"]
+axes[1].hist(s4.loc[s4["week"] == "week1", "vibration_mm_s"].dropna(), bins=24,
+             range=(1, 14), density=True, alpha=0.55, label="Week 1")
+axes[1].hist(s4.loc[s4["week"] == "week2", "vibration_mm_s"].dropna(), bins=24,
+             range=(1, 14), density=True, alpha=0.55, label="Week 2")
+axes[1].set_title(f"S4 vibration wear\nJSD={vib_jsd[3]:.3f}, PSI={vib_psi[3]:.2f}")
+axes[1].set_xlabel("Vibration (mm/s)")
+axes[1].legend(fontsize=8)
+
+x_pos = np.arange(len(sensor_ids))
+width = 0.36
+axes[2].bar(x_pos - width / 2, temp_jsd, width, label="Temperature JSD")
+axes[2].bar(x_pos + width / 2, vib_jsd, width, label="Vibration JSD")
+axes[2].set_xticks(x_pos)
+axes[2].set_xticklabels(sensor_ids)
+axes[2].set_title("JSD across all four sensors")
+axes[2].set_ylabel("JSD (bits, 0 to 1)")
+axes[2].legend(fontsize=8)
+axes[2].grid(axis="y", alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/50-information-theory/index/fig-03.png" alt="Three-panel sensor drift figure: left shows S3 temperature shifting noticeably right from week 1 to week 2 (JSD=0.275, PSI=3.42); middle shows S4 vibration developing a heavy upper tail in week 2 (JSD=0.135, PSI=0.81); right shows a grouped bar chart where S1 and S2 stay near zero while S3 temperature and S4 vibration spike." caption="JSD and PSI separate healthy sensors (S1, S2) from calibration drift on S3 and bearing wear on S4." />
+
+Healthy sensors (`S1`, `S2`) stay below $\text{JSD} \lt 0.01$ and $\text{PSI} \lt 0.05$, while `S3` temperature ($\text{JSD} = 0.275, \text{PSI} = 3.42$) and `S4` vibration ($\text{JSD} = 0.135, \text{PSI} = 0.81$) immediately light up `ALERT`—without needing any labeled failure targets.
+
+### Conditional entropy, mutual information and information gain
+
+So far we have measured the uncertainty of one variable or the gap between two distributions. Now ask the core feature-selection question in ML: *how much does knowing feature $X$ shrink my uncertainty about target $Y$?*
+
+<Aside type="tip" title="Pause and predict">
+Suppose young customers (ages 18–25) and older customers (ages 66–80) both churn at high rates (~30–36%), while middle-aged customers (ages 36–55) churn at only ~15%. What will the linear Pearson correlation $r(\text{age}, \text{churned})$ look like? Does that mean `age` has no information about churn?
+</Aside>
+
+First define **conditional entropy** $H(Y \mid X)$: the average remaining uncertainty about $Y$ *after* you observe $X$:
+
+$$
+H(Y \mid X) = \sum_{x} p(x)\,H(Y \mid X = x) = -\sum_{x, y} p(x, y)\log_b p(y \mid x)
+$$
+
+The uncertainty removed by learning $X$ is **mutual information** $I(X; Y)$:
+
+$$
+I(X; Y) = H(Y) - H(Y \mid X) = H(X) - H(X \mid Y) = D_{\text{KL}}\!\left(P_{X, Y} \parallel P_X P_Y\right)
+$$
+
+Look closely at that third form: mutual information is the KL divergence between the **true joint distribution** $P_{X, Y}$ and the **independent product** $P_X P_Y$. That gives it three superpowers over Pearson correlation:
+
+1. **Zero if and only if strictly independent:** $I(X; Y) = 0 \iff X \perp Y$. Pearson $r = 0$ only rules out a *linear* trend.
+2. **Catches arbitrary nonlinear shapes:** U-shapes, thresholds, clusters, and interactions all produce $P_{X, Y} \ne P_X P_Y$, so $I(X; Y) \gt 0$.
+3. **Drives decision trees:** When a decision tree splits a node on feature $X$, the reduction in node entropy $H(Y) - H(Y \mid X)$ is called **information gain**—it is literally the sample mutual information between the split and the target!
+
+For continuous features paired with a discrete target, scikit-learn's `mutual_info_classif` uses a $k$-nearest-neighbor estimator (Kraskov–Stögbauer–Grassberger) and returns **nats** (divide by $\ln 2$ to read in bits). Let's inspect `age` and the other numeric features in `data/customers.csv`.
+
+```python
+num_cols = [
+    "age",
+    "has_autopay",
+    "tenure_months",
+    "monthly_charges",
+    "total_charges",
+    "support_tickets",
+    "logins_last_30d",
+    "avg_session_minutes",
+]
+X_num = customers[num_cols].fillna(customers[num_cols].median())
+y_churn = customers["churned"].to_numpy()
+disc_mask = [col == "has_autopay" for col in num_cols]
+
+mi_bits = mutual_info_classif(
+    X_num, y_churn, discrete_features=disc_mask, random_state=42
+) / np.log(2)
+abs_r = np.array([abs(X_num[c].corr(customers["churned"])) for c in num_cols])
+
+age_bins = pd.cut(customers["age"], bins=[17, 25, 35, 45, 55, 65, 80])
+age_churn = customers.groupby(age_bins, observed=False)["churned"].mean()
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.6))
+
+axes[0].bar([str(b) for b in age_churn.index], age_churn.to_numpy(), color="tab:purple")
+axes[0].set_title("Churn rate by age bin (U-shape)\nPearson r = -0.039")
+axes[0].set_xlabel("Age bracket")
+axes[0].set_ylabel("Churn rate")
+axes[0].tick_params(axis="x", rotation=25)
+axes[0].grid(axis="y", alpha=0.25)
+
+offsets = {
+    "tenure_months": (-0.075, -0.004),
+    "total_charges": (0.007, 0.002),
+    "support_tickets": (0.007, 0.002),
+    "avg_session_minutes": (0.007, 0.003),
+    "age": (0.006, 0.002),
+    "logins_last_30d": (-0.008, 0.006),
+    "monthly_charges": (0.007, 0.002),
+    "has_autopay": (0.007, -0.002),
+}
+axes[1].scatter(abs_r, mi_bits, color="tab:blue", s=55)
+for col, r_val, m_val in zip(num_cols, abs_r, mi_bits, strict=True):
+    dx_off, dy_off = offsets[col]
+    axes[1].annotate(
+        col, (r_val, m_val), xytext=(r_val + dx_off, m_val + dy_off), fontsize=7.5
+    )
+axes[1].set_title("Mutual information vs. |Pearson r|")
+axes[1].set_xlabel("|Pearson r| with churned")
+axes[1].set_ylabel("Mutual information (bits)")
+axes[1].set_xlim(0.02, 0.305)
+axes[1].set_ylim(-0.005, 0.105)
+axes[1].grid(alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/50-information-theory/index/fig-04.png" alt="Two-panel plot on customers.csv: left shows a clear U-shaped churn rate across age bins, highest at ages 18-25 (31%) and 66-80 (36%) and lowest at ages 36-55 (15%), despite Pearson r=-0.039; right plots mutual information in bits against absolute Pearson r across eight numeric features, showing age and avg_session_minutes lifting off the zero-correlation left edge." caption="Linear correlation is nearly blind to the U-shaped age effect in customers.csv, while mutual information detects it." />
+
+### Maximum entropy, ELBO and alignment intuition
+
+Why do the same three distributions—Gaussian, logistic/softmax, and exponential—keep reappearing across all of machine learning? Information theory gives a unifying answer: the **Principle of Maximum Entropy (MaxEnt)**.
+
+<Aside type="tip" title="Pause and predict">
+Suppose you only know that a continuous measurement has mean $\mu$ and variance $\sigma^2$, and you know nothing else about its shape. If you pick the *most noncommittal* distribution—the one with the highest entropy subject to those two facts, adding zero extra hidden assumptions—which famous distribution do you get?
+</Aside>
+
+When you maximize entropy $H(P)$ subject to known constraints (moments like mean and variance), you get the least biased distribution consistent with your data:
+
+| Known constraint | MaxEnt distribution | Where it appears in ML |
+|---|---|---|
+| Finite outcomes $\{1, \dots, K\}$, no other info | Discrete uniform $1/K$ | Uninformative prior; maximum perplexity baseline |
+| Positive values $x \ge 0$ with fixed mean $\mu$ | Exponential $\lambda e^{-\lambda x}$ | Waiting times, survival baselines ([module 52](/foundations-deep-dive/52-glms-and-survival-analysis/)) |
+| Real values $x \in \mathbb{R}$ with fixed mean $\mu$, variance $\sigma^2$ | Gaussian $\mathcal{N}(\mu, \sigma^2)$ | Squared-error regression residuals; **differential entropy** $h = \frac{1}{2}\log_2(2\pi e \sigma^2)$ |
+| Expected feature values $\mathbb{E}[f_k(x)] = \bar{f}_k$ | Exponential family / **Softmax** $\propto \exp(\mathbf{w}^\top \mathbf{f})$ | Logistic regression, multiclass softmax heads, LLM logits |
+
+That explains why minimizing squared error corresponds to a Gaussian likelihood and why logistic/softmax classifiers are MaxEnt models!
+
+Finally, KL divergence shows up as a **regularizer** in two pillars of modern deep learning and Part 7 LLMs:
+
+1. **Variational Autoencoders (VAEs) and the ELBO:** To model complex data $x$ with latent variables $z$, exact Bayesian inference is intractable. Variational inference introduces an encoder $q_\phi(z \mid x)$ and maximizes the **Evidence Lower Bound (ELBO)**:
+
+   $$
+   \text{ELBO} = \underbrace{\mathbb{E}_{q_\phi(z \mid x)}[\ln p_\theta(x \mid z)]}_{\text{Reconstruction accuracy}} \;-\; \underbrace{D_{\text{KL}}\!\left(q_\phi(z \mid x) \parallel p(z)\right)}_{\text{KL regularizer toward prior } \mathcal{N}(0, I)}
+   $$
+
+   Without the KL term, the encoder memorizes every input at arbitrary points in latent space. With the KL term, the latent space stays smooth and sampleable. When $q = \mathcal{N}(\mu, \operatorname{diag}(\sigma^2))$ and $p = \mathcal{N}(0, I)$, the KL penalty has a clean closed form:
+
+   $$
+   D_{\text{KL}}\!\left(\mathcal{N}(\mu, \sigma^2) \parallel \mathcal{N}(0, 1)\right) = \frac{1}{2}\sum_{j}\left(\mu_j^2 + \sigma_j^2 - 1 - \ln \sigma_j^2\right)
+   $$
+
+2. **LLM alignment (RLHF and DPO in [module 59](/llms/59-alignment-and-dpo/)):** When aligning a language model policy $\pi_\theta$ to human preferences, optimizing a reward model $r(x, y)$ alone causes *reward hacking* (gibberish that fools the reward scorer). Both RLHF and Direct Preference Optimization (DPO) add a reverse-KL anchor to the frozen reference policy $\pi_{\text{ref}}$:
+
+   $$
+   \max_{\theta}\;\mathbb{E}_{y \sim \pi_\theta}\!\left[r(x, y)\right] - \beta\,D_{\text{KL}}\!\left(\pi_\theta(\cdot \mid x) \parallel \pi_{\text{ref}}(\cdot \mid x)\right)
+   $$
+
+   The reverse KL penalty keeps the aligned model fluent and close to its pretrained knowledge while steering outputs toward higher-preference answers.
+
+## Worked examples
+
+### Example 1 — Measure churn uncertainty and model perplexity on customers.csv
+
+**Goal:** Connect Shannon entropy, cross-entropy log-loss, and perplexity on the subscription churn dataset (`data/customers.csv`).
+
+#### Step 1 — Compute marginal churn entropy in bits, nats, and perplexity
+
+Compute the baseline uncertainty of `churned` before looking at any customer feature.
+
+```python
+p_vec = customers["churned"].value_counts(normalize=True).sort_index().to_numpy()
+h_bits = float(entropy(p_vec, base=2))
+h_nats = float(entropy(p_vec))
+ppl_base = float(2**h_bits)
+print(f"Class probs : stay={p_vec[0]:.4f}, churn={p_vec[1]:.4f}")
+print(f"H(churned)  : {h_bits:.4f} bits = {h_nats:.4f} nats")
+print(f"Perplexity  : {ppl_base:.4f} effective choices")
+```
+
+```text title="Output"
+Class probs : stay=0.8074, churn=0.1926
+H(churned)  : 0.7069 bits = 0.4900 nats
+Perplexity  : 1.6323 effective choices
+```
+
+Before observing any feature, guessing churn is equivalent to choosing among $1.63$ equally likely outcomes (less uncertain than a fair coin at $2.0$).
+
+#### Step 2 — Compare baseline, logistic regression, and gradient boosting cross-entropy
+
+Train two classifiers on a stratified 75/25 split and verify that a constant-prior predictor's log-loss equals $H(Y)$ while better models shave bits off cross-entropy and reduce perplexity.
+
+```python
+cat_cols = ["region", "plan", "contract", "payment_method"]
+num_cols_ex1 = [
+    "age",
+    "has_autopay",
+    "tenure_months",
+    "monthly_charges",
+    "total_charges",
+    "support_tickets",
+    "logins_last_30d",
+    "avg_session_minutes",
+]
+X_all = customers[cat_cols + num_cols_ex1]
+y_all = customers["churned"]
+X_tr, X_te, y_tr, y_te = train_test_split(
+    X_all, y_all, test_size=0.25, stratify=y_all, random_state=42
+)
+
+prior_pred = np.full(len(y_te), y_tr.mean())
+ll_prior = float(log_loss(y_te, prior_pred))
+
+pre = ColumnTransformer(
+    [
+        ("cat", OneHotEncoder(handle_unknown="ignore"), cat_cols),
+        (
+            "num",
+            make_pipeline(SimpleImputer(strategy="median"), StandardScaler()),
+            num_cols_ex1,
+        ),
+    ]
+)
+lr = make_pipeline(pre, LogisticRegression(max_iter=1000)).fit(X_tr, y_tr)
+ll_lr = float(log_loss(y_te, lr.predict_proba(X_te)[:, 1]))
+
+X_tr_gb = X_tr.copy()
+X_te_gb = X_te.copy()
+for c in cat_cols:
+    X_tr_gb[c] = X_tr_gb[c].astype("category")
+    X_te_gb[c] = X_te_gb[c].astype("category")
+gb = HistGradientBoostingClassifier(
+    random_state=42,
+    categorical_features="from_dtype",
+    learning_rate=0.05,
+    max_iter=300,
+    max_leaf_nodes=15,
+).fit(X_tr_gb, y_tr)
+ll_gb = float(log_loss(y_te, gb.predict_proba(X_te_gb)[:, 1]))
+
+for name, ll in [
+    ("Constant prior", ll_prior),
+    ("LogisticRegression", ll_lr),
+    ("HistGradientBoosting", ll_gb),
+]:
+    bits = ll / np.log(2)
+    print(f"{name:22s} | {ll:.4f} nats | {bits:.4f} bits | PPL={np.exp(ll):.4f}")
+```
+
+```text title="Output"
+Constant prior         | 0.4903 nats | 0.7073 bits | PPL=1.6327
+LogisticRegression     | 0.3820 nats | 0.5511 bits | PPL=1.4652
+HistGradientBoosting   | 0.3810 nats | 0.5497 bits | PPL=1.4638
+```
+
+Notice the exact link: the constant-prior test log-loss ($0.4903$ nats) matches $H(Y) = 0.4900$ nats, and the fitted models shave roughly $0.157$ bits per customer off the coding length, dropping effective perplexity from $1.63$ to $1.46$.
+
+**Common mistakes:**
+
+- Mixing nats and bits when computing perplexity: `log_loss` returns **nats**, so use `np.exp(ll)`, never `2 ** ll`.
+- Predicting hard `0` or `1` labels into `log_loss`: clipped extreme errors explode cross-entropy; always pass calibrated probabilities via `predict_proba`.
+
+### Example 2 — Quantify calibration drift and bearing wear in sensors.csv
+
+**Goal:** Audit all four factory sensors (`S1`–`S4`) between Week 1 (May 1–7) and Week 2 (May 8–14) using forward KL, reverse KL, JSD, and PSI to pinpoint drift without target labels.
+
+#### Step 1 — Compute drift metrics on temperature and vibration for S1–S4
+
+Build a reusable drift-table function using Week 1 quantile bin edges so Week 1 is roughly uniform across 10 bins and any shift in Week 2 immediately shows up as bin-mass movement.
+
+```python
+def sensor_drift_report(df: pd.DataFrame, col: str) -> pd.DataFrame:
+    rows = []
+    for sid in ["S1", "S2", "S3", "S4"]:
+        sub = df[df["sensor_id"] == sid].dropna(subset=[col])
+        w1 = sub.loc[sub["timestamp"] < "2024-05-08", col].to_numpy()
+        w2 = sub.loc[sub["timestamp"] >= "2024-05-08", col].to_numpy()
+        p, q = binned_probs(w1, w2, n_bins=10, eps=1e-6)
+        kl_pq = float(entropy(p, q, base=2))
+        kl_qp = float(entropy(q, p, base=2))
+        jsd = float(jensenshannon(p, q, base=2) ** 2)
+        psi = float(np.sum((q - p) * np.log(q / p)))
+        flag = "ALERT" if psi >= 0.25 else ("WATCH" if psi >= 0.10 else "OK")
+        rows.append(
+            {
+                "sensor": sid,
+                "KL(P||Q)": kl_pq,
+                "KL(Q||P)": kl_qp,
+                "JSD_bits": jsd,
+                "PSI": psi,
+                "status": flag,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+print("Temperature drift (May 1-7 vs May 8-14):")
+print(sensor_drift_report(sensors, "temperature_c").to_string(index=False))
+```
+
+```text title="Output"
+Temperature drift (May 1-7 vs May 8-14):
+sensor  KL(P||Q)  KL(Q||P)  JSD_bits    PSI status
+    S1    0.0268    0.0263    0.0066 0.0368     OK
+    S2    0.0181    0.0182    0.0045 0.0251     OK
+    S3    3.8083    1.1296    0.2752 3.4227  ALERT
+    S4    0.0307    0.0311    0.0077 0.0428     OK
+```
+
+Look at the dramatic KL asymmetry on `S3`: `KL(P||Q) = 3.81 bits` is more than three times `KL(Q||P) = 1.13 bits` because Week 2's shifted temperatures vacated the lowest Week 1 bins (driving $q_k \approx \epsilon$ where $p_k \approx 0.10$). Meanwhile JSD stays smoothly bounded at $0.275$ bits.
+
+#### Step 2 — Run the same audit on vibration and humidity
+
+Apply the exact same function to `vibration_mm_s` and `humidity_pct` to catch mechanical wear and secondary correlated drift.
+
+```python
+print("Vibration drift (May 1-7 vs May 8-14):")
+print(sensor_drift_report(sensors, "vibration_mm_s").to_string(index=False))
+print("\nHumidity drift (May 1-7 vs May 8-14):")
+print(sensor_drift_report(sensors, "humidity_pct").to_string(index=False))
+```
+
+```text title="Output"
+Vibration drift (May 1-7 vs May 8-14):
+sensor  KL(P||Q)  KL(Q||P)  JSD_bits    PSI status
+    S1    0.0122    0.0117    0.0030 0.0166     OK
+    S2    0.0060    0.0060    0.0015 0.0083     OK
+    S3    0.0273    0.0276    0.0068 0.0381     OK
+    S4    0.4945    0.6697    0.1354 0.8070  ALERT
+
+Humidity drift (May 1-7 vs May 8-14):
+sensor  KL(P||Q)  KL(Q||P)  JSD_bits    PSI status
+    S1    0.0358    0.0319    0.0084 0.0470     OK
+    S2    0.0552    0.0592    0.0142 0.0793     OK
+    S3    1.0569    0.9867    0.2196 1.4165  ALERT
+    S4    0.0885    0.0761    0.0201 0.1141  WATCH
+```
+
+The audit isolates both hardware issues immediately: `S3` calibration drift (visible in temperature and its inversely coupled humidity) and `S4` bearing wear (visible in vibration, with `S1` and `S2` completely quiet).
+
+**Common mistakes:**
+
+- Fitting separate bin edges on Week 1 and Week 2: always define bin edges on the reference window (with $-\infty$ and $+\infty$ outer edges) and apply those exact edges to the current window.
+- Forgetting to square `scipy.spatial.distance.jensenshannon`: without `** 2`, you report the square-root distance rather than JSD.
+
+### Example 3 — Rank decision-tree splits by information gain on customers.csv
+
+**Goal:** Compute exact conditional entropy $H(Y \mid X)$ and information gain $I(X; Y)$ for every discrete categorical feature in `data/customers.csv` to see which feature makes the best root split of a decision tree.
+
+#### Step 1 — Implement exact discrete conditional entropy and information gain
+
+Write clean helper functions directly from the definitions $H(Y \mid X) = \sum_x p(x)H(Y \mid X = x)$ and $I(X; Y) = H(Y) - H(Y \mid X)$.
+
+```python
+def series_entropy(s: pd.Series) -> float:
+    probs = s.value_counts(normalize=True).to_numpy()
+    return float(entropy(probs, base=2))
+
+
+def information_gain(
+    df: pd.DataFrame, feature: str, target: str
+) -> tuple[float, float]:
+    h_y = series_entropy(df[target])
+    n = len(df)
+    h_cond = sum(
+        (len(grp) / n) * series_entropy(grp[target]) for _, grp in df.groupby(feature)
+    )
+    return h_cond, h_y - h_cond
+
+
+hy = series_entropy(customers["churned"])
+rows = []
+for col in ["contract", "plan", "payment_method", "has_autopay", "region"]:
+    h_cond, ig = information_gain(customers, col, "churned")
+    rows.append(
+        {
+            "feature": col,
+            "H(Y|X)_bits": h_cond,
+            "IG_bits": ig,
+            "pct_reduction": 100.0 * ig / hy,
+        }
+    )
+
+ig_df = pd.DataFrame(rows).sort_values("IG_bits", ascending=False)
+print(ig_df.to_string(index=False))
+```
+
+```text title="Output"
+       feature  H(Y|X)_bits  IG_bits  pct_reduction
+      contract       0.6339   0.0730        10.3256
+          plan       0.6954   0.0115         1.6212
+payment_method       0.7005   0.0064         0.9036
+   has_autopay       0.7041   0.0028         0.3969
+        region       0.7065   0.0004         0.0600
+```
+
+`contract` alone removes $10.3\%$ of all churn uncertainty ($0.0730$ bits)—over six times more than `plan` and nearly 200 times more than `region` ($0.0004$ bits, essentially independent of churn).
+
+#### Step 2 — Verify the KL identity $I(X; Y) = D_{\text{KL}}(P_{X,Y} \parallel P_X P_Y)$
+
+Confirm numerically that information gain on `contract` equals the KL divergence between the empirical joint table $P_{X, Y}$ and the product of marginals $P_X P_Y$.
+
+```python
+joint = pd.crosstab(customers["contract"], customers["churned"], normalize=True)
+p_x = joint.sum(axis=1).to_numpy()[:, None]
+p_y = joint.sum(axis=0).to_numpy()[None, :]
+indep = p_x * p_y
+
+mi_via_kl = float(entropy(joint.to_numpy().ravel(), indep.ravel(), base=2))
+ig_contract = float(ig_df.loc[ig_df["feature"] == "contract", "IG_bits"].iloc[0])
+print(f"Information gain : {ig_contract:.6f} bits")
+print(f"KL(P_XY || PxPy) : {mi_via_kl:.6f} bits")
+print(f"Match            : {np.isclose(ig_contract, mi_via_kl)}")
+```
+
+```text title="Output"
+Information gain : 0.072990 bits
+KL(P_XY || PxPy) : 0.072990 bits
+Match            : True
+```
+
+The two expressions agree to machine precision: mutual information is simply how far the joint table deviates from independence.
+
+**Common mistakes:**
+
+- High-cardinality bias: an ID column like `customer_id` drives $H(Y \mid \text{ID}) = 0$ and achieves maximum raw information gain purely by memorizing rows. In practice, tree algorithms use regularization, minimum leaf sizes, or normalized **gain ratio** $I(X; Y) / H(X)$.
+
+### Example 4 — Spot nonlinear predictors with mutual information on customers.csv and houses.csv
+
+**Goal:** Compare mutual information against linear Pearson $|r|$ on both classification (`data/customers.csv`) and regression (`data/houses.csv`) to expose strong nonlinear features that correlation misses.
+
+#### Step 1 — Rank customer churn features by mutual information vs. Pearson $|r|$
+
+Compare linear correlation and `mutual_info_classif` side by side on `data/customers.csv`.
+
+```python
+churn_table = pd.DataFrame(
+    {
+        "feature": num_cols,
+        "pearson_r": [X_num[c].corr(customers["churned"]) for c in num_cols],
+        "abs_r": abs_r,
+        "mi_bits": mi_bits,
+    }
+).sort_values("mi_bits", ascending=False)
+print(churn_table.to_string(index=False))
+```
+
+```text title="Output"
+            feature  pearson_r  abs_r  mi_bits
+      tenure_months    -0.2809 0.2809   0.0924
+      total_charges    -0.2117 0.2117   0.0755
+    support_tickets     0.2102 0.2102   0.0403
+avg_session_minutes    -0.0517 0.0517   0.0243
+                age    -0.0385 0.0385   0.0155
+    logins_last_30d    -0.0955 0.0955   0.0132
+    monthly_charges     0.1223 0.1223   0.0117
+        has_autopay    -0.0624 0.0624   0.0028
+```
+
+`age` sits dead last by linear $|r|$ ($0.0385$), yet jumps ahead of `logins_last_30d`, `monthly_charges`, and `has_autopay` in mutual information because churn follows a strong U-shape across age brackets.
+
+#### Step 2 — Repeat on house prices in data/houses.csv
+
+Use `mutual_info_regression` to predict `log(price)` from the numeric features of `data/houses.csv`.
+
+```python
+house_cols = [
+    "sqft",
+    "bedrooms",
+    "bathrooms",
+    "year_built",
+    "lot_sqft",
+    "garage_spaces",
+    "has_pool",
+    "condition",
+    "distance_to_center_km",
+    "school_rating",
+]
+X_h = houses[house_cols].fillna(houses[house_cols].median())
+y_h = np.log(houses["price"].to_numpy(dtype=float))
+discrete_set = {"bedrooms", "garage_spaces", "has_pool", "condition"}
+h_disc = [col in discrete_set for col in house_cols]
+
+mi_h_bits = mutual_info_regression(
+    X_h, y_h, discrete_features=h_disc, random_state=42
+) / np.log(2)
+r_h = [float(X_h[c].corr(pd.Series(y_h))) for c in house_cols]
+
+house_table = pd.DataFrame(
+    {
+        "feature": house_cols,
+        "pearson_r": r_h,
+        "abs_r": np.abs(r_h),
+        "mi_bits": mi_h_bits,
+    }
+).sort_values("mi_bits", ascending=False)
+print(house_table.to_string(index=False))
+```
+
+```text title="Output"
+              feature  pearson_r  abs_r  mi_bits
+                 sqft     0.7247 0.7247   0.5629
+distance_to_center_km    -0.2391 0.2391   0.4883
+        school_rating     0.6484 0.6484   0.4195
+            bathrooms     0.6382 0.6382   0.3787
+             bedrooms     0.6288 0.6288   0.3547
+             lot_sqft    -0.1475 0.1475   0.1160
+             has_pool     0.3096 0.3096   0.0607
+           year_built     0.1938 0.1938   0.0494
+            condition     0.2523 0.2523   0.0378
+        garage_spaces     0.1442 0.1442   0.0012
+```
+
+What a catch: `distance_to_center_km` has a modest linear correlation ($r = -0.239$, ranking 6th by $|r|$), yet ranks **2nd overall** in mutual information ($0.488$ bits, almost matching `sqft`!) because different neighborhoods sit at distinct distances with non-monotonic price tiers.
+
+**Common mistakes:**
+
+- Treating continuous integer codes or binary indicators (`has_autopay`, `has_pool`) as continuous without setting `discrete_features`: scikit-learn adds tiny jitter to continuous columns for nearest-neighbor search, which slightly blurs discrete features unless you flag them.
+- Forgetting that `mutual_info_classif` and `mutual_info_regression` return **nats**: divide by `np.log(2)` before comparing with base-2 entropy.
+
+### Example 5 — Measure character entropy, perplexity and domain shift on reviews.csv
+
+**Goal:** Preview language modeling (Part 7) by measuring how conditioning on the previous character slashes entropy and perplexity in `data/reviews.csv`, and how evaluating a model on the wrong sentiment domain adds a KL penalty.
+
+#### Step 1 — Compute unigram vs. conditional bigram character entropy and perplexity
+
+Measure the entropy of individual characters $H(C_t)$ versus characters given their immediate predecessor $H(C_t \mid C_{t-1}) = H(C_{t-1}, C_t) - H(C_{t-1})$.
+
+```python
+corpus = " ".join(reviews["text"].str.lower().str.replace(r"\s+", " ", regex=True))
+chars = list(corpus)
+
+uni_counts = Counter(chars)
+p_uni = np.array(list(uni_counts.values()), dtype=float)
+p_uni /= p_uni.sum()
+h_uni = float(entropy(p_uni, base=2))
+
+bi_counts = Counter(zip(chars[:-1], chars[1:], strict=True))
+p_bi = np.array(list(bi_counts.values()), dtype=float)
+p_bi /= p_bi.sum()
+h_joint = float(entropy(p_bi, base=2))
+
+h_cond = h_joint - h_uni
+mi_char = h_uni - h_cond
+h_unif = float(np.log2(len(uni_counts)))
+print(f"Alphabet size : {len(uni_counts)} characters ({len(chars):,} tokens)")
+print(f"Uniform max H : {h_unif:.4f} bits (PPL={len(uni_counts):.2f})")
+print(f"Unigram H     : {h_uni:.4f} bits (PPL={2**h_uni:.2f})")
+print(f"Bigram H(t|t-1): {h_cond:.4f} bits (PPL={2**h_cond:.2f})")
+print(f"MI I(C_t-1;C_t): {mi_char:.4f} bits saved per character")
+```
+
+```text title="Output"
+Alphabet size : 45 characters (275,031 tokens)
+Uniform max H : 5.4919 bits (PPL=45.00)
+Unigram H     : 4.2615 bits (PPL=19.18)
+Bigram H(t|t-1): 3.1906 bits (PPL=9.13)
+MI I(C_t-1;C_t): 1.0709 bits saved per character
+```
+
+Just knowing character frequencies cuts perplexity from $45$ down to $19.2$. Looking back by *one* character cuts perplexity in half again—down to $9.1$ effective choices—saving $1.07$ bits per character! A Transformer LLM in Part 7 plays this exact game across thousands of tokens of context.
+
+#### Step 2 — Measure domain-shift cross-entropy between positive and negative reviews
+
+Fit Laplace-smoothed unigram word models on positive reviews ($P$) and negative reviews ($Q$), then score positive reviews under both models.
+
+```python
+def word_probs(texts: pd.Series, vocab: list[str]) -> np.ndarray:
+    counts = Counter(w for t in texts for w in re.findall(r"[a-z]+", t.lower()))
+    arr = np.array([counts[w] + 1.0 for w in vocab], dtype=float)
+    return arr / arr.sum()
+
+
+vocab = sorted({w for t in reviews["text"] for w in re.findall(r"[a-z]+", t.lower())})
+p_pos = word_probs(reviews.loc[reviews["sentiment"] == "positive", "text"], vocab)
+p_neg = word_probs(reviews.loc[reviews["sentiment"] == "negative", "text"], vocab)
+
+h_pos = float(entropy(p_pos, base=2))
+ce_pos_under_neg = float(-np.sum(p_pos * np.log2(p_neg)))
+kl_pos_neg = ce_pos_under_neg - h_pos
+
+ppl_pos = float(2**h_pos)
+ppl_cross = float(2**ce_pos_under_neg)
+print(f"Vocab size        : {len(vocab)} words")
+print(f"In-domain H(pos)  : {h_pos:.3f} bits (PPL={ppl_pos:.1f})")
+print(f"Cross H(pos, neg) : {ce_pos_under_neg:.3f} bits (PPL={ppl_cross:.1f})")
+print(f"KL(pos || neg)    : {kl_pos_neg:.3f} bits/word penalty")
+```
+
+```text title="Output"
+Vocab size        : 379 words
+In-domain H(pos)  : 7.192 bits (PPL=146.2)
+Cross H(pos, neg) : 7.920 bits (PPL=242.3)
+KL(pos || neg)    : 0.728 bits/word penalty
+```
+
+Scoring positive reviews with a model trained only on negative reviews inflates perplexity from $146.2$ to $242.3$—every word costs an extra $0.728$ bits of KL surprise.
+
+**Common mistakes:**
+
+- Evaluating cross-entropy without smoothing (`+ 1.0` Laplace or $\epsilon$): any word that appears in positive reviews (like *"great"*) but zero times in a small negative corpus makes $-\log_2(0) = \infty$.
+
+### Example 6 — Test Gaussian MaxEnt on house prices and compute a Gaussian KL regularizer
+
+**Goal:** Measure how close raw `price` versus `log(price)` in `data/houses.csv` is to the Maximum-Entropy Gaussian distribution, and verify the closed-form Gaussian KL formula used inside VAEs.
+
+#### Step 1 — Compare KL divergence to the MaxEnt Gaussian for raw price vs. log(price)
+
+For fixed mean and variance, the Gaussian maximizes differential entropy. Compare empirical histograms of `price` and `log(price)` against their moment-matched Gaussians.
+
+```python
+for label, vals in [
+    ("raw price", houses["price"].to_numpy(dtype=float)),
+    ("log(price)", np.log(houses["price"].to_numpy(dtype=float))),
+]:
+    mu, sd = float(vals.mean()), float(vals.std())
+    counts, edges = np.histogram(vals, bins=25)
+    p = (counts + 1e-6) / (counts.sum() + 1e-6 * len(counts))
+    q = norm.cdf(edges[1:], mu, sd) - norm.cdf(edges[:-1], mu, sd)
+    q = (q + 1e-6) / (q.sum() + 1e-6 * len(q))
+    kl_bits = float(entropy(p, q, base=2))
+    h_maxent = float(0.5 * np.log2(2 * np.pi * np.e * sd**2))
+    print(
+        f"{label:10s} | KL(emp || Gauss)={kl_bits:.4f} bits "
+        f"| MaxEnt h={h_maxent:.4f} bits"
+    )
+```
+
+```text title="Output"
+raw price  | KL(emp || Gauss)=0.3183 bits | MaxEnt h=20.3289 bits
+log(price) | KL(emp || Gauss)=0.0680 bits | MaxEnt h=1.1159 bits
+```
+
+Taking the log cuts the KL divergence from the empirical distribution to its MaxEnt Gaussian nearly fivefold (from $0.318$ to $0.068$ bits)—which explains information-theoretically why linear regression with squared-error (Gaussian) loss jumps from $R^2 = 0.79$ to $0.89$ on `log(price)`!
+
+#### Step 2 — Verify the closed-form VAE Gaussian KL regularizer via Monte Carlo
+
+Check that the analytical KL divergence $D_{\text{KL}}(\mathcal{N}(\mu, \operatorname{diag}(\sigma^2)) \parallel \mathcal{N}(0, I))$ matches direct Monte Carlo estimation $\mathbb{E}_{z \sim q}[\ln q(z) - \ln p(z)]$.
+
+```python
+rng = np.random.default_rng(42)
+mu_z = np.array([1.2, -0.5, 0.3])
+sd_z = np.array([0.6, 1.4, 0.8])
+
+kl_exact = float(0.5 * np.sum(mu_z**2 + sd_z**2 - 1.0 - np.log(sd_z**2)))
+
+z = rng.normal(loc=mu_z, scale=sd_z, size=(200_000, len(mu_z)))
+log_q = np.sum(norm.logpdf(z, loc=mu_z, scale=sd_z), axis=1)
+log_p = np.sum(norm.logpdf(z, loc=0.0, scale=1.0), axis=1)
+kl_mc = float(np.mean(log_q - log_p))
+
+print(f"Closed-form VAE KL : {kl_exact:.4f} nats")
+print(f"Monte Carlo KL     : {kl_mc:.4f} nats")
+print(f"Absolute error     : {abs(kl_exact - kl_mc):.4f} nats")
+```
+
+```text title="Output"
+Closed-form VAE KL : 1.2675 nats
+Monte Carlo KL     : 1.2657 nats
+Absolute error     : 0.0018 nats
+```
+
+That closed-form line `0.5 * np.sum(mu**2 + sd**2 - 1 - np.log(sd**2))` is evaluated on every minibatch of a VAE—zero Monte Carlo noise and exact gradients straight through $\mu$ and $\log \sigma^2$.
+
+**Common mistakes:**
+
+- Confusing **differential entropy** (continuous) with discrete Shannon entropy: differential entropy can be negative when $\sigma$ is very small, and it changes when you rescale units (for example, dollars vs. thousands of dollars). KL divergence between continuous densities, however, is always non-negative and scale-invariant.
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Mixing base-$e$ (nats) and base-$2$ (bits) | Perplexity computed as `2 ** log_loss` is wrong; `mutual_info_classif` looks smaller than base-2 entropy | Keep one unit throughout: divide nats by `np.log(2)` for bits, and use `np.exp(ll)` for nats or `2 ** h` for bits |
+| Treating `scipy.spatial.distance.jensenshannon` as JSD | Reported drift is $\sqrt{\text{JSD}}$ (much larger for small shifts, e.g. $0.10$ instead of $0.01$) | Square the result: `jensenshannon(p, q, base=2) ** 2` to get $\text{JSD}(P \parallel Q)$ |
+| Computing KL on unsmoothed histogram bins | `inf` or `nan` whenever one bin has `q == 0` while `p > 0` | Add tiny additive smoothing (`eps = 1e-6`) to counts before normalizing, or use JSD |
+| Swapping $P$ and $Q$ in $D_{\text{KL}}(P \parallel Q)$ | Unexpectedly huge or tiny divergence; mode-seeking instead of mode-covering behavior | Put the true/reference distribution first for forward KL (`entropy(p, q)`) and the model first for reverse KL (`entropy(q, p)`) |
+| Equating Pearson $r \approx 0$ with independence | Dropping nonlinear predictors such as U-shaped `age` in `customers.csv` | Check mutual information (`mutual_info_classif` / `mutual_info_regression`) alongside correlation |
+| Ignoring `discrete_features` in scikit-learn MI | Slightly noisy MI estimates on binary or integer-coded columns | Pass a boolean mask to `discrete_features=` for categorical/binary columns |
+| Using different bin edges for Week 1 and Week 2 in PSI | Apples-to-oranges bin comparisons that hide or fabricate drift | Build quantile edges on the reference window with $-\infty / +\infty$ outer bounds and reuse those exact edges |
+
+## Where this is used beyond data science
+
+- **Lossless compression (ZIP, PNG, Zstandard, FLAC):** Shannon's source coding theorem proves no lossless compressor can beat $H(P)$ bits per symbol on average; Huffman and arithmetic/ANS coders approach that bound directly.
+- **Cryptography and password strength:** A password's security is measured in bits of entropy—four random words from an 8,192-word diceware list give $4 \times \log_2(8192) = 52$ bits, whereas predictable dictionary substitutions have far lower real entropy.
+- **Networking and wireless communications:** Claude Shannon's channel capacity formula $C = B\log_2(1 + \text{SNR})$ governs 5G, Wi-Fi, and deep-space error-correcting codes by capping the maximum error-free bit rate over a noisy link.
+- **Bioinformatics and genomics:** Sequence logos measure column conservation in DNA and protein alignments using $R_i = \log_2(4) - H_i$, highlighting conserved binding motifs with tall letters.
+
+## Summary
+
+- **Self-information** $-\log_b p(x)$ quantifies how surprising one outcome is; **Shannon entropy** $H(P) = \mathbb{E}[-\log_b p(x)]$ is the minimum average coding length in bits (base 2) or nats (base $e$).
+- **Cross-entropy** $H(P, Q)$ is the coding length when scoring true events $P$ with model $Q$; classification log-loss IS sample cross-entropy, and **perplexity** ($2^{H_{\text{bits}}} = e^{H_{\text{nats}}}$) turns it into an effective branching factor.
+- **KL divergence** $D_{\text{KL}}(P \parallel Q) = H(P, Q) - H(P) \ge 0$ measures excess surprise; forward KL covers all modes while reverse KL seeks a single mode.
+- **Jensen–Shannon divergence** (bounded in $[0, 1]$ bits, symmetric) and **PSI** (symmetrized KL in nats) detect unlabeled production drift cleanly once bins are shared and smoothed.
+- **Mutual information** $I(X; Y) = H(Y) - H(Y \mid X) = D_{\text{KL}}(P_{X, Y} \parallel P_X P_Y)$ equals zero if and only if $X$ and $Y$ are independent, powering decision-tree information gain and nonlinear feature selection.
+- **Maximum entropy** explains why uniform, exponential, Gaussian, and softmax models are the least biased defaults under moment constraints, and KL regularization anchors both VAE latent spaces (ELBO) and LLM alignment (RLHF/DPO).
+
+## Self-check questions
+
+**Q1.** A rare machine fault happens with probability $p = 1/64$. How many bits of self-information does observing that fault carry?
+
+<details>
+<summary>Answer</summary>
+
+$-\log_2(1/64) = \log_2(64) = 6$ bits—equivalent to getting six independent coin-flip answers right in a row.
+
+</details>
+
+**Q2.** You convert a model's log-loss from $0.6931$ nats to bits and to perplexity. What are both numbers, and what do they mean intuitively?
+
+<details>
+<summary>Answer</summary>
+
+In bits: $0.6931 / \ln(2) = 1.000$ bit. Perplexity: $e^{0.6931} = 2^{1.0} = 2.0$. Intuitively, the model is just as uncertain on each prediction as guessing a fair coin flip.
+
+</details>
+
+**Q3.** Why can a model's cross-entropy $H(P, Q)$ never be strictly smaller than the true entropy $H(P)$?
+
+<details>
+<summary>Answer</summary>
+
+Because $H(P, Q) - H(P) = D_{\text{KL}}(P \parallel Q)$, and by Gibbs' inequality $D_{\text{KL}}(P \parallel Q) \ge 0$, with equality only when $Q = P$.
+
+</details>
+
+**Q4.** Why does minimizing forward KL $D_{\text{KL}}(P \parallel Q)$ produce a wide, mode-covering fit on a bimodal target, while minimizing reverse KL $D_{\text{KL}}(Q \parallel P)$ locks onto a single mode?
+
+<details>
+<summary>Answer</summary>
+
+Forward KL weights errors by $P(x)$, so leaving any peak of $P$ uncovered ($Q(x) \approx 0$ where $P(x) \gt 0$) incurs an infinite penalty. Reverse KL weights errors by $Q(x)$, so putting mass in the low-density valley where $P(x) \approx 0$ incurs an infinite penalty, pushing $Q$ inside one mode.
+
+</details>
+
+**Q5.** A colleague runs `scipy.spatial.distance.jensenshannon(p, q, base=2)` and gets `0.30`, then reports $\text{JSD} = 0.30$ bits. What is the actual JSD?
+
+<details>
+<summary>Answer</summary>
+
+SciPy's `jensenshannon` returns the square-root *distance* $\sqrt{\text{JSD}}$, so the actual divergence is $0.30^2 = 0.09$ bits.
+
+</details>
+
+**Q6.** Two production features have $\text{PSI} = 0.04$ and $\text{PSI} = 0.81$. How should an automated drift monitor classify them?
+
+<details>
+<summary>Answer</summary>
+
+$\text{PSI} = 0.04 \lt 0.10$ is `OK` (negligible shift), while $\text{PSI} = 0.81 \ge 0.25$ is `ALERT` (major distribution drift requiring investigation or recalibration).
+
+</details>
+
+**Q7.** Can a feature have Pearson correlation $r = 0.0$ with a target $Y$ and still have large mutual information $I(X; Y) \gt 0$? Give an example.
+
+<details>
+<summary>Answer</summary>
+
+Yes. Any symmetric nonlinear relationship—such as $Y = X^2$ for symmetric $X$, or the U-shaped churn rate across `age` in `data/customers.csv`—cancels out linearly so $r \approx 0$, while $P_{X, Y} \ne P_X P_Y$ gives positive mutual information.
+
+</details>
+
+**Q8.** How is decision-tree information gain related to mutual information?
+
+<details>
+<summary>Answer</summary>
+
+They are the exact same quantity: information gain for splitting a node on attribute $X$ is $H(Y) - H(Y \mid X) = I(X; Y)$, the expected reduction in target entropy after the split.
+
+</details>
+
+**Q9.** Why is the Gaussian distribution considered the most conservative choice when you know only a continuous variable's mean and variance?
+
+<details>
+<summary>Answer</summary>
+
+By the Principle of Maximum Entropy, among all distributions on $(-\infty, \infty)$ with a fixed mean $\mu$ and variance $\sigma^2$, the Gaussian has the largest differential entropy—meaning it injects zero extra structural assumptions beyond those two moments.
+
+</details>
+
+**Q10.** In RLHF and DPO alignment of LLMs, what problem occurs if you set the KL penalty weight $\beta = 0$?
+
+<details>
+<summary>Answer</summary>
+
+Without the reverse-KL anchor $D_{\text{KL}}(\pi_\theta \parallel \pi_{\text{ref}})$, the policy can drift arbitrarily far from natural language to exploit quirks of the reward scorer (*reward hacking*), producing repetitive or nonsensical outputs that score artificially high.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m50" />
+
+## Next steps
+
+- Practice these ideas across 25 hands-on problems in [50. Exercises](/foundations-deep-dive/50-information-theory/exercises/).
+- Build the **Information-Theoretic Feature & Drift Auditor** in [50. Mini-project](/foundations-deep-dive/50-information-theory/project/).
+- Keep every formula and SciPy/scikit-learn idiom handy in [50. Cheat sheet](/foundations-deep-dive/50-information-theory/cheatsheet/).
+- Continue to [51. Causal inference and modern experimentation](/foundations-deep-dive/51-causal-inference-and-experimentation/) to move from statistical association to cause and effect.

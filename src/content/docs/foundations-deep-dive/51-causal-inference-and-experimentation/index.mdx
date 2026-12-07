@@ -1,0 +1,1429 @@
+---
+title: "51. Causal inference and modern experimentation"
+description: Reason with potential outcomes and causal DAGs, audit online A/B tests for SRM, peeking, and CUPED, run multi-armed bandits, and estimate causal effects from observational data with IPW, Difference-in-Differences, and Instrumental Variables.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+Open `data/customers.csv` and compare two groups of subscribers: customers enrolled in autopay churn at 16.9%, while customers without autopay churn at 21.9%. That is a five-percentage-point gap. If you email the VP of Product tomorrow promising that forcing everyone onto autopay will cut churn by five points, will that prediction come true—or could half of that gap be a mirage created by *who* chooses autopay in the first place?
+
+Predictive models from earlier modules answer "given $X$, what is the likely value of $Y$?" Causal inference answers a harder, fundamentally different question: **"if we *intervene* and change $T$, how will $Y$ change?"** In this module you will learn both sides of modern causal practice: designing and auditing randomized online experiments (SRM, sequential peeking, CUPED, and multi-armed bandits) and estimating causal effects from observational data when randomization is impossible (DAGs, propensity scores, IPW, Difference-in-Differences, and Instrumental Variables).
+
+## What you will learn
+
+- Formalize causal questions with potential outcomes ($Y(1), Y(0)$), ATE vs. ATT, SUTVA, ignorability, and positivity.
+- Draw and read causal DAGs to separate confounders (must adjust) from mediators and colliders (must not adjust), and resolve Simpson's paradox.
+- Audit online experiments for Sample Ratio Mismatch (SRM), optional stopping (peeking), and novelty effects, and shrink variance with CUPED.
+- Balance exploration and exploitation with epsilon-greedy, UCB1, and Beta–Binomial Thompson sampling bandits and compare their regret against fixed-horizon A/B tests.
+- Estimate causal effects from observational data using regression adjustment, propensity scores, Inverse Probability Weighting (IPW), SMD Love plots, Difference-in-Differences (DiD), and Instrumental Variables (IV).
+
+## Prerequisites
+
+- Hypothesis testing, p-values, confidence intervals, and basic A/B testing: [29. Statistics and probability](/data-analysis/29-statistics-and-probability/).
+- Conditional expectation, probability distributions, and Beta–Binomial Bayesian updating: [49. Probability and Bayesian statistics](/foundations-deep-dive/49-probability-and-bayesian-statistics/).
+- Grouping, pivoting, and joining tables with pandas: [24. pandas fundamentals](/data-analysis/24-pandas-fundamentals/).
+- The course datasets `data/ab_test.csv`, `data/customers.csv`, `data/web_traffic.csv`, and `data/sales.csv`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one setup block for the lesson page. It configures compact printing and loads the four course tables used throughout the concepts and worked examples.
+
+```python
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy import stats
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 3)
+np.set_printoptions(precision=4, suppress=True)
+
+ab = pd.read_csv("data/ab_test.csv")
+customers = pd.read_csv("data/customers.csv")
+web = pd.read_csv("data/web_traffic.csv", parse_dates=["date"])
+sales = pd.read_csv("data/sales.csv", parse_dates=["order_date"])
+```
+
+### Potential outcomes: the parallel-universe view of causality
+
+**Guiding question:** *Suppose you take an ibuprofen at noon and your headache is gone by 1:00 PM. How could you ever know whether the pill cured it, or whether the headache would have faded on its own?*
+
+To talk precisely about cause and effect, imagine **two parallel universes** for every unit $i$ (a user, customer, store, or day):
+
+- In Universe 1, unit $i$ receives the treatment ($T_i = 1$) and experiences the **potential outcome** $Y_i(1)$.
+- In Universe 0, the exact same unit $i$ at the exact same moment receives the control ($T_i = 0$) and experiences $Y_i(0)$.
+
+The **individual treatment effect** is the gap between those two universes: $\tau_i = Y_i(1) - Y_i(0)$. The catch—known as the *fundamental problem of causal inference*—is that you can only ever step into **one** universe per unit. We observe:
+
+$$
+Y_i = T_i\,Y_i(1) + (1 - T_i)\,Y_i(0)
+$$
+
+The unchosen outcome is the **counterfactual**—it is permanently missing data. Because we cannot observe $\tau_i$ for one person, we target population averages instead:
+
+- **Average Treatment Effect (ATE):** the average causal effect across the entire population:
+
+$$
+\text{ATE} = \mathbb{E}[Y(1) - Y(0)]
+$$
+
+- **Average Treatment Effect on the Treated (ATT):** the average causal effect specifically among units that actually received the treatment:
+
+$$
+\text{ATT} = \mathbb{E}[Y(1) - Y(0) \mid T = 1]
+$$
+
+Why does a naive difference in group averages $\mathbb{E}[Y \mid T = 1] - \mathbb{E}[Y \mid T = 0]$ usually fail to equal the causal effect? Add and subtract the hidden counterfactual $\mathbb{E}[Y(0) \mid T = 1]$:
+
+$$
+\underbrace{\mathbb{E}[Y \mid T = 1] - \mathbb{E}[Y \mid T = 0]}_{\text{Observed difference}} = \underbrace{\mathbb{E}[Y(1) - Y(0) \mid T = 1]}_{\text{ATT (true causal effect)}} + \underbrace{\mathbb{E}[Y(0) \mid T = 1] - \mathbb{E}[Y(0) \mid T = 0]}_{\text{Selection bias}}
+$$
+
+The **selection bias** term compares how treated units *would have fared without treatment* against how untreated units actually fared. If healthier people buy gym memberships, or loyal credit-card holders enable autopay, the selection bias is nonzero even if the treatment does nothing!
+
+Three core identification assumptions turn observed data into valid causal estimates:
+
+| Assumption | Formal statement | Plain meaning |
+|---|---|---|
+| **SUTVA** | $Y_i(T_1, \dots, T_n) = Y_i(T_i)$ | No interference between units and one well-defined treatment version |
+| **Ignorability** (unconfoundedness) | $(Y(0), Y(1)) \perp T \mid X$ | After conditioning on observed pre-treatment features $X$, treatment is as good as random |
+| **Positivity (overlap)** | $0 \lt P(T = 1 \mid X = x) \lt 1$ | Every type of unit has a nonzero chance of landing in both treatment and control |
+
+Randomized controlled trials (A/B tests) satisfy ignorability and positivity *by construction*, because a fair coin flip makes $T$ independent of $(Y(0), Y(1))$ and assigns $P(T = 1 \mid X) = 0.5$ for everyone.
+
+<Aside type="tip" title="Pause and predict">
+
+A ride-sharing platform randomly assigns 50% of riders in one city to a 20% discount (treatment) and 50% to standard pricing (control), using a flawless random coin flip. Which of the three assumptions above is still violated, and in which direction might it distort the measured lift?
+
+*Think before reading on:* **SUTVA (no interference)** is violated. Discounted riders request more rides and soak up the shared pool of nearby drivers, increasing wait times and surge prices for control riders. Treatment helps itself partly by hurting control—making the observed lift look larger than a full citywide rollout would actually deliver.
+
+</Aside>
+
+Let us see selection bias vs. randomization in a tiny synthetic world where we know both parallel universes ($Y(0)$ and $Y(1)$):
+
+```python
+rng = np.random.default_rng(42)
+n = 4_000
+loyalty = rng.normal(0, 1, size=n)
+
+# Parallel universes: true individual effect is heterogeneous around +0.5
+y0 = 10.0 + 3.0 * loyalty + rng.normal(0, 1, size=n)
+tau = 0.5 + 0.4 * loyalty
+y1 = y0 + tau
+
+# Observational selection: more loyal users opt into treatment
+p_obs = 1.0 / (1.0 + np.exp(-1.5 * loyalty))
+t_obs = rng.binomial(1, p_obs)
+y_obs = np.where(t_obs == 1, y1, y0)
+
+# Randomized A/B test: fair 50/50 coin flip
+t_rct = rng.binomial(1, 0.5, size=n)
+y_rct = np.where(t_rct == 1, y1, y0)
+
+naive_obs = y_obs[t_obs == 1].mean() - y_obs[t_obs == 0].mean()
+selection_bias = y0[t_obs == 1].mean() - y0[t_obs == 0].mean()
+att_obs = tau[t_obs == 1].mean()
+rct_diff = y_rct[t_rct == 1].mean() - y_rct[t_rct == 0].mean()
+
+print(f"True ATE: {tau.mean():.3f} | True ATT (obs): {att_obs:.3f}")
+print(
+    f"Obs naive diff: {naive_obs:.3f} = ATT ({att_obs:.3f}) "
+    f"+ bias ({selection_bias:.3f})"
+)
+print(f"RCT diff:       {rct_diff:.3f}")
+```
+
+```text title="Output"
+True ATE: 0.492 | True ATT (obs): 0.716
+Obs naive diff: 4.051 = ATT (0.716) + bias (3.335)
+RCT diff:       0.325
+```
+
+Look how large that distortion is: the true ATE is about `0.5`, yet self-selection inflates the observational difference by roughly six times! Randomization collapses the selection bias to pure sampling noise.
+
+### Causal DAGs: confounders, mediators, colliders, and Simpson's paradox
+
+**Guiding question:** *When analyzing observational data, many analysts throw every available column into a regression to "be safe and control for everything." Can adding a feature to a regression ever make a causal estimate worse—even turning zero effect into a statistically significant illusion?*
+
+Yes! To know *which* variables to control for and which to leave untouched, you need a **causal DAG** (directed acyclic graph): a map of arrows representing your domain assumptions about what causes what, with no cycles. Every causal path in a DAG is built from just three elemental three-node motifs:
+
+```mermaid
+flowchart LR
+    subgraph Fork["Confounder (Fork) — CONDITION"]
+        direction TB
+        Z1["Z (Confounder)"] --> T1["T (Treatment)"]
+        Z1 --> Y1["Y (Outcome)"]
+        T1 -.-> Y1
+    end
+    subgraph Chain["Mediator (Chain) — DO NOT CONDITION"]
+        direction TB
+        T2["T (Treatment)"] --> M2["M (Mediator)"] --> Y2["Y (Outcome)"]
+    end
+    subgraph InvFork["Collider (Inverted Fork) — DO NOT CONDITION"]
+        direction TB
+        T3["T (Treatment)"] --> C3["C (Collider)"]
+        Y3["Y (Outcome)"] --> C3
+    end
+```
+
+Keep three vivid mental pictures for these three motifs:
+
+1. **Confounder ($T \leftarrow Z \rightarrow Y$) — the hidden puppeteer:** $Z$ pulls two strings at once, making $T$ and $Y$ dance together even if $T$ never touches $Y$. That indirect route $T \leftarrow Z \rightarrow Y$ is a **backdoor path**. **Conditioning on $Z$ cuts the puppeteer's strings** and blocks the backdoor path.
+2. **Mediator ($T \rightarrow M \rightarrow Y$) — the relay runner:** $T$ causes $M$, which in turn causes $Y$. If you want the **total causal effect** of $T$ on $Y$, **do not condition on $M$**—holding the relay runner frozen blocks the very causal effect you want to measure!
+3. **Collider ($T \rightarrow C \leftarrow Y$) — the false spotlight:** $T$ and $Y$ are separate causes of a shared effect $C$. Left alone, a collider *blocks* flow between $T$ and $Y$. The moment you condition on $C$ (filtering to $C = 1$ or adding $C$ to a regression), the spotlight switches on and creates a **spurious association** between $T$ and $Y$! Think of a selective university that admits students for *either* high test scores *or* athletic talent: in the general public those two traits are independent, yet *among admitted students* (conditioning on the collider), knowing someone is not an athlete makes it very likely they had top test scores—creating a fake negative correlation!
+
+These three rules also demystify **Simpson's paradox**: a reversal where an association seen in the pooled data vanishes or flips sign inside every subgroup. The numbers alone *cannot* tell you whether the pooled answer or the stratified answer is right—only the DAG can:
+
+| Situation | Underlying DAG | Correct estimate |
+|---|---|---|
+| Payment method affects both autopay and churn | Confounder ($T \leftarrow Z \rightarrow Y$) | **Stratified / adjusted** |
+| Checkout redesign boosts time on page, which boosts conversion | Mediator ($T \rightarrow M \rightarrow Y$) | **Pooled (unadjusted for $M$)** |
+| Restricting analysis to buyers who left a review | Collider ($T \rightarrow C \leftarrow Y$) | **Do not filter on $C$** |
+
+<Aside type="tip" title="Pause and predict">
+
+In `data/ab_test.csv`, the new checkout page (`treatment`) increases `time_on_page_s` from 82.7 s to 91.8 s, and users who stay longer convert more often. If you want the **total causal effect** of the new checkout page on `converted`, should you add `time_on_page_s` as a control variable in a regression?
+
+*Think before reading on:* **No!** Because `time_on_page_s` is measured *after* treatment assignment and is shifted by the treatment itself, it is a **mediator** (and potentially a collider with unmeasured buyer intent). Controlling for it blocks part of the real treatment effect and introduces post-treatment bias—you will verify this exact collapse in Example 1!
+
+</Aside>
+
+Watch collider bias materialize out of thin air in Python when two completely independent traits feed into one selection spotlight:
+
+```python
+rng = np.random.default_rng(42)
+talent = rng.normal(0, 1, size=10_000)
+luck = rng.normal(0, 1, size=10_000)
+promoted = (talent + luck) > 1.5  # Collider: high talent OR high luck
+
+r_all = np.corrcoef(talent, luck)[0, 1]
+r_promoted = np.corrcoef(talent[promoted], luck[promoted])[0, 1]
+print(f"Correlation in full population: {r_all:+.4f}")
+print(f"Correlation among promoted:     {r_promoted:+.4f}")
+```
+
+```text title="Output"
+Correlation in full population: -0.0125
+Correlation among promoted:     -0.6623
+```
+
+Talent and luck were generated completely independently (`r ≈ -0.01`), yet conditioning on the collider `promoted` conjures a strong negative correlation of `-0.66`! Whenever you filter a dataset on a post-treatment outcome (like "active users only" or "buyers only"), stop and check whether you just opened a collider.
+
+### Modern online experimentation: SRM, sequential peeking, novelty, and CUPED
+
+**Guiding question:** *Suppose you launch a 50/50 A/B test designed for 10,000 users. After 1,000 users, your dashboard flashes $p = 0.03$. Why is stopping right now and shipping the feature almost guaranteed to flood your product with false positives?*
+
+Running a trustworthy online experiment takes far more than calling `stats.ttest_ind` at the end. Production experimentation platforms enforce a strict four-stage gate:
+
+```mermaid
+flowchart LR
+    A["1. Traffic Split & SRM Gate<br/>chi-square p >= 0.001"] -->|Pass| B["2. Fixed Horizon or<br/>Sequential Bounds"]
+    A -->|Fail| X["HALT: Debug routing,<br/>bots, or logging"]
+    B --> C["3. Variance Reduction<br/>Pre-experiment CUPED"]
+    C --> D["4. Novelty & Guardrails<br/>Cohort stability check"]
+    D --> E["Ship / Iterate / Hold"]
+```
+
+Let us examine each failure mode and weapon in this pipeline.
+
+#### 1. Sample Ratio Mismatch (SRM)
+
+If you configured a 50/50 split and observe 4,800 control vs. 5,200 treatment users, do *not* shrug and run the z-test anyway! A **Sample Ratio Mismatch (SRM)** occurs when observed group counts deviate significantly from the intended allocation, tested with a Pearson chi-square goodness-of-fit test (typically flagged at $p \lt 0.001$):
+
+$$
+\chi^2 = \sum_{k} \frac{(O_k - E_k)^2}{E_k}
+$$
+
+Why is SRM a hard stop? Because the missing 200 control users are almost never missing at random—common culprits include a treatment page crashing on Safari before the analytics beacon fires, bots filtered asymmetrically, or a broken hash function. Any metric computed on an SRM-tainted test is untrustworthy.
+
+#### 2. Optional stopping (peeking)
+
+**Optional stopping (peeking)**—checking a standard fixed-horizon $p$-value every day and stopping as soon as $p \lt 0.05$—is like **rolling a fair six-sided die over and over until a six pops up, stopping immediately, and declaring the die loaded**. Under the null hypothesis (zero true lift), a single check has a 5% false-positive rate. Checking 20 times as data accumulates gives the random walk 20 chances to briefly dip below $p = 0.05$, driving your actual false-positive rate past 25%!
+
+If your team needs to monitor tests live, use **group sequential testing** (such as O'Brien–Fleming alpha-spending boundaries, which require very strict $p$-values early on) or **always-valid confidence sequences** (mSPRT)—never unadjusted peeking. Let us simulate peeking right now and plot the damage:
+
+```python
+rng = np.random.default_rng(42)
+n_max = 2_000
+check_points = np.arange(100, n_max + 1, 50)
+
+# Left panel: one A/A null trajectory that falsely crosses p < 0.05
+ctrl_one = rng.normal(0, 1, size=n_max)
+trt_one = rng.normal(0, 1, size=n_max)
+p_trace = []
+for k in check_points:
+    _, pval = stats.ttest_ind(trt_one[:k], ctrl_one[:k], equal_var=False)
+    p_trace.append(pval)
+
+# Right panel: empirical false-positive rate vs number of peeks (400 A/A trials)
+n_trials = 400
+peek_counts = [1, 2, 5, 10, 20, 40]
+all_ctrl = rng.normal(0, 1, size=(n_trials, n_max))
+all_trt = rng.normal(0, 1, size=(n_trials, n_max))
+
+fp_rates = []
+for m in peek_counts:
+    grid = np.linspace(100, n_max, m, dtype=int)
+    false_pos = 0
+    for trial in range(n_trials):
+        hit = False
+        for k in grid:
+            diff = all_trt[trial, :k].mean() - all_ctrl[trial, :k].mean()
+            se = np.sqrt(
+                all_trt[trial, :k].var(ddof=1) / k
+                + all_ctrl[trial, :k].var(ddof=1) / k
+            )
+            if abs(diff / se) > 1.96:
+                hit = True
+                break
+        false_pos += int(hit)
+    fp_rates.append(false_pos / n_trials)
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.6))
+axes[0].plot(check_points, p_trace, color="tab:blue", lw=1.8)
+axes[0].axhline(0.05, color="tab:red", ls="--", lw=1.2, label="alpha = 0.05")
+axes[0].set_xlabel("Users per arm")
+axes[0].set_ylabel("Two-sided p-value")
+axes[0].set_title("Single A/A test: running p-value")
+axes[0].set_ylim(0, 1.0)
+axes[0].legend(frameon=False)
+
+axes[1].plot(peek_counts, [r * 100 for r in fp_rates], "o-", color="tab:red", lw=2)
+axes[1].axhline(5.0, color="gray", ls="--", lw=1.1, label="Nominal 5%")
+axes[1].set_xlabel("Number of peeks")
+axes[1].set_ylabel("False-positive rate (%)")
+axes[1].set_title("Peeking inflates false positives (400 A/A sims)")
+axes[1].set_ylim(0, 40)
+axes[1].legend(frameon=False)
+
+fig.tight_layout()
+plt.show()
+
+for m, rate in zip(peek_counts, fp_rates, strict=True):
+    print(f"peeks={m:2d} -> false-positive rate={rate:.1%}")
+```
+
+```text title="Output"
+peeks= 1 -> false-positive rate=5.5%
+peeks= 2 -> false-positive rate=9.2%
+peeks= 5 -> false-positive rate=13.8%
+peeks=10 -> false-positive rate=19.8%
+peeks=20 -> false-positive rate=24.0%
+peeks=40 -> false-positive rate=25.2%
+```
+
+<Figure src="generated/foundations-deep-dive/51-causal-inference-and-experimentation/index/fig-01.png" alt="Two-panel plot: left panel shows a single A/A null experiment running p-value fluctuating across 2,000 users per arm; right panel shows the empirical false-positive rate climbing steeply from 5.5 percent at 1 peek to 25.2 percent at 40 peeks." caption="Optional stopping turns a nominal 5% false-positive rate into a false-positive factory as the number of peeks grows." />
+
+#### 3. Novelty and primacy effects
+
+Even a valid, SRM-free, non-peeked experiment can mislead if you stop after three days:
+
+- **Novelty effect:** curious users click a shiny new button just to see what it does; lift spikes in week 1 and fades toward zero by week 3.
+- **Primacy effect:** habitual power users stumble over a relocated menu; lift looks negative in week 1 before turning positive once muscle memory adapts.
+
+To diagnose both, slice the treatment effect by **new users vs. returning users** and plot daily lift by **days since first exposure** across at least one full weekly business cycle (often 2–4 weeks).
+
+#### 4. CUPED variance reduction
+
+Waiting for enough traffic to detect a +1% lift can take months. **CUPED** (*Controlled-experiment Using Pre-Experiment Data*) cuts the wait time without changing the experiment. Think of **timing runners in new shoes after subtracting each runner's baseline time from last month's race**: fast runners are still fast and slow runners are still slow, so removing each person's pre-experiment baseline strips away huge person-to-person noise and lets the shoe's true effect shine through!
+
+For any **strictly pre-experiment** covariate $X_i$ (collected *before* randomization so $\mathbb{E}[X \mid T = 1] = \mathbb{E}[X \mid T = 0]$), define the CUPED-adjusted outcome:
+
+$$
+Y^{\text{CUPED}}_i = Y_i - \theta\,(X_i - \bar{X}), \qquad \theta = \frac{\operatorname{Cov}(Y, X)}{\operatorname{Var}(X)}
+$$
+
+Because $\mathbb{E}[X_i - \bar{X} \mid T = 1] - \mathbb{E}[X_i - \bar{X} \mid T = 0] = 0$, the difference in CUPED means is **strictly unbiased** for the ATE, while its variance drops by the squared correlation $\rho^2 = \operatorname{Corr}(Y, X)^2$:
+
+$$
+\operatorname{Var}(Y^{\text{CUPED}}) = (1 - \rho^2)\,\operatorname{Var}(Y)
+$$
+
+<Aside type="tip" title="Pause and predict">
+
+Suppose a customer's pre-experiment 28-day spend correlates with their experiment-period spend at $\rho = 0.70$. Roughly how much variance does CUPED remove, and by what factor does it cut the sample size needed for the same statistical power?
+
+*Think before reading on:* $\rho^2 = 0.70^2 = 0.49$, so CUPED removes **49% of the variance**—meaning you achieve the same precision with **half as many users** (or run the experiment in half the time) for free!
+
+</Aside>
+
+### Multi-armed bandits: balancing exploration and exploitation
+
+**Guiding question:** *Suppose you are testing three homepage headlines during a 48-hour flash sale. A fixed 33/33/33 A/B/C test keeps sending two-thirds of your shoppers to losing headlines until the sale is over. Can an algorithm learn which headline wins and shift traffic to it automatically?*
+
+Yes—that is a **multi-armed bandit**. Named after a row of slot machines ("one-armed bandits") with unknown payout rates $\mu_1, \dots, \mu_K$, a bandit continuously balances two competing urges:
+
+- **Exploration:** pulling less-tested arms to reduce uncertainty about their true payout rates.
+- **Exploitation:** pulling the arm that currently looks best to harvest immediate rewards.
+
+We grade a bandit by its **cumulative regret** after $T$ rounds—the total expected reward lost relative to an oracle that always pulled the best arm $\mu^* = \max_a \mu_a$:
+
+$$
+R_T = \sum_{t=1}^{T} (\mu^* - \mu_{a_t})
+$$
+
+Three classic bandit algorithms dominate practice, alongside fixed-horizon A/B testing:
+
+| Strategy | Selection rule at round $t$ | Strength | Trade-off |
+|---|---|---|---|
+| **Fixed A/B/C** | Uniform $1/K$ split for all $T$ rounds | Clean unbiased ATE, simple subgroup analysis | Linear regret $O(T)$—never stops feeding losers |
+| **$\epsilon$-greedy** | Random arm with prob $\epsilon$; best empirical mean with prob $1 - \epsilon$ | Trivial to implement | Linear regret unless $\epsilon$ decays; wastes exploration on obvious losers |
+| **UCB1** | $\arg\max_a \left(\hat{\mu}_a + \sqrt{\frac{2\ln t}{N_a}}\right)$ | Logarithmic regret $O(\ln T)$, deterministic | Sensitive to batch delays; assumes bounded $[0, 1]$ rewards |
+| **Thompson sampling** | Sample $\tilde{\theta}_a \sim \text{Beta}(\alpha_a, \beta_a)$; pick $\arg\max_a \tilde{\theta}_a$ | Optimal $O(\ln T)$ regret, naturally handles batch updates | Needs a likelihood/prior model (Beta–Binomial for binary conversion) |
+
+Look closely at **Thompson sampling**—it connects directly to the Beta–Binomial Bayesian updating you mastered in [module 49](/foundations-deep-dive/49-probability-and-bayesian-statistics/)! Start each arm $a$ with a flat $\text{Beta}(1, 1)$ prior. Each time arm $a$ yields a conversion ($r = 1$), increment $\alpha_a \leftarrow \alpha_a + 1$; on a non-conversion ($r = 0$), increment $\beta_a \leftarrow \beta_a + 1$. On each new visit, draw one plausible conversion rate $\tilde{\theta}_a \sim \text{Beta}(\alpha_a, \beta_a)$ from every arm's posterior and show the arm with the highest draw. Early on, wide posteriors naturally explore; as data accumulates, the winning arm's posterior tightens above the rest and claims nearly all traffic!
+
+Let us race all four strategies on a 3-arm conversion problem (true conversion rates 9%, 11%, and 14%) over 2,000 visitors:
+
+```python
+def run_bandit_sim(
+    true_rates: list[float], n_rounds: int, seed: int = 42
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    rng = np.random.default_rng(seed)
+    k = len(true_rates)
+    best_rate = max(true_rates)
+    # Pre-draw uniform thresholds so all strategies face the same latent visitors
+    u_draws = rng.random((n_rounds, k))
+    results: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+    for name in ("Fixed A/B/C", "Epsilon-greedy (0.1)", "UCB1", "Thompson sampling"):
+        alg_rng = np.random.default_rng(seed + 100)
+        counts = np.zeros(k, dtype=int)
+        wins = np.zeros(k, dtype=int)
+        regret = np.zeros(n_rounds)
+
+        for t in range(n_rounds):
+            if name == "Fixed A/B/C":
+                arm = t % k
+            elif name == "Epsilon-greedy (0.1)":
+                if t < k:
+                    arm = t
+                elif alg_rng.random() < 0.1:
+                    arm = int(alg_rng.integers(k))
+                else:
+                    arm = int(np.argmax(wins / counts))
+            elif name == "UCB1":
+                if t < k:
+                    arm = t
+                else:
+                    means = wins / counts
+                    bonus = np.sqrt(2.0 * np.log(t + 1) / counts)
+                    arm = int(np.argmax(means + bonus))
+            else:
+                samples = alg_rng.beta(wins + 1, (counts - wins) + 1)
+                arm = int(np.argmax(samples))
+
+            reward = int(u_draws[t, arm] < true_rates[arm])
+            counts[arm] += 1
+            wins[arm] += reward
+            regret[t] = best_rate - true_rates[arm]
+
+        results[name] = (np.cumsum(regret), counts)
+    return results
+
+
+true_p = [0.09, 0.11, 0.14]
+strategies = ("Fixed A/B/C", "Epsilon-greedy (0.1)", "UCB1", "Thompson sampling")
+n_reps = 30
+avg_regret = {name: np.zeros(2_000) for name in strategies}
+avg_best_share = {name: 0.0 for name in strategies}
+for rep in range(n_reps):
+    res = run_bandit_sim(true_p, n_rounds=2_000, seed=rep)
+    for name in strategies:
+        avg_regret[name] += res[name][0] / n_reps
+        avg_best_share[name] += (res[name][1][2] / 2_000 * 100) / n_reps
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.6))
+colors = {
+    "Fixed A/B/C": "gray",
+    "Epsilon-greedy (0.1)": "tab:orange",
+    "UCB1": "tab:green",
+    "Thompson sampling": "tab:blue",
+}
+for name in strategies:
+    axes[0].plot(avg_regret[name], label=name, color=colors[name], lw=2)
+axes[0].set_xlabel("Visitor round t")
+axes[0].set_ylabel("Mean cumulative regret")
+axes[0].set_title("Mean cumulative regret (30 runs, 2,000 rounds)")
+axes[0].legend(frameon=False, fontsize=8)
+
+axes[1].barh(
+    list(strategies),
+    [avg_best_share[n] for n in strategies],
+    color=[colors[n] for n in strategies],
+)
+axes[1].set_xlabel("Mean traffic to best arm (%)")
+axes[1].set_title("Best-arm share (true rates: 9%, 11%, 14%)")
+axes[1].set_xlim(0, 100)
+
+fig.tight_layout()
+plt.show()
+
+for name in strategies:
+    print(
+        f"{name:22s} mean regret={avg_regret[name][-1]:5.1f} | "
+        f"best-arm share={avg_best_share[name]:4.1f}%"
+    )
+```
+
+```text title="Output"
+Fixed A/B/C            mean regret= 53.4 | best-arm share=33.3%
+Epsilon-greedy (0.1)   mean regret= 33.3 | best-arm share=56.8%
+UCB1                   mean regret= 41.7 | best-arm share=46.1%
+Thompson sampling      mean regret= 23.2 | best-arm share=69.2%
+```
+
+<Figure src="generated/foundations-deep-dive/51-causal-inference-and-experimentation/index/fig-02.png" alt="Two-panel plot averaged over 30 runs: left panel shows mean cumulative regret climbing linearly for Fixed A/B/C while bending lowest for Thompson sampling, with Epsilon-greedy and UCB1 in between; right panel shows horizontal bars of mean traffic sent to the best 14-percent arm, highest for Thompson sampling and lowest at 33.3 percent for Fixed A/B/C." caption="Averaged over 30 runs, Thompson sampling achieves the lowest cumulative regret by rapidly shifting visitors toward the 14% winner." />
+
+**When to choose an A/B test over a bandit:** Use bandits for short-lived optimization (flash sales, headlines, push notifications) where minimizing lost conversions *during* the test matters most. Stick with fixed-horizon A/B tests for permanent product changes, delayed outcomes (like 90-day retention), or whenever you need unbiased confidence intervals across customer segments.
+
+### Observational causal inference I: regression adjustment, propensity scores, and IPW
+
+**Guiding question:** *What if you cannot run an A/B test at all—like estimating the effect of `has_autopay` on `churned` in `data/customers.csv`? How do you compare two groups that already differ dramatically in how they pay?*
+
+When you believe you have measured all major confounders $X$ (ignorability) and every subgroup appears in both arms (positivity), three workhorse estimators adjust for observed confounding:
+
+1. **Regression adjustment (G-computation):** Fit an outcome model $\hat{\mu}(X, T) = \widehat{\mathbb{E}}[Y \mid X, T]$. Then play "what-if" for *every* unit $i$: predict $\hat{\mu}(X_i, 1)$ (what if everyone got treatment?) and $\hat{\mu}(X_i, 0)$ (what if nobody did?), and average the difference:
+
+$$
+\widehat{\text{ATE}}_{\text{reg}} = \frac{1}{n}\sum_{i=1}^{n}\big(\hat{\mu}(X_i, 1) - \hat{\mu}(X_i, 0)\big)
+$$
+
+2. **Propensity score and Inverse Probability Weighting (IPW):** The **propensity score** is the conditional probability of treatment given observed confounders, $e(X_i) = P(T_i = 1 \mid X_i)$. By the Rosenbaum–Rubin theorem, conditioning on this single scalar balances *all* covariates in $X$.
+
+   **Inverse Probability Weighting (IPW)** uses $e(X_i)$ like **re-weighing a skewed crowd until both rooms have identical demographics before comparing their outcomes**. Suppose electronic-check customers rarely enable autopay ($e(X) = 0.16$). Each electronic-check customer who *does* enable autopay represents $1 / 0.16 = 6.25$ similar customers—so IPW gives them weight $w_i = 1 / e(X_i)$ in the treated room and gives control units weight $w_i = 1 / (1 - e(X_i))$. The stabilized **Hájek IPW estimator** normalizes weights within each arm:
+
+$$
+\widehat{\text{ATE}}_{\text{IPW}} = \frac{\sum_{i} \frac{T_i Y_i}{\hat{e}(X_i)}}{\sum_{i} \frac{T_i}{\hat{e}(X_i)}} - \frac{\sum_{i} \frac{(1 - T_i) Y_i}{1 - \hat{e}(X_i)}}{\sum_{i} \frac{1 - T_i}{1 - \hat{e}(X_i)}}
+$$
+
+3. **Doubly Robust / Augmented IPW (AIPW):** Combines both models! It starts with G-computation $\hat{\mu}(X_i, 1) - \hat{\mu}(X_i, 0)$ and adds an IPW residual correction term. Its superpower: AIPW is consistent if **either** the outcome model $\hat{\mu}$ **or** the propensity model $\hat{e}$ is correctly specified (you get two shots to be right!).
+
+Before trusting *any* IPW estimate, run **two mandatory diagnostics**:
+
+- **Overlap (positivity) plot:** Plot the distribution of $\hat{e}(X)$ for treated vs. control. If one arm piles up near `0.00` or `1.00` where the other arm has no units, positivity fails—IPW weights explode ($1/0.005 = 200$) and the data cannot support an ATE without trimming or redefining the estimand.
+- **Covariate balance via Standardized Mean Difference (SMD):** For each covariate $X_j$, measure the gap between treated and control means in pooled standard deviations:
+
+$$
+\text{SMD}_j = \frac{\bar{X}_{j,1} - \bar{X}_{j,0}}{\sqrt{\frac{1}{2}(s^2_{j,1} + s^2_{j,0})}}
+$$
+
+Plot $|\text{SMD}_j|$ before and after IPW in a **Love plot**. Standard practice requires every weighted covariate to satisfy $|\text{SMD}_j| \lt 0.10$.
+
+<Aside type="tip" title="Pause and predict">
+
+Suppose a subset of customers has estimated propensity score $\hat{e}(X) = 0.004$, and just two of those customers happen to be treated ($T = 1$). What weight does each of those two customers receive under IPW, and why is that dangerous?
+
+*Think before reading on:* Each gets weight $1 / 0.004 = 250$! Just two noisy observations suddenly count as 500 customers, causing the IPW estimator's variance to explode. That is why checking overlap and trimming extreme propensities (or using overlap weights) is essential.
+
+</Aside>
+
+Let us run both diagnostics live on `data/customers.csv` for `has_autopay` $\to$ `churned`!
+
+```python
+num_cols = [
+    "age",
+    "tenure_months",
+    "monthly_charges",
+    "support_tickets",
+    "logins_last_30d",
+    "avg_session_minutes",
+]
+cat_cols = ["payment_method", "contract", "plan", "region"]
+X_cust = pd.get_dummies(customers[num_cols + cat_cols], drop_first=True, dtype=float)
+t_auto = customers["has_autopay"].to_numpy()
+y_churn = customers["churned"].to_numpy()
+
+ps_pipe = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+ps_pipe.fit(X_cust, t_auto)
+ps = ps_pipe.predict_proba(X_cust)[:, 1]
+ipw_w = np.where(t_auto == 1, 1.0 / ps, 1.0 / (1.0 - ps))
+
+
+def calc_smd(x: np.ndarray, treat: np.ndarray, w: np.ndarray | None = None) -> float:
+    w1 = np.ones(treat.sum()) if w is None else w[treat == 1]
+    w0 = np.ones((1 - treat).sum()) if w is None else w[treat == 0]
+    x1, x0 = x[treat == 1], x[treat == 0]
+    m1, m0 = np.average(x1, weights=w1), np.average(x0, weights=w0)
+    v1 = np.average((x1 - m1) ** 2, weights=w1)
+    v0 = np.average((x0 - m0) ** 2, weights=w0)
+    return float((m1 - m0) / np.sqrt(0.5 * (v1 + v0)))
+
+
+smd_df = pd.DataFrame(
+    {
+        "feature": X_cust.columns,
+        "raw": [abs(calc_smd(X_cust[c].to_numpy(), t_auto)) for c in X_cust.columns],
+        "ipw": [
+            abs(calc_smd(X_cust[c].to_numpy(), t_auto, ipw_w)) for c in X_cust.columns
+        ],
+    }
+).sort_values("raw", ascending=True)
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
+bins = np.linspace(0.05, 0.95, 25)
+axes[0].hist(
+    ps[t_auto == 1], bins=bins, alpha=0.6, label="Autopay = 1", color="tab:blue"
+)
+axes[0].hist(
+    ps[t_auto == 0], bins=bins, alpha=0.6, label="Autopay = 0", color="tab:orange"
+)
+axes[0].set_xlabel("Estimated propensity score e(X)")
+axes[0].set_ylabel("Customer count")
+axes[0].set_title("Propensity score overlap (customers.csv)")
+axes[0].legend(frameon=False)
+
+top = smd_df.tail(10)
+y_pos = np.arange(len(top))
+axes[1].scatter(top["raw"], y_pos, color="tab:red", label="Unweighted", zorder=3)
+axes[1].scatter(top["ipw"], y_pos, color="tab:blue", label="IPW-weighted", zorder=3)
+axes[1].axvline(0.1, color="gray", ls="--", lw=1.2, label="|SMD| = 0.10")
+axes[1].set_yticks(y_pos)
+axes[1].set_yticklabels(top["feature"], fontsize=8)
+axes[1].set_xlabel("Absolute Standardized Mean Difference |SMD|")
+axes[1].set_title("Love plot: covariate balance before vs. after IPW")
+axes[1].legend(frameon=False, fontsize=8, loc="lower right")
+
+fig.tight_layout()
+plt.show()
+
+print(f"Propensity range: [{ps.min():.3f}, {ps.max():.3f}]")
+print(f"Max |SMD| raw={smd_df['raw'].max():.3f}, after IPW={smd_df['ipw'].max():.3f}")
+```
+
+```text title="Output"
+Propensity range: [0.085, 0.882]
+Max |SMD| raw=1.136, after IPW=0.020
+```
+
+<Figure src="generated/foundations-deep-dive/51-causal-inference-and-experimentation/index/fig-03.png" alt="Two-panel plot for customers.csv: left panel shows overlapping propensity score histograms for autopay and non-autopay customers spanning 0.08 to 0.88; right panel shows a Love plot where unweighted absolute SMD reaches 1.136 for electronic check and 0.585 for credit card, while every IPW-weighted SMD falls neatly below 0.02." caption="Propensity overlap is healthy across [0.08, 0.88], and IPW wipes out the massive payment-method imbalance." />
+
+Look at that Love plot: before weighting, `payment_method_electronic_check` has a massive $|\text{SMD}|$ above `1.1`—confirming why the raw five-point churn gap was heavily confounded by payment method! After IPW, every single feature collapses well below the `0.10` threshold.
+
+### Observational causal inference II: Difference-in-Differences and Instrumental Variables
+
+**Guiding question:** *Propensity scores and IPW only adjust for confounders you actually observed. What if an unmeasured confounder—like brand loyalty, neighborhood wealth, or seasonal demand—differs between groups?*
+
+Two classic quasi-experimental designs can still identify causal effects even in the presence of unobserved confounders—provided their structural assumptions hold!
+
+#### 1. Difference-in-Differences (DiD)
+
+When a treatment switches on at a known time for one group (treated) while a comparable group stays untreated (control), **Difference-in-Differences (DiD)** compares the pre-to-post *change* in the treated group against the simultaneous *change* in the control group:
+
+$$
+\widehat{\tau}_{\text{DiD}} = (\bar{Y}_{\text{treat, post}} - \bar{Y}_{\text{treat, pre}}) - (\bar{Y}_{\text{ctrl, post}} - \bar{Y}_{\text{ctrl, pre}})
+$$
+
+Why does this beat a simple before-vs-after comparison? Because subtracting the control group's trend removes shared shocks (like seasonality or macroeconomic swings), while subtracting each group's pre-period level removes **any time-invariant unobserved difference** between groups! In regression form, DiD is simply the interaction coefficient $\delta$ in:
+
+$$
+Y_{it} = \beta_0 + \beta_1\,\text{Treated}_i + \beta_2\,\text{Post}_t + \delta\,(\text{Treated}_i \times \text{Post}_t) + \varepsilon_{it}
+$$
+
+The make-or-break assumption is **parallel trends**: absent treatment, the treated and control groups would have moved along parallel paths into the post-period. You can never prove parallel trends in the post-period, but you *must* inspect pre-period trends (and run pre-period placebo tests) to see whether the two groups tracked each other before the shock.
+
+Look at `data/web_traffic.csv`: a major marketing campaign launched on **2024-04-08** (ISO week 15 of 2024). Traffic grew overall between 2023 and 2024, so comparing April 2024 directly to April 2023 mixes organic growth with campaign lift. Using ISO weeks 11–14 as the pre-period and 2023 as the control year (which had no April campaign) isolates the campaign's causal lift via DiD:
+
+```python
+web_clean = web.copy()
+web_clean["visits"] = web_clean["visits"].interpolate()
+web_clean["year"] = web_clean["date"].dt.year
+web_clean["iso_week"] = web_clean["date"].dt.isocalendar().week.astype(int)
+
+did_sub = web_clean[
+    web_clean["year"].isin([2023, 2024]) & web_clean["iso_week"].between(11, 15)
+]
+wk = did_sub.pivot_table(
+    index="iso_week", columns="year", values="visits", aggfunc="mean"
+)
+
+pre_gap = (wk.loc[11:14, 2024] - wk.loc[11:14, 2023]).mean()
+cf_w15 = wk.loc[15, 2023] + pre_gap
+did_lift = wk.loc[15, 2024] - cf_w15
+
+fig, ax = plt.subplots(figsize=(7.5, 3.8))
+ax.plot(wk.index, wk[2023], "o-", color="tab:gray", lw=2, label="2023 (control year)")
+ax.plot(
+    wk.index, wk[2024], "o-", color="tab:blue", lw=2, label="2024 (campaign in wk 15)"
+)
+ax.plot(
+    [14, 15],
+    [wk.loc[14, 2024], cf_w15],
+    "--",
+    color="tab:blue",
+    alpha=0.65,
+    label="Parallel-trends counterfactual",
+)
+ax.annotate(
+    "",
+    xy=(15, wk.loc[15, 2024]),
+    xytext=(15, cf_w15),
+    arrowprops={"arrowstyle": "<->", "color": "tab:red", "lw": 2},
+)
+ax.text(
+    14.88,
+    (wk.loc[15, 2024] + cf_w15) / 2,
+    f"DiD lift\n+{did_lift:,.0f}/day",
+    ha="right",
+    va="center",
+    color="tab:red",
+    fontsize=9,
+    fontweight="bold",
+)
+ax.axvline(14.5, color="lightgray", ls=":", lw=1.2)
+ax.set_xticks([11, 12, 13, 14, 15])
+ax.set_xlabel("ISO calendar week")
+ax.set_ylabel("Mean daily visits")
+ax.set_title("Difference-in-Differences: April 2024 campaign (web_traffic.csv)")
+ax.legend(frameon=False, fontsize=8, loc="upper left")
+fig.tight_layout()
+plt.show()
+
+print(f"Pre-period mean gap (2024 - 2023): +{pre_gap:,.1f} visits/day")
+print(f"Week 15 counterfactual: {cf_w15:,.1f} | Actual: {wk.loc[15, 2024]:,.1f}")
+print(f"DiD campaign lift: +{did_lift:,.1f} visits/day")
+```
+
+```text title="Output"
+Pre-period mean gap (2024 - 2023): +1,260.3 visits/day
+Week 15 counterfactual: 4,965.3 | Actual: 10,279.1
+DiD campaign lift: +5,313.9 visits/day
+```
+
+<Figure src="generated/foundations-deep-dive/51-causal-inference-and-experimentation/index/fig-04.png" alt="Line chart comparing mean daily visits across ISO weeks 11 to 15 for 2023 (gray) and 2024 (blue). Across pre-campaign weeks 11 to 14 the two lines run roughly parallel about 1,260 visits apart, then in week 15 the 2024 line surges to 10,279 while the dashed counterfactual sits at 4,965, showing a red DiD lift arrow of +5,314 visits per day." caption="Pre-campaign weeks 11–14 track closely in parallel, isolating a +5,314 visits/day DiD lift during the April 2024 campaign." />
+
+#### 2. Instrumental Variables (IV) intuition
+
+What if an unobserved confounder *also* varies over time (for example, ambitious users self-select into a coaching program right when their motivation peaks)? If you can find an **Instrumental Variable (IV)** $Z$—such as a randomized email nudge encouraging sign-up—that satisfies three strict conditions, you can still isolate a causal effect:
+
+1. **Relevance:** $Z$ strongly shifts treatment $T$ (check the first-stage $F$-statistic; rule of thumb $F \gt 10$ to avoid weak-instrument bias).
+2. **Independence:** $Z$ shares no unmeasured confounders with $Y$ (guaranteed if $Z$ is randomized).
+3. **Exclusion restriction:** $Z$ affects $Y$ **only** through $T$—no direct arrow $Z \rightarrow Y$. This assumption is *untestable* from data alone and must be defended with domain knowledge.
+
+For a binary instrument $Z$ and binary treatment $T$, the **Wald estimator** (equivalently **Two-Stage Least Squares, 2SLS**) simply scales the intent-to-treat outcome shift by the compliance rate:
+
+$$
+\widehat{\tau}_{\text{IV}} = \frac{\mathbb{E}[Y \mid Z = 1] - \mathbb{E}[Y \mid Z = 0]}{\mathbb{E}[T \mid Z = 1] - \mathbb{E}[T \mid Z = 0]}
+$$
+
+Notice what $\widehat{\tau}_{\text{IV}}$ estimates: the **Local Average Treatment Effect (LATE)** specifically for *compliers*—units whose treatment status changes because of the instrument $Z$.
+
+Watch 2SLS / Wald IV cut through massive unobserved confounding in an encouragement design where naive OLS fails badly:
+
+```python
+rng = np.random.default_rng(42)
+n = 40_000
+u_motiv = rng.normal(0, 1, size=n)  # Unobserved motivation confounder
+z_nudge = rng.binomial(1, 0.5, size=n)  # Randomized email encouragement (IV)
+
+# Treatment T (coaching adoption) depends on nudge Z AND unobserved motivation U
+p_adopt = 1.0 / (1.0 + np.exp(-(-0.8 + 1.4 * z_nudge + 1.8 * u_motiv)))
+t_adopt = rng.binomial(1, p_adopt)
+
+# Outcome Y (revenue): true causal effect of T is +2.0, confounded by +4.0 * U
+y_rev = 20.0 + 2.0 * t_adopt + 4.0 * u_motiv + rng.normal(0, 1, size=n)
+
+naive_ols = y_rev[t_adopt == 1].mean() - y_rev[t_adopt == 0].mean()
+itt_y = y_rev[z_nudge == 1].mean() - y_rev[z_nudge == 0].mean()
+first_stage = t_adopt[z_nudge == 1].mean() - t_adopt[z_nudge == 0].mean()
+wald_iv = itt_y / first_stage
+
+print("True causal effect: +2.000")
+print(f"Naive OLS (biased): {naive_ols:+.3f}")
+print(f"First stage (Z->T): {first_stage:+.3f} | ITT (Z->Y): {itt_y:+.3f}")
+print(f"Wald IV (2SLS):     {wald_iv:+.3f}")
+```
+
+```text title="Output"
+True causal effect: +2.000
+Naive OLS (biased): +6.492
+First stage (Z->T): +0.219 | ITT (Z->Y): +0.427
+Wald IV (2SLS):     +1.947
+```
+
+Naive OLS more than doubles the true `+2.0` effect because motivated users self-select into coaching. The randomized encouragement $Z$ only moves adoption by about 25 percentage points, yet dividing the intent-to-treat lift by that compliance rate lands right back near `+2.0`!
+
+#### Choosing the right causal method
+
+Use this decision tree whenever a stakeholder asks *"Did X cause Y?"*:
+
+```mermaid
+flowchart TD
+    Q1{"Can you randomize<br/>treatment assignment?"}
+    Q1 -->|Yes| Q2{"Optimize reward during test<br/>or clean causal inference?"}
+    Q2 -->|Optimize short-lived reward| B["Multi-Armed Bandit<br/>(Thompson / UCB1)"]
+    Q2 -->|Clean ATE & guardrails| AB["Randomized A/B Test<br/>(SRM + CUPED + Horizon)"]
+    Q1 -->|No| Q3{"Before/after shock with<br/>parallel-trends control group?"}
+    Q3 -->|Yes| DID["Difference-in-Differences<br/>(Verify pre-trends + placebo)"]
+    Q3 -->|No| Q4{"Valid exogenous instrument Z<br/>(relevance + exclusion)?"}
+    Q4 -->|Yes| IV["Instrumental Variables<br/>(Wald / 2SLS -> LATE)"]
+    Q4 -->|No| Q5{"All major confounders observed<br/>+ propensity overlap?"}
+    Q5 -->|Yes| IPW["Propensity Score / IPW / AIPW<br/>(Verify Love plot |SMD| < 0.1)"]
+    Q5 -->|No| STOP["Do not claim causality;<br/>run sensitivity analysis or design RCT"]
+```
+
+## Worked examples
+
+### Example 1 — Audit an online A/B test for SRM, peeking, and post-treatment CUPED bias
+
+**Goal:** Run a full trustworthiness audit on the checkout experiment in `data/ab_test.csv`, checking SRM, sequential peeking, and valid vs. invalid CUPED covariates.
+
+#### Step 1 — Run the SRM chi-square gate
+
+Compare observed control and treatment counts against the expected 50/50 split, and contrast that with a hypothetical 48/52 logging-bug split of the same size.
+
+```python
+counts = ab["group"].value_counts().sort_index()
+chi2_ok, p_ok = stats.chisquare(
+    [counts["control"], counts["treatment"]], f_exp=[5000, 5000]
+)
+chi2_bad, p_bad = stats.chisquare([4800, 5200], f_exp=[5000, 5000])
+
+print(
+    f"ab_test.csv split: control={counts['control']}, "
+    f"treatment={counts['treatment']}"
+)
+print(f"SRM check (ab_test):   chi2={chi2_ok:.4f}, p={p_ok:.4f} -> PASS")
+print(f"SRM check (48/52 bug): chi2={chi2_bad:.4f}, p={p_bad:.2e} -> FAIL (halt!)")
+```
+
+```text title="Output"
+ab_test.csv split: control=5002, treatment=4998
+SRM check (ab_test):   chi2=0.0016, p=0.9681 -> PASS
+SRM check (48/52 bug): chi2=16.0000, p=6.33e-05 -> FAIL (halt!)
+```
+
+`data/ab_test.csv` passes SRM cleanly ($p = 0.9681$). By contrast, a mere 2-point split drift (`4800` vs `5200`) produces $p \approx 6 \times 10^{-5}$, immediately halting analysis before a bad launch decision can happen.
+
+#### Step 2 — Inspect the running $p$-value vs. the fixed-horizon result
+
+Order users by `user_id` (`U00001`..`U10000`) and check how the two-proportion z-test evolves at 2,000-user checkpoints.
+
+```python
+t_ab = (ab["group"] == "treatment").to_numpy()
+y_ab = ab["converted"].to_numpy()
+
+for n_sub in (2_000, 4_000, 6_000, 8_000, 10_000):
+    t_s, y_s = t_ab[:n_sub], y_ab[:n_sub]
+    p1, p0 = y_s[t_s].mean(), y_s[~t_s].mean()
+    n1, n0 = t_s.sum(), (~t_s).sum()
+    p_pool = (y_s[t_s].sum() + y_s[~t_s].sum()) / n_sub
+    se_pool = np.sqrt(p_pool * (1 - p_pool) * (1 / n1 + 1 / n0))
+    z_stat = (p1 - p0) / se_pool
+    pval = 2 * stats.norm.sf(abs(z_stat))
+    print(
+        f"n={n_sub:5d} | lift={(p1 - p0) * 100:+.2f} pp | "
+        f"z={z_stat:+.2f} | p={pval:.4f}"
+    )
+```
+
+```text title="Output"
+n= 2000 | lift=+2.73 pp | z=+1.98 | p=0.0479
+n= 4000 | lift=+2.57 pp | z=+2.60 | p=0.0092
+n= 6000 | lift=+2.19 pp | z=+2.72 | p=0.0065
+n= 8000 | lift=+1.34 pp | z=+1.93 | p=0.0542
+n=10000 | lift=+1.55 pp | z=+2.49 | p=0.0129
+```
+
+At the full pre-registered horizon ($n = 10{,}000$), treatment lifts conversion by `+1.55` percentage points ($z = 2.49$, $p = 0.0129$). Notice how noisy the lift and $p$-value are early on—peeking at intermediate checkpoints risks stopping prematurely on a fluke or giving up too early on a real winner.
+
+#### Step 3 — Contrast valid pre-experiment CUPED vs. post-treatment mediator bias
+
+Apply CUPED first using true pre-experiment features (`device` and `country`), then repeat the mistake of plugging in the post-treatment mediator `time_on_page_s`.
+
+```python
+def cuped_summary(y: np.ndarray, t: np.ndarray, x: np.ndarray) -> tuple[float, float]:
+    theta = np.cov(y, x, ddof=1)[0, 1] / np.var(x, ddof=1)
+    y_adj = y - theta * (x - x.mean())
+    ate = y_adj[t].mean() - y_adj[~t].mean()
+    se = np.sqrt(y_adj[t].var(ddof=1) / t.sum() + y_adj[~t].var(ddof=1) / (~t).sum())
+    return float(ate), float(se)
+
+
+ate_raw = y_ab[t_ab].mean() - y_ab[~t_ab].mean()
+se_raw = np.sqrt(
+    y_ab[t_ab].var(ddof=1) / t_ab.sum() + y_ab[~t_ab].var(ddof=1) / (~t_ab).sum()
+)
+
+X_pre = pd.get_dummies(
+    ab[["device", "country"]], drop_first=True, dtype=float
+).to_numpy()
+X_pre_c = np.column_stack([np.ones(len(ab)), X_pre])
+beta_pre, *_ = np.linalg.lstsq(X_pre_c, y_ab, rcond=None)
+ate_pre, se_pre = cuped_summary(y_ab, t_ab, X_pre_c @ beta_pre)
+
+ate_bad, se_bad = cuped_summary(y_ab, t_ab, ab["time_on_page_s"].to_numpy())
+
+print(
+    f"Raw unadjusted:           ATE={ate_raw * 100:+.2f} pp | "
+    f"SE={se_raw * 100:.3f} pp"
+)
+print(
+    f"Valid CUPED (dev+ctry):   ATE={ate_pre * 100:+.2f} pp | "
+    f"SE={se_pre * 100:.3f} pp"
+)
+print(
+    f"INVALID CUPED (time):     ATE={ate_bad * 100:+.2f} pp | "
+    f"SE={se_bad * 100:.3f} pp"
+)
+```
+
+```text title="Output"
+Raw unadjusted:           ATE=+1.55 pp | SE=0.623 pp
+Valid CUPED (dev+ctry):   ATE=+1.53 pp | SE=0.622 pp
+INVALID CUPED (time):     ATE=+0.10 pp | SE=0.599 pp
+```
+
+Using pre-experiment `device` and `country` leaves the ATE unbiased (`+1.53` pp vs `+1.55` pp). Plugging in post-treatment `time_on_page_s` **erases almost the entire real lift** down to `+0.10` pp because treatment shifted `time_on_page_s`!
+
+**Common mistakes:**
+
+- Running CUPED on an in-experiment behavioral metric (clicks, session length, pages viewed) instead of strictly pre-experiment data—this introduces mediator bias and hides real wins.
+- Ignoring a failing SRM check because the treatment lift looks exciting.
+
+### Example 2 — Cut experiment variance with pre-period CUPED
+
+**Goal:** Quantify how much variance and traffic CUPED saves on a realistic customer loyalty experiment grounded in real 2023 (pre-period) and 2024 (experiment-period) order counts from `data/sales.csv`.
+
+#### Step 1 — Build customer-level pre-period and post-period order counts
+
+Aggregate `data/sales.csv` by `(customer_id, year)` for customers who were active in 2023 and measure the pre-to-post correlation $\rho$.
+
+```python
+sales_yr = sales.assign(year=sales["order_date"].dt.year)
+cust_orders = (
+    sales_yr.groupby(["customer_id", "year"])["order_id"]
+    .nunique()
+    .unstack(fill_value=0)
+)
+active_23 = cust_orders[cust_orders[2023] > 0].copy()
+rho_orders = active_23[2023].corr(active_23[2024])
+
+print(f"Active 2023 customers: {len(active_23)}")
+print(
+    f"Mean orders: 2023={active_23[2023].mean():.2f}, "
+    f"2024={active_23[2024].mean():.2f}"
+)
+print(
+    f"Pre-post correlation rho={rho_orders:.3f} -> "
+    f"theoretical var drop={rho_orders**2:.1%}"
+)
+```
+
+```text title="Output"
+Active 2023 customers: 1923
+Mean orders: 2023=3.50, 2024=2.76
+Pre-post correlation rho=0.628 -> theoretical var drop=39.4%
+```
+
+Because frequent shoppers in 2023 stay frequent shoppers in 2024 ($\rho \approx 0.628$), 2023 order history is a strong pre-experiment covariate predicted to cut variance by nearly 40%.
+
+#### Step 2 — Compare raw vs. CUPED standard error and $t$-statistic
+
+Simulate a randomized 50/50 loyalty-email experiment adding a true `+0.25` orders per treated customer in 2024, and compare raw difference-in-means against CUPED.
+
+```python
+rng = np.random.default_rng(42)
+x_23 = active_23[2023].to_numpy(dtype=float)
+t_loy = rng.binomial(1, 0.5, size=len(active_23)).astype(bool)
+y_24 = active_23[2024].to_numpy(dtype=float) + np.where(t_loy, 0.25, 0.0)
+
+raw_diff = y_24[t_loy].mean() - y_24[~t_loy].mean()
+raw_se = np.sqrt(
+    y_24[t_loy].var(ddof=1) / t_loy.sum() + y_24[~t_loy].var(ddof=1) / (~t_loy).sum()
+)
+
+cup_diff, cup_se = cuped_summary(y_24, t_loy, x_23)
+var_red = 1.0 - (cup_se / raw_se) ** 2
+traffic_mult = (raw_se / cup_se) ** 2
+
+print(f"Raw:   ATE={raw_diff:+.3f} | SE={raw_se:.3f} | z={raw_diff / raw_se:.2f}")
+print(f"CUPED: ATE={cup_diff:+.3f} | SE={cup_se:.3f} | z={cup_diff / cup_se:.2f}")
+print(
+    f"Empirical variance reduction: {var_red:.1%} "
+    f"(equivalent to {traffic_mult:.2f}x traffic)"
+)
+```
+
+```text title="Output"
+Raw:   ATE=+0.126 | SE=0.133 | z=0.95
+CUPED: ATE=+0.252 | SE=0.104 | z=2.43
+Empirical variance reduction: 39.4% (equivalent to 1.65x traffic)
+```
+
+CUPED shrinks the standard error dramatically—raising the $z$-statistic and matching the precision you would otherwise need roughly `1.6x` more customers to buy!
+
+**Common mistakes:**
+
+- Fitting a separate $\theta$ inside treatment and control independently on small samples without centering, which can introduce slight finite-sample bias; estimate one pooled $\theta$ across all users (or use Lin's interacted regression estimator).
+
+### Example 3 — Compare Thompson sampling, UCB1, and A/B testing on checkout variants
+
+**Goal:** Benchmark fixed-horizon A/B/C testing, UCB1, and Beta–Binomial Thompson sampling across 100 Monte Carlo replications using conversion rates anchored to `data/ab_test.csv`.
+
+#### Step 1 — Extract realistic conversion rates from `data/ab_test.csv`
+
+Read the real control and treatment conversion rates from `ab_test.csv`, plus desktop treatment as a third high-converting candidate variant.
+
+```python
+r_ctrl = ab.loc[ab["group"] == "control", "converted"].mean()
+r_trt = ab.loc[ab["group"] == "treatment", "converted"].mean()
+desk_mask = (ab["group"] == "treatment") & (ab["device"] == "desktop")
+r_desk = ab.loc[desk_mask, "converted"].mean()
+arm_rates = [float(r_ctrl), float(r_trt), float(r_desk)]
+print("Benchmark arm rates:", [round(r, 4) for r in arm_rates])
+```
+
+```text title="Output"
+Benchmark arm rates: [0.1012, 0.1166, 0.1447]
+```
+
+The three realistic checkout conversion rates span roughly `10.1%`, `11.7%`, and `14.5%`.
+
+#### Step 2 — Run 100 replications and compare mean regret and best-arm share
+
+Average cumulative regret over 100 independent seeds so no single lucky draw skews our comparison.
+
+```python
+summary_rows = []
+for name in ("Fixed A/B/C", "Epsilon-greedy (0.1)", "UCB1", "Thompson sampling"):
+    regrets = []
+    best_pcts = []
+    for seed in range(100):
+        res = run_bandit_sim(arm_rates, n_rounds=1_500, seed=seed)
+        cum_reg, counts = res[name]
+        regrets.append(cum_reg[-1])
+        best_pcts.append(counts[2] / 1_500 * 100)
+    summary_rows.append(
+        {
+            "strategy": name,
+            "mean_regret": np.mean(regrets),
+            "sd_regret": np.std(regrets),
+            "best_arm_pct": np.mean(best_pcts),
+        }
+    )
+
+print(pd.DataFrame(summary_rows).to_string(index=False))
+```
+
+```text title="Output"
+            strategy  mean_regret  sd_regret  best_arm_pct
+         Fixed A/B/C       35.780  7.105e-15        33.333
+Epsilon-greedy (0.1)       28.204  2.017e+01        48.354
+                UCB1       30.422  2.967e+00        42.247
+   Thompson sampling       21.168  1.170e+01        58.530
+```
+
+Over 100 replications, Thompson sampling achieves the lowest mean cumulative regret and directs the largest share of shoppers to the winning variant—beating fixed A/B/C by roughly a factor of two to three on regret!
+
+**Common mistakes:**
+
+- Evaluating a bandit from a single random seed, where early unlucky misses can make even a strong algorithm look weak.
+- Using Thompson sampling's raw sample means as unbiased ATE estimates without adaptive weighting (adaptive sampling introduces downward bias on arms that were dropped early).
+
+### Example 4 — Expose confounding and Simpson's paradox in retail sales
+
+**Goal:** Untangle why deeper discounts look negatively correlated with revenue on individual order lines in `data/sales.csv`, yet *positively* correlated with daily store revenue—and adjust for the holiday-season confounder.
+
+#### Step 1 — Compare line-level vs. daily-level discount associations
+
+Compute mean revenue on discounted vs. full-price order lines, then aggregate to daily totals and check the correlation between `mean_discount` and daily revenue.
+
+```python
+line_rev = (
+    sales.assign(discounted=sales["discount"] > 0)
+    .groupby("discounted")["revenue"]
+    .mean()
+)
+daily_sales = (
+    sales.groupby("order_date")
+    .agg(
+        orders=("order_id", "nunique"),
+        revenue=("revenue", "sum"),
+        mean_discount=("discount", "mean"),
+    )
+    .reset_index()
+)
+daily_sales["month"] = daily_sales["order_date"].dt.month
+daily_sales["dow"] = daily_sales["order_date"].dt.day_of_week
+daily_sales["high_disc"] = (daily_sales["mean_discount"] > 0.06).astype(int)
+
+r_disc = daily_sales["mean_discount"].corr(daily_sales["revenue"])
+print("Order-line mean revenue (discounted=False vs True):")
+print(line_rev.round(2).to_dict())
+print(f"Daily corr(mean_discount, revenue): {r_disc:+.3f}")
+```
+
+```text title="Output"
+Order-line mean revenue (discounted=False vs True):
+{False: 182.39, True: 168.27}
+Daily corr(mean_discount, revenue): +0.273
+```
+
+On individual lines, discounting cuts revenue (`168.27` vs `182.39`), yet across days higher average discounts correlate positively with daily revenue (`r = +0.273`). Why? Because the store runs deep discounts on **promo days and in December**, when demand is already surging!
+
+#### Step 2 — Stratify by December vs. non-December and adjust with OLS
+
+Compare high-discount vs. normal-discount days overall and inside December vs. non-December, then compare naive OLS against OLS adjusted for calendar month and day of week.
+
+```python
+print("Pooled daily revenue by high_disc:")
+print(daily_sales.groupby("high_disc")["revenue"].agg(["count", "mean"]).round(1))
+
+daily_sales["is_dec"] = (daily_sales["month"] == 12).astype(int)
+print("\nStratified by December (is_dec):")
+dec_tbl = daily_sales.groupby(["is_dec", "high_disc"])["revenue"].agg(["count", "mean"])
+print(dec_tbl.round(1))
+
+# OLS slope of daily revenue per +0.01 (1 percentage point) mean_discount
+y_d = daily_sales["revenue"].to_numpy()
+d_pct = daily_sales["mean_discount"].to_numpy() * 100.0
+X_naive = np.column_stack([np.ones(len(daily_sales)), d_pct])
+slope_naive = np.linalg.lstsq(X_naive, y_d, rcond=None)[0][1]
+
+cal = pd.get_dummies(
+    daily_sales[["month", "dow"]].astype(str), drop_first=True, dtype=float
+)
+X_adj = np.column_stack([np.ones(len(daily_sales)), d_pct, cal.to_numpy()])
+slope_adj = np.linalg.lstsq(X_adj, y_d, rcond=None)[0][1]
+print(
+    f"\nOLS revenue per +1 pp discount: naive={slope_naive:+,.1f} | "
+    f"cal-adjusted={slope_adj:+,.1f}"
+)
+```
+
+```text title="Output"
+Pooled daily revenue by high_disc:
+           count    mean
+high_disc
+0            707  4778.1
+1             24  9101.0
+
+Stratified by December (is_dec):
+                  count    mean
+is_dec high_disc
+0      0            653  4445.8
+       1             16  9337.3
+1      0             54  8796.0
+       1              8  8628.2
+
+OLS revenue per +1 pp discount: naive=+560.4 | cal-adjusted=+304.7
+```
+
+Inside December, high-discount days actually earn slightly *less* than normal December days (`8,628` vs `8,796`), reversing the pooled pattern! Even after adjusting for month and day of week, notice that Black Friday and Summer Sale spikes still sit inside `high_disc`—reminding us that unmeasured promo-event hype can still confound observational price elasticity!
+
+**Common mistakes:**
+
+- Treating observational correlations between price/discount and sales volume as causal elasticity without modeling why discounts were turned on in the first place.
+
+### Example 5 — Estimate the causal effect of autopay on churn with IPW and AIPW
+
+**Goal:** Answer our opening question on `data/customers.csv`: how much of the raw `-4.93` percentage-point churn gap between autopay and non-autopay customers survives once we adjust for confounders via IPW, G-computation, and doubly robust AIPW with a bootstrap 95% confidence interval?
+
+#### Step 1 — Compute naive, Hájek IPW, G-computation, and AIPW estimates
+
+Reuse `X_cust`, `t_auto`, `y_churn`, and the propensity scores `ps` from the Concepts section, and fit an outcome model $\hat{\mu}(X, T)$ for G-computation and AIPW.
+
+```python
+naive_ate = y_churn[t_auto == 1].mean() - y_churn[t_auto == 0].mean()
+
+w1 = t_auto / ps
+w0 = (1 - t_auto) / (1 - ps)
+ipw_ate = (w1 * y_churn).sum() / w1.sum() - (w0 * y_churn).sum() / w0.sum()
+
+out_pipe = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+X_with_t = X_cust.assign(has_autopay=t_auto)
+out_pipe.fit(X_with_t, y_churn)
+
+mu1 = out_pipe.predict_proba(X_cust.assign(has_autopay=1))[:, 1]
+mu0 = out_pipe.predict_proba(X_cust.assign(has_autopay=0))[:, 1]
+gcomp_ate = float(np.mean(mu1 - mu0))
+
+aipw_scores = (
+    (mu1 - mu0)
+    + t_auto * (y_churn - mu1) / ps
+    - (1 - t_auto) * (y_churn - mu0) / (1 - ps)
+)
+aipw_ate = float(np.mean(aipw_scores))
+
+print(f"Naive diff:  {naive_ate * 100:+.2f} pp")
+print(f"Hajek IPW:   {ipw_ate * 100:+.2f} pp")
+print(f"G-comp ATE:  {gcomp_ate * 100:+.2f} pp")
+print(f"AIPW (DR):   {aipw_ate * 100:+.2f} pp")
+```
+
+```text title="Output"
+Naive diff:  -4.93 pp
+Hajek IPW:   -2.79 pp
+G-comp ATE:  -2.01 pp
+AIPW (DR):   -2.38 pp
+```
+
+Roughly half of the raw `-4.93` pp gap disappears once we balance `payment_method` and the other covariates! All three adjusted estimators agree closely around `-2.0` to `-2.8` percentage points.
+
+#### Step 2 — Compute a bootstrap 95% confidence interval for Hájek IPW
+
+Resample customers with replacement 150 times—refitting the propensity score model inside every bootstrap replicate so uncertainty in $\hat{e}(X)$ is propagated honestly!
+
+```python
+rng = np.random.default_rng(42)
+X_mat = X_cust.to_numpy()
+boot_ipw = []
+for _ in range(150):
+    idx = rng.integers(0, len(X_mat), size=len(X_mat))
+    tb, yb = t_auto[idx], y_churn[idx]
+    model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+    model.fit(X_mat[idx], tb)
+    eb = np.clip(model.predict_proba(X_mat[idx])[:, 1], 0.02, 0.98)
+    bw1, bw0 = tb / eb, (1 - tb) / (1 - eb)
+    boot_ipw.append((bw1 * yb).sum() / bw1.sum() - (bw0 * yb).sum() / bw0.sum())
+
+lo, hi = np.percentile(boot_ipw, [2.5, 97.5])
+print(
+    f"Hajek IPW ATE: {ipw_ate * 100:+.2f} pp | "
+    f"95% bootstrap CI: [{lo * 100:+.2f}, {hi * 100:+.2f}] pp"
+)
+```
+
+```text title="Output"
+Hajek IPW ATE: -2.79 pp | 95% bootstrap CI: [-5.29, -0.38] pp
+```
+
+Because the 95% confidence interval stays strictly below zero (and never reaches `-4.93` pp), we can report to the VP of Product that autopay plausibly reduces churn by roughly 2–3 percentage points—not 5—under the assumption that no unmeasured confounders remain.
+
+**Common mistakes:**
+
+- Bootstrapping IPW *without* refitting the propensity score model inside each resample, which understates uncertainty.
+- Skipping the Love plot and overlap histogram, leaving severe imbalance or exploding weights hidden.
+
+### Example 6 — Measure campaign lift with Difference-in-Differences and audit an IV candidate
+
+**Goal:** Estimate the causal effect of the April 2024 marketing campaign on both `visits` and `signups` in `data/web_traffic.csv` using DiD regression, validate with a pre-period placebo test, and critically evaluate whether `campaign` satisfies the IV exclusion restriction for `visits -> signups`.
+
+#### Step 1 — Run a Difference-in-Differences OLS regression on visits and signups
+
+Use ISO weeks 11–14 as the pre-period (`post = 0`), week 15 as the campaign period (`post = 1`), 2023 as control (`treated = 0`), and 2024 as treated (`treated = 1`).
+
+```python
+did_df = did_sub.copy()
+did_df["treated"] = (did_df["year"] == 2024).astype(float)
+did_df["post"] = (did_df["iso_week"] == 15).astype(float)
+did_df["did_term"] = did_df["treated"] * did_df["post"]
+
+X_did = np.column_stack(
+    [np.ones(len(did_df)), did_df["treated"], did_df["post"], did_df["did_term"]]
+)
+for target in ("visits", "signups"):
+    y_t = did_df[target].to_numpy(dtype=float)
+    beta = np.linalg.lstsq(X_did, y_t, rcond=None)[0]
+    resid = y_t - X_did @ beta
+    s2 = float((resid @ resid) / (len(y_t) - X_did.shape[1]))
+    se_did = float(np.sqrt(s2 * np.linalg.inv(X_did.T @ X_did)[3, 3]))
+    print(f"{target:8s} DiD lift: {beta[3]:+8.1f}/day (SE={se_did:6.1f})")
+```
+
+```text title="Output"
+visits   DiD lift:  +5313.9/day (SE= 950.9)
+signups  DiD lift:   +129.8/day (SE=  20.2)
+```
+
+Both `visits` (`+5,314/day`) and `signups` (`+129.8/day`) jump far above their pre-period year-over-year gap.
+
+#### Step 2 — Run a pre-period placebo DiD test
+
+Pretend the campaign happened one week *earlier* (ISO week 14 vs. weeks 11–13, dropping week 15). If parallel trends hold, the placebo DiD should be statistically indistinguishable from zero!
+
+```python
+placebo = did_df[did_df["iso_week"] <= 14].copy()
+placebo["post"] = (placebo["iso_week"] == 14).astype(float)
+placebo["did_term"] = placebo["treated"] * placebo["post"]
+
+Xp = np.column_stack(
+    [np.ones(len(placebo)), placebo["treated"], placebo["post"], placebo["did_term"]]
+)
+yp = placebo["visits"].to_numpy(dtype=float)
+bp = np.linalg.lstsq(Xp, yp, rcond=None)[0]
+rp = yp - Xp @ bp
+se_p = float(np.sqrt(((rp @ rp) / (len(yp) - 4)) * np.linalg.inv(Xp.T @ Xp)[3, 3]))
+t_p = bp[3] / se_p
+print(f"Placebo DiD (week 14): {bp[3]:+.1f} visits/day (SE={se_p:.1f}, t={t_p:+.2f})")
+```
+
+```text title="Output"
+Placebo DiD (week 14): +103.8 visits/day (SE=257.9, t=+0.40)
+```
+
+The placebo DiD is tiny (`+103.8` visits/day, $|t| = 0.40$), giving strong supporting evidence that 2023 and 2024 tracked in parallel before the April campaign!
+
+#### Step 3 — Audit whether `campaign` is a valid Instrumental Variable for `visits -> signups`
+
+Suppose someone proposes using high-spend campaign days (`marketing_spend > 2000`) as an instrument $Z$ to measure the causal effect of an extra visit on `signups`. Check **relevance** (first stage) AND inspect whether campaign visitors look like organic visitors on `bounce_rate` and `signup_rate` (exclusion restriction check!).
+
+```python
+web_clean["campaign"] = (web_clean["marketing_spend"] > 2000).astype(int)
+web_clean["signup_rate"] = web_clean["signups"] / web_clean["unique_visitors"]
+
+cols_iv = ["visits", "signups", "bounce_rate", "signup_rate"]
+g_iv = web_clean.groupby("campaign")[cols_iv].mean()
+print(g_iv.round(4))
+
+wald_ratio = (g_iv.loc[1, "signups"] - g_iv.loc[0, "signups"]) / (
+    g_iv.loc[1, "visits"] - g_iv.loc[0, "visits"]
+)
+print(f"\nWald ratio (extra signups per extra visit): {wald_ratio:.5f}")
+```
+
+```text title="Output"
+            visits  signups  bounce_rate  signup_rate
+campaign
+0         4216.144   69.621        0.431        0.022
+1         8757.882  168.853        0.515        0.025
+
+Wald ratio (extra signups per extra visit): 0.02185
+```
+
+Look closely at `bounce_rate` and `signup_rate`: during campaigns, `bounce_rate` jumps from `0.431` to `0.515` AND `signup_rate` rises from `0.022` to `0.025`! That means the campaign directly changes *visitor composition and landing-page conversion behavior*—not just raw visit count. Relevance holds strongly (`+4,542` visits/day), but the **exclusion restriction is likely violated** ($Z \rightarrow \text{signups}$ directly via campaign creative and landing pages). This is why domain auditing beats blind Wald ratios every time!
+
+**Common mistakes:**
+
+- Skipping pre-period trend checks and placebo tests in DiD—non-parallel pre-trends make the DiD estimate meaningless.
+- Computing a Wald / 2SLS ratio without asking whether the instrument can affect the outcome through any channel besides the treatment (violating the exclusion restriction).
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Stopping an A/B test on the first day $p \lt 0.05$ | False-positive rate balloons to 20–35%; launched "wins" vanish in production | Pre-register sample size and horizon, or use group sequential / always-valid boundaries |
+| Ignoring a Sample Ratio Mismatch (SRM) | Split is 48/52 yet z-test runs anyway; lift reflects a logging or crash bug | Gate every experiment with a chi-square SRM test ($p \lt 0.001$ = automatic halt) |
+| Putting a post-treatment variable into CUPED or regression | Real treatment lift shrinks or reverses (mediator / collider bias) | Allow only covariates recorded *strictly before* treatment assignment |
+| Controlling for a collider (e.g., filtering to active buyers) | Independent variables suddenly look negatively correlated | Draw the causal DAG first; never condition on a common effect of $T$ and $Y$ |
+| Running IPW without checking propensity overlap | A few units get weights of 100+; ATE swings wildly across resamples | Plot propensity histograms, check `min`/`max`, and trim extreme tails or use overlap weights |
+| Skipping a covariate balance check after weighting | Propensity model is misspecified and confounding remains | Build a Love plot and verify every weighted covariate has $\lvert\text{SMD}\rvert \lt 0.10$ |
+| Assuming DiD works when treated and control already diverged pre-period | Post-period "lift" is just a continuation of pre-existing growth | Plot pre-period trajectories and run a pre-period placebo DiD test |
+| Using a weak or leaky Instrumental Variable | Massive standard errors or biased LATE even with huge $N$ | Verify first-stage $F \gt 10$ and defend the exclusion restriction with domain logic |
+
+## Where this is used beyond data science
+
+- **Product engineering and feature flags:** Every major web and mobile rollout (checkout flows, search rankers, onboarding wizards) runs behind SRM-gated feature flags, CUPED variance reduction, and guardrail metrics before scaling to 100% of users.
+- **Clinical trials and epidemiology:** Potential outcomes, randomization, group sequential stopping rules (O'Brien–Fleming bounds so trials can halt early for overwhelming efficacy or harm), and propensity score weighting form the regulatory backbone of drug approval and observational medicine.
+- **Economics and public policy:** Minimum-wage evaluations, job-training programs, and tax incentives rely on Difference-in-Differences (comparing neighboring states before and after policy shifts) and Instrumental Variables (such as lottery drafts or randomized eligibility nudges).
+- **Marketing attribution and ad-tech:** Incrementality lift tests, geo-level Difference-in-Differences experiments, and contextual multi-armed bandits allocate ad budgets to campaigns that genuinely cause new purchases rather than taking credit for customers who would have bought anyway.
+
+## Summary
+
+- Causal inference asks what happens under an **intervention** ($Y(1) - Y(0)$), not merely what correlates with $Y$ in observed data; selection bias separates observed group differences from true causal effects.
+- **Causal DAGs** tell you what to condition on: adjust for **confounders** ($T \leftarrow Z \rightarrow Y$), leave **mediators** ($T \rightarrow M \rightarrow Y$) alone for total effects, and never condition on **colliders** ($T \rightarrow C \leftarrow Y$).
+- Trustworthy online experiments enforce an **SRM gate** ($p \ge 0.001$), avoid **unadjusted peeking**, check **novelty effects**, and accelerate power with **strictly pre-experiment CUPED** ($\text{var reduction} = \rho^2$).
+- **Multi-armed bandits** (UCB1, Beta–Binomial Thompson sampling) slash cumulative regret compared to fixed A/B tests by shifting traffic toward winners while exploring uncertain arms.
+- In observational studies, **IPW** and **doubly robust AIPW** adjust for *observed* confounders—always verified with propensity overlap plots and $|\text{SMD}| \lt 0.10$ Love plots—while **DiD** (parallel trends) and **IV** (relevance + exclusion restriction) handle specific forms of *unobserved* confounding.
+
+## Self-check questions
+
+**Q1.** What is the difference between ATE and ATT, and when are they equal?
+
+<details>
+<summary>Answer</summary>
+
+ATE is $\mathbb{E}[Y(1) - Y(0)]$ over the entire population, while ATT is $\mathbb{E}[Y(1) - Y(0) \mid T = 1]$ over the subset that actually received treatment. They are equal when treatment is randomly assigned (so treated units represent the whole population) or when individual treatment effects are constant across everyone.
+
+</details>
+
+**Q2.** Why can a perfectly randomized 50/50 A/B test still produce a biased estimate if SUTVA fails?
+
+<details>
+<summary>Answer</summary>
+
+SUTVA requires no interference between units. In social networks, two-sided marketplaces, or shared-inventory stores, treating one user alters outcomes for control users (spillover or cannibalization), violating $Y_i(T_1, \dots, T_n) = Y_i(T_i)$. Cluster randomization (by city, store, or network community) is used to mitigate interference.
+
+</details>
+
+**Q3.** Draw the DAG rule for each of the three motifs: confounder, mediator, and collider. Which one should you condition on when estimating a total causal effect?
+
+<details>
+<summary>Answer</summary>
+
+Condition **only** on confounders ($T \leftarrow Z \rightarrow Y$) to close backdoor paths. Do **not** condition on mediators ($T \rightarrow M \rightarrow Y$), which blocks part of the total effect, and do **not** condition on colliders ($T \rightarrow C \leftarrow Y$), which opens a spurious association.
+
+</details>
+
+**Q4.** Your A/B test targets a 50/50 split on 20,000 visitors, and you observe 9,700 control and 10,300 treatment users. What should you do first?
+
+<details>
+<summary>Answer</summary>
+
+Run an SRM chi-square goodness-of-fit test: $\chi^2 = (9700 - 10000)^2/10000 + (10300 - 10000)^2/10000 = 18.0$, giving $p \approx 2.2 \times 10^{-5} \lt 0.001$. Halt analysis and debug the randomization, redirect, bot filter, or telemetry bug before trusting any conversion metric.
+
+</details>
+
+**Q5.** Why does checking a fixed-horizon $p$-value every day and stopping once $p \lt 0.05$ inflate the false-positive rate?
+
+<details>
+<summary>Answer</summary>
+
+Under the null hypothesis, the running test statistic behaves like a random walk that has a 5% chance of exceeding the threshold at any single check, but a much higher cumulative probability of crossing it *at least once* across many checks. Use pre-registered horizons or sequential boundaries instead.
+
+</details>
+
+**Q6.** A teammate proposes using in-experiment `time_on_page_s` as a CUPED covariate because it correlates strongly with `converted` ($r = 0.28$). Why must you reject this?
+
+<details>
+<summary>Answer</summary>
+
+CUPED requires a strictly **pre-experiment** covariate that is independent of treatment assignment ($\mathbb{E}[X \mid T = 1] = \mathbb{E}[X \mid T = 0]$). Because `time_on_page_s` is measured during the experiment and affected by treatment, subtracting it biases the ATE by removing part of the treatment effect.
+
+</details>
+
+**Q7.** How does Beta–Binomial Thompson sampling balance exploration and exploitation without an explicit tuning parameter like $\epsilon$?
+
+<details>
+<summary>Answer</summary>
+
+Each arm maintains a $\text{Beta}(\alpha_a, \beta_a)$ posterior over its conversion rate. Arms with few pulls have wide posteriors that occasionally draw high values (automatic exploration), while arms with many pulls have narrow posteriors centered near their true rate so the best arm wins almost every draw (automatic exploitation).
+
+</details>
+
+**Q8.** What two diagnostics must you inspect before reporting an IPW causal estimate?
+
+<details>
+<summary>Answer</summary>
+
+(1) **Propensity score overlap (positivity):** verify that treated and control propensity distributions share common support without extreme scores near 0 or 1 that cause exploding weights. (2) **Covariate balance (Love plot):** verify that weighted Standardized Mean Differences satisfy $|\text{SMD}| \lt 0.10$ across all confounders.
+
+</details>
+
+**Q9.** What kind of unobserved confounding does Difference-in-Differences eliminate, and what kind can still break it?
+
+<details>
+<summary>Answer</summary>
+
+DiD eliminates **time-invariant** unobserved differences between treated and control groups (such as permanent baseline size or location) as well as shared time shocks. It still fails if an unobserved **time-varying** shock hits only the treated group at the same time as treatment, violating the parallel-trends assumption.
+
+</details>
+
+**Q10.** Why is the Instrumental Variables exclusion restriction harder to verify than relevance?
+
+<details>
+<summary>Answer</summary>
+
+Relevance ($Z$ shifts $T$) can be tested directly in the data with the first-stage $F$-statistic ($F \gt 10$). The exclusion restriction ($Z$ affects $Y$ *only* through $T$, with no direct $Z \rightarrow Y$ path) involves unobserved counterfactual paths and cannot be proven statistically—it must be justified from domain knowledge and experimental design.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m51" />
+
+## Next steps
+
+- Practice causal DAGs, SRM, peeking, CUPED, bandits, IPW, DiD, and IV in [51. Causal inference and modern experimentation — Exercises](/foundations-deep-dive/51-causal-inference-and-experimentation/exercises/).
+- Build the end-to-end Causal & Experimentation Decision Suite in [51. Causal inference and modern experimentation — Project](/foundations-deep-dive/51-causal-inference-and-experimentation/project/).
+- Keep formulas, DAG rules, and checklists handy in [51. Causal inference and modern experimentation — Cheat sheet](/foundations-deep-dive/51-causal-inference-and-experimentation/cheatsheet/).
+- Continue to [52. Generalized linear models and survival analysis](/foundations-deep-dive/52-glms-and-survival-analysis/).

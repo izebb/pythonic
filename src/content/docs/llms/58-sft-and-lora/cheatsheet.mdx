@@ -1,0 +1,191 @@
+---
+title: "58. Supervised fine-tuning and LoRA — Cheat sheet"
+description: Quick reference for chat templates, -100 prompt loss masking, block-diagonal sequence packing, LoRA from scratch, rank and target-module sizing, exact adapter merging, DoRA, QLoRA, and Hugging Face peft mappings.
+sidebar:
+  order: 4
+---
+
+The essentials of [module 58](/llms/58-sft-and-lora/) on one page: every SFT, packing, LoRA, merging, DoRA, and `peft` pattern paired with verified PyTorch snippets.
+
+## Quick lookup
+
+| I want to… | Use… | Formula / Note |
+|---|---|---|
+| format a chat turn with atomic role markers | `[USER_ID] + prompt + [ASST_ID] + reply + [EOS_ID]` | never omit `<\|eos\|>` on assistant turns |
+| mask user prompt tokens from SFT loss | `y_tgt = [t if is_asst else -100 ...]` | `F.cross_entropy(..., ignore_index=-100)` |
+| shift multi-turn labels without off-by-one bugs | build `is_asst` on full `tokens`, then slice `[1:]` | predicts first reply token from `<\|assistant\|>` |
+| build a 2D block-diagonal packed causal mask | `torch.tril(ones) & (doc_ids[:, None] == doc_ids[None, :])` | blocks cross-document attention leaks |
+| reset positions inside packed sequences | `pos_ids = [0..L1-1, 0..L2-1, ...]` | required alongside the block-diagonal mask |
+| estimate Full FT mixed-precision AdamW memory | `16 * N` bytes | 2B wt + 2B grad + 4B fp32 master + 8B moments |
+| count LoRA parameters on one linear layer | `r * (d_in + d_out)` | fraction $r(d_{\text{in}}+d_{\text{out}}) / (d_{\text{in}} d_{\text{out}})$ |
+| initialize LoRA for step-0 base equivalence | `kaiming_uniform_(A)` and `zeros_(B)` | never zero both $A$ and $B$ (dead saddle!) |
+| scale LoRA bypass output | `(alpha / r) * ((x @ A.T) @ B.T)` | typical convention: $\alpha = 2r$ (scaling $= 2$) |
+| choose strong LoRA target modules | `q_proj, k_proj, v_proj, o_proj, up_proj, down_proj` | Attn + FFN strongly beats `Q/V` alone |
+| merge LoRA into base weights for zero latency | `W_merged = W_0 + (alpha / r) * (B @ A)` | verify with `torch.allclose(..., atol=1e-5)` |
+| serve $K$ tenants on one GPU | keep frozen $W_0$ + hot-swap tiny $(A_k, B_k)$ | VRAM $\approx \text{Base} + K \cdot \text{Adapter}$ |
+| decouple weight magnitude from direction | **DoRA**: $m \odot (W_0 + \frac{\alpha}{r}BA) / \|W_0 + \frac{\alpha}{r}BA\|_c$ | `LoraConfig(..., use_dora=True)` |
+| fine-tune a 70B base model on one 48 GB GPU | **QLoRA**: 4-bit NF4 frozen $W_0$ + 16-bit LoRA | base dequantized on the fly during matmul |
+
+## Chat templates and prompt loss masking (`-100`)
+
+```python
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+# Atomic special tokens: 0=PAD, 1=USER, 2=ASST, 3=EOS, 4..9=words
+USER_ID, ASST_ID, EOS_ID = 1, 2, 3
+
+
+def mask_multiturn(turns: list[tuple[str, list[int]]]) -> tuple[list[int], list[int]]:
+    toks, sup = [], []
+    for role, body in turns:
+        if role == "user":
+            toks.extend([USER_ID] + body)
+            sup.extend([False] * (1 + len(body)))
+        else:
+            toks.extend([ASST_ID] + body + [EOS_ID])
+            sup.extend([False] + [True] * (len(body) + 1))
+    x_in = toks[:-1]
+    y_tgt = [t if keep else -100 for t, keep in zip(toks[1:], sup[1:])]
+    return x_in, y_tgt
+
+
+turns = [("user", [4, 5]), ("assistant", [6]), ("user", [7]), ("assistant", [8])]
+x_in, y_tgt = mask_multiturn(turns)
+print("x_in :", x_in)
+print("y_tgt:", y_tgt)
+print("supervised_positions:", [i for i, t in enumerate(y_tgt) if t != -100])
+```
+
+```text title="Output"
+x_in : [1, 4, 5, 2, 6, 3, 1, 7, 2, 8]
+y_tgt: [-100, -100, -100, 6, 3, -100, -100, -100, 8, 3]
+supervised_positions: [3, 4, 8, 9]
+```
+
+## Sequence packing and block-diagonal masks
+
+```python
+def build_packed_causal_mask(doc_ids: torch.Tensor) -> torch.Tensor:
+    seq_len = doc_ids.shape[0]
+    causal = torch.tril(torch.ones(seq_len, seq_len, dtype=torch.bool))
+    same_doc = doc_ids.unsqueeze(1) == doc_ids.unsqueeze(0)
+    return causal & same_doc
+
+
+# Two packed docs of lengths 4 and 3 (sentinel -1 for padding)
+doc_ids = torch.tensor([0, 0, 0, 0, 1, 1, 1])
+pos_ids = torch.tensor([0, 1, 2, 3, 0, 1, 2])
+naive = torch.tril(torch.ones(7, 7, dtype=torch.bool))
+packed = build_packed_causal_mask(doc_ids)
+
+leaks_blocked = int((naive & ~packed).sum().item())
+print(
+    f"allowed_naive={int(naive.sum())}, allowed_packed={int(packed.sum())}, "
+    f"leaks_blocked={leaks_blocked}"
+)
+print(f"pos_ids={pos_ids.tolist()}")
+```
+
+```text title="Output"
+allowed_naive=28, allowed_packed=16, leaks_blocked=12
+pos_ids=[0, 1, 2, 3, 0, 1, 2]
+```
+
+## LoRA from scratch and exact adapter merging
+
+```python
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        self.base = base
+        self.scaling = alpha / r
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.lora_A = nn.Parameter(torch.empty(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + self.scaling * ((x @ self.lora_A.T) @ self.lora_B.T)
+
+    def merge(self) -> nn.Linear:
+        out = nn.Linear(
+            self.base.in_features,
+            self.base.out_features,
+            bias=self.base.bias is not None,
+        )
+        with torch.no_grad():
+            delta = self.scaling * (self.lora_B @ self.lora_A)
+            out.weight.copy_(self.base.weight + delta)
+            if self.base.bias is not None and out.bias is not None:
+                out.bias.copy_(self.base.bias)
+        return out
+
+
+base = nn.Linear(64, 64, bias=False)
+lora = LoRALinear(base, r=4, alpha=8.0)
+x = torch.randn(3, 64)
+step0_diff = (lora(x) - base(x)).abs().max().item()
+
+# Simulate trained B, then merge and check exact equivalence
+with torch.no_grad():
+    lora.lora_B.normal_(0.0, 0.05)
+merged = lora.merge()
+merge_diff = (lora(x) - merged(x)).abs().max().item()
+
+base_n = base.weight.numel()
+lora_n = lora.lora_A.numel() + lora.lora_B.numel()
+match = torch.allclose(lora(x), merged(x), atol=1e-5)
+print(f"base={base_n}, lora={lora_n} ({100 * lora_n / base_n:.1f}%)")
+print(f"step0_diff={step0_diff:.2e}, merge_diff={merge_diff:.2e}, match={match}")
+```
+
+```text title="Output"
+base=4096, lora=512 (12.5%)
+step0_diff=0.00e+00, merge_diff=2.01e-07, match=True
+```
+
+## DoRA, QLoRA, and Hugging Face `peft` mapping
+
+| Variant | Weight formula / storage | Extra inference latency after merge? | Best used when… |
+|---|---|---|---|
+| **Full SFT** | Update full $W$ in bf16 + fp32 AdamW | None | Abundant VRAM & large diverse SFT dataset |
+| **LoRA** | $W_0 + \frac{\alpha}{r}BA$ ($W_0$ frozen bf16) | None (when merged) | Standard PEFT, multi-tenant hot-swapping |
+| **DoRA** | $m \odot \frac{W_0 + \frac{\alpha}{r}BA}{\|W_0 + \frac{\alpha}{r}BA\|_c}$ | None (when merged) | Closing the quality gap at very low ranks ($r = 4$–$8$) |
+| **QLoRA** | 4-bit NF4 frozen $W_0$ + 16-bit $(A, B)$ | Depends on 4-bit vs. merged bf16 export | Single-GPU fine-tuning of 13B–70B+ models |
+
+Production Hugging Face `peft` recipe (display-only):
+
+```python norun title="peft LoraConfig + merge_and_unload"
+from peft import LoraConfig, get_peft_model
+
+cfg = LoraConfig(
+    r=8,
+    lora_alpha=16,
+    lora_dropout=0.05,
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"],
+    use_dora=False,  # True enables DoRA
+    task_type="CAUSAL_LM",
+)
+model = get_peft_model(base_model, cfg)
+model.print_trainable_parameters()
+# After training:
+merged = model.merge_and_unload()
+```
+
+## Gotchas
+
+- **Forgetting `<|eos|>` in assistant targets:** The assistant outputs the right answer and never stops generating until hitting `max_new_tokens`.
+- **Shifting the `-100` mask the wrong way:** Always build the assistant boolean mask aligned to the *full* token sequence first, then slice both `tokens[1:]` and `mask[1:]` together.
+- **Packing without `pos_ids` reset:** Even with a block-diagonal attention mask, forgetting to reset `pos_ids` to `0, 1, 2, ...` per packed document corrupts RoPE or positional embeddings for every document after the first.
+- **Zero-initializing both $A$ and $B$:** Both gradients vanish identically on step 1; initialize $A$ randomly (Kaiming uniform) and $B$ to exact zeros.
+- **Leaving base weights unfrozen in AdamW:** Always freeze base parameters (`requires_grad = False`) and pass only `[p for p in model.parameters() if p.requires_grad]` to the optimizer.
+- **Holding `alpha` fixed while sweeping `r`:** Changing $r$ without adjusting `alpha` silently rescales $\alpha / r$ and confounds rank capacity with learning-rate step size; keep $\alpha = 2r$ (or rsLoRA $\alpha / \sqrt{r}$).
+- **Double-merging an adapter in place:** Adding $\frac{\alpha}{r}BA$ into $W_0$ twice doubles the adapter delta; replace `LoRALinear` with a fresh `nn.Linear` or guard with a boolean `merged` flag.

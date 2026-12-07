@@ -1,0 +1,482 @@
+---
+title: "55. Attention mechanisms from scratch — Mini-project"
+description: Build the Attention Mechanics Lab—a tested PyTorch attention library implementing MHA, GQA, MQA, Cross-Attention, and block-tiled causal FlashAttention, verified for numerical equivalence and benchmarked on real product reviews.
+sidebar:
+  order: 3
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Figure from '~/components/Figure.astro';
+
+## Brief
+
+Before assembling a full GPT architecture in [module 56](/llms/56-transformer-and-gpt-architecture/), you need a rock-solid, thoroughly verified attention library whose shapes, masks, RoPE rotations, head-sharing logic, and online-softmax tiling you trust completely.
+
+Build the **Attention Mechanics Lab** (`attention_lab.py`), a self-contained PyTorch module and test harness with four components:
+
+1. **Unified Self-Attention with RoPE (`GroupedQueryAttention` + `MultiHeadAttention` + `MultiQueryAttention`):** Support arbitrary `d_model`, `n_heads`, and `n_kv_heads` (covering MHA when $H_{kv} = H_q$, GQA when $1 \lt H_{kv} \lt H_q$, and MQA when $H_{kv} = 1$), RoPE on $Q$ and $K$, causal masking, key-padding masking, and an optional `use_flash=True` path backed by your own block-tiled online-softmax kernel.
+2. **Cross-Attention (`CrossAttention`):** Support rectangular $(T_q \times T_{kv})$ attention so product catalog queries from `data/products.csv` attend over customer reviews from `data/reviews.csv` with key-padding mask support.
+3. **Block-Tiled Causal FlashAttention (`flash_causal_attention`):** Compute exact causal scaled dot-product attention in pure PyTorch over $(B_q \times B_{kv})$ tiles via online softmax without ever allocating a $T \times T$ score matrix.
+4. **Verification Suite & Visual Dashboard:** Prove exact numerical equivalence across all variants ($\lt 10^{-5}$), verify zero future leakage and zero `<PAD>` leakage, compute KV-cache memory savings for a 32-layer 8B-class model, and render a 3-panel diagnostic dashboard featuring multi-head attention heatmaps on a real review from `data/reviews.csv`.
+
+## Dataset
+
+This project uses two course datasets documented in the [data dictionary](/start-here/data-dictionary/):
+
+| File | Rows | Role in the lab |
+|---|---:|---|
+| `data/reviews.csv` | 3,000 | Real product reviews (`review_id`, `product_id`, `product`, `rating`, `text`); read with `keep_default_na=False` |
+| `data/products.csv` | 30 | Product catalog (`product_id`, `product`, `category`, `unit_price`) supplying cross-attention queries |
+
+## Requirements
+
+Your implementation must:
+
+1. Implement `apply_rope(x, base=10000.0)` operating on `(B, H, T, d_head)` tensors and apply it strictly to $Q$ and $K$ (never $V$).
+2. Implement `flash_causal_attention(q, k, v, block_q=16, block_kv=16)` using online softmax (`m_i`, `l_i`, `acc`, and $\alpha = \exp(m_{\text{old}} - m_{\text{new}})$) without materializing any `(T, T)` score tensor.
+3. Implement `AttentionBlock(d_model, n_heads, n_kv_heads, use_rope=True)` supporting MHA (`n_kv_heads == n_heads`), GQA (`1 < n_kv_heads < n_heads`), and MQA (`n_kv_heads == 1`) with both `"naive"` and `"flash"` causal backends plus optional key-padding masks.
+4. Implement `CrossAttention(d_model, n_heads)` taking separate `x_q` (`(B, T_q, C)`) and `x_kv` (`(B, T_kv, C)`) inputs with optional `kv_pad_mask`, returning `(out, weights)`.
+5. Run an automated verification suite asserting:
+   - **GQA $\equiv$ MHA** when $H_{kv} = H_q$ (`max abs diff < 1e-6`).
+   - **GQA $\equiv$ MQA** when $H_{kv} = 1$ (`max abs diff < 1e-6`).
+   - **FlashAttention $\equiv$ Naive Causal Attention $\equiv$ PyTorch SDPA** on both divisible and uneven sequence lengths (`T = 50`, `block_q = 16`, `block_kv = 12`, `max abs diff < 1e-5`).
+   - **Causal future-perturbation invariance:** modifying token `t_future` leaves outputs at positions `0..t_future - 1` bit-for-bit identical (`diff == 0.0`).
+   - **Padding isolation:** real query tokens place exactly `0.0` attention weight on `<PAD>` keys and produce zero `NaN` values.
+6. Compute exact FP16 KV-cache memory (GB) for a 32-layer, $H_q = 32$, $d_{\text{head}} = 128$ model across MHA ($H_{kv} = 32$), GQA-8 ($H_{kv} = 8$), GQA-4 ($H_{kv} = 4$), and MQA ($H_{kv} = 1$) at $T = 65{,}536$.
+7. Run cross-attention matching `Slim Fit Jeans` (`P013`) aspect queries against review `R00283` and report the top-attended review tokens.
+8. Generate a 3-panel Matplotlib figure showing:
+   - **Panel 1:** Multi-head causal attention heatmap (2 contrasting heads side-by-side or averaged with sharp contrast—here two distinct detective heads: Negation vs. Aspect/Contrast) on real review `R00283` (`Slim Fit Jeans`).
+   - **Panel 2:** KV-cache memory savings (GB at 64K context, FP16) across MHA, GQA-8, GQA-4, and MQA.
+   - **Panel 3:** Peak score-buffer elements per head (log scale) for Naive $O(T^2)$ vs. Tiled FlashAttention ($16 \times 16$) across sequence lengths $T \in [32, 2048]$.
+
+## Step plan
+
+<Steps>
+
+1. **Write the shared RoPE and online-softmax FlashAttention primitives.** Test `flash_causal_attention` first on a small random tensor against `F.scaled_dot_product_attention(..., is_causal=True)` to verify `max_diff < 1e-5`.
+
+2. **Build `AttentionBlock` for MHA, GQA, and MQA.** Project $Q$ to `n_heads * d_head` and $K, V$ to `n_kv_heads * d_head`, apply RoPE to $Q$ and $K$, expand $K, V$ via `repeat_interleave`, and branch cleanly between `"naive"` (supporting arbitrary key-padding masks and returning attention weights) and `"flash"` (tiled causal streaming).
+
+3. **Build `CrossAttention`.** Accept separate `x_q` and `x_kv` tensors plus `kv_pad_mask` (with no causal mask), verifying rectangular `(B, H, T_q, T_kv)` attention weights.
+
+4. **Write the automated equivalence and invariance test suite.** Run all five assertions (MHA/GQA/MQA equivalence, Flash vs. Naive vs. SDPA on uneven `T=50`, future-token perturbation invariance, and padded-batch zero-leakage).
+
+5. **Run real-data review diagnostics.** Load `data/reviews.csv` and `data/products.csv`, score `Slim Fit Jeans` (`P013`) queries against review `R00283` with `CrossAttention`, and build two interpretable causal heads on `R00283` (Negation/Contrast vs. Aspect/Fit).
+
+6. **Compute KV-cache benchmarks and render the 3-panel dashboard.** Display the two review attention maps / KV-cache comparison / $O(T^2)$ vs. $O(B^2)$ tile memory scaling in one clean figure with `fig.tight_layout()` and `plt.show()`.
+
+</Steps>
+
+A starter skeleton:
+
+```python norun title="attention_lab.py (starter)"
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def apply_rope(x: torch.Tensor, base: float = 10000.0) -> torch.Tensor:
+    # TODO: apply pairwise rotary embeddings to (B, H, T, d_head)
+    raise NotImplementedError
+
+
+def flash_causal_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_q: int = 16,
+    block_kv: int = 16,
+) -> torch.Tensor:
+    # TODO: block-tiled causal attention with online softmax rescaling
+    raise NotImplementedError
+
+
+class AttentionBlock(nn.Module):
+    def __init__(
+        self, d_model: int, n_heads: int, n_kv_heads: int, use_rope: bool = True
+    ) -> None:
+        super().__init__()
+        # TODO: initialize W_Q, W_K, W_V, W_O for MHA / GQA / MQA
+        raise NotImplementedError
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        causal: bool = True,
+        key_pad_mask: torch.Tensor | None = None,
+        backend: str = "naive",
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # TODO: project, RoPE, repeat_interleave KV, run naive or flash backend
+        raise NotImplementedError
+
+
+class CrossAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        # TODO: initialize W_Q, W_K, W_V, W_O for cross-attention
+        raise NotImplementedError
+```
+
+## Rubric
+
+| Criterion | Meets expectations | Exceeds expectations |
+|---|---|---|
+| **MHA / GQA / MQA library** | Clean `AttentionBlock` handling $H_{kv} \in \{H_q, \text{group}, 1\}$ with RoPE on $Q, K$ only | Shares one unified class with strict divisibility validation and both `"naive"` and `"flash"` backends |
+| **FlashAttention kernel** | Block-tiled online softmax matches naive causal attention to $\lt 10^{-5}$ on divisible lengths | Also handles uneven lengths (`T=50`, rectangular `16x12` tiles) and skips upper-triangular KV tiles |
+| **Masking & Cross-Attention** | Causal, padding, and rectangular cross-attention produce zero `NaN`s and zero leakage | Includes future-perturbation invariance test (`0.0` diff) and real `products.csv` $\to$ `reviews.csv` alignment |
+| **Benchmarking & visual report** | Accurate KV-cache math and readable multi-panel Matplotlib figure | Compares KV-cache GB, $O(T^2)$ vs. $O(B^2)$ tile scaling, and interpretable review attention patterns clearly |
+
+## Stretch goals
+
+- Add **sliding-window causal masking** (`window_size: int | None = None`) to both `"naive"` and `"flash"` backends (skipping KV tiles outside `[q_start - window_size + 1, q_end)`!).
+- Extend `AttentionBlock` to accept an optional `past_kv: tuple[torch.Tensor, torch.Tensor] | None` cache and return updated `(k_cache, v_cache)` for single-token decoding (previewing [module 57](/llms/57-pretraining-and-decoding/)).
+- Compare PyTorch's `F.scaled_dot_product_attention` speed against your pure-Python tiled loop and naive attention across $T \in \{64, 256, 512\}$.
+
+## Reference solution
+
+<details>
+<summary>Reference solution</summary>
+
+```python
+import math
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv")
+
+
+def apply_rope(x: torch.Tensor, base: float = 10000.0) -> torch.Tensor:
+    """Apply Rotary Positional Embeddings to (B, H, T, d_head)."""
+    _, _, T, d_head = x.shape
+    half = d_head // 2
+    idx = torch.arange(0, half, dtype=x.dtype, device=x.device)
+    freqs = 1.0 / (base ** (idx / half))
+    angles = torch.outer(torch.arange(T, dtype=x.dtype, device=x.device), freqs)
+    cos = angles.cos()[None, None, :, :]
+    sin = angles.sin()[None, None, :, :]
+    x_even, x_odd = x[..., 0::2], x[..., 1::2]
+    out_even = x_even * cos - x_odd * sin
+    out_odd = x_even * sin + x_odd * cos
+    return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
+
+
+def flash_causal_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_q: int = 16,
+    block_kv: int = 16,
+) -> torch.Tensor:
+    """Exact causal scaled dot-product attention via block-tiled online softmax."""
+    B, H, T, D = q.shape
+    scale = 1.0 / math.sqrt(D)
+    out = torch.zeros_like(q)
+
+    for qs in range(0, T, block_q):
+        qe = min(qs + block_q, T)
+        q_blk = q[:, :, qs:qe, :]
+        bq = qe - qs
+        m_i = torch.full((B, H, bq, 1), float("-inf"), dtype=q.dtype, device=q.device)
+        l_i = torch.zeros((B, H, bq, 1), dtype=q.dtype, device=q.device)
+        acc = torch.zeros((B, H, bq, D), dtype=q.dtype, device=q.device)
+        q_pos = torch.arange(qs, qe, device=q.device)[:, None]
+
+        for ks in range(0, qe, block_kv):
+            ke = min(ks + block_kv, T)
+            k_blk = k[:, :, ks:ke, :]
+            v_blk = v[:, :, ks:ke, :]
+            scores = (q_blk @ k_blk.transpose(-2, -1)) * scale
+            k_pos = torch.arange(ks, ke, device=q.device)[None, :]
+            scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+
+            m_new = torch.maximum(m_i, scores.max(dim=-1, keepdim=True).values)
+            alpha = torch.exp(m_i - m_new)
+            p_blk = torch.exp(scores - m_new)
+            l_i = alpha * l_i + p_blk.sum(dim=-1, keepdim=True)
+            acc = alpha * acc + p_blk @ v_blk
+            m_i = m_new
+
+        out[:, :, qs:qe, :] = acc / l_i
+
+    return out
+
+
+class AttentionBlock(nn.Module):
+    """Unified MHA / GQA / MQA layer with RoPE and naive or FlashAttention backend."""
+
+    def __init__(
+        self, d_model: int, n_heads: int, n_kv_heads: int, use_rope: bool = True
+    ) -> None:
+        super().__init__()
+        if d_model % n_heads != 0 or n_heads % n_kv_heads != 0:
+            raise ValueError("Invalid n_heads / n_kv_heads divisibility")
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.group_size = n_heads // n_kv_heads
+        self.d_head = d_model // n_heads
+        self.use_rope = use_rope
+
+        kv_dim = n_kv_heads * self.d_head
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, kv_dim, bias=False)
+        self.w_v = nn.Linear(d_model, kv_dim, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        causal: bool = True,
+        key_pad_mask: torch.Tensor | None = None,
+        backend: str = "naive",
+        block_q: int = 16,
+        block_kv: int = 16,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        B, T, C = x.shape
+        q = self.w_q(x).view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x).view(B, T, self.n_kv_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(x).view(B, T, self.n_kv_heads, self.d_head).transpose(1, 2)
+
+        if self.use_rope:
+            q = apply_rope(q)
+            k = apply_rope(k)
+
+        if self.group_size > 1:
+            k = k.repeat_interleave(self.group_size, dim=1)
+            v = v.repeat_interleave(self.group_size, dim=1)
+
+        if backend == "flash":
+            if not causal or key_pad_mask is not None:
+                raise ValueError("Flash backend here expects unpadded causal input")
+            ctx = flash_causal_attention(q, k, v, block_q=block_q, block_kv=block_kv)
+            weights = None
+        else:
+            scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+            mask = torch.zeros((B, 1, T, T), dtype=torch.bool, device=x.device)
+            if causal:
+                ones = torch.ones(T, T, dtype=torch.bool, device=x.device)
+                mask = mask | torch.triu(ones, diagonal=1)[None, None]
+            if key_pad_mask is not None:
+                mask = mask | key_pad_mask[:, None, None, :]
+                eye = torch.eye(T, dtype=torch.bool, device=x.device)[None, None]
+                mask = mask & ~eye
+            scores = scores.masked_fill(mask, float("-inf"))
+            weights = F.softmax(scores, dim=-1)
+            ctx = weights @ v
+
+        merged = ctx.transpose(1, 2).contiguous().view(B, T, C)
+        return self.w_o(merged), weights
+
+
+class CrossAttention(nn.Module):
+    """Multi-head cross-attention where queries attend to external key/value context."""
+
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.d_head = d_model // n_heads
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, d_model, bias=False)
+        self.w_v = nn.Linear(d_model, d_model, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self,
+        x_q: torch.Tensor,
+        x_kv: torch.Tensor,
+        kv_pad_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, T_q, C = x_q.shape
+        T_kv = x_kv.shape[1]
+        q = self.w_q(x_q).view(B, T_q, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x_kv).view(B, T_kv, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(x_kv).view(B, T_kv, self.n_heads, self.d_head).transpose(1, 2)
+
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        if kv_pad_mask is not None:
+            scores = scores.masked_fill(kv_pad_mask[:, None, None, :], float("-inf"))
+        weights = F.softmax(scores, dim=-1)
+        ctx = (weights @ v).transpose(1, 2).contiguous().view(B, T_q, C)
+        return self.w_o(ctx), weights
+
+
+# --- 1. Automated Verification Suite ---
+torch.manual_seed(42)
+x_test = torch.randn(2, 50, 32)
+mha_layer = AttentionBlock(d_model=32, n_heads=4, n_kv_heads=4, use_rope=True)
+gqa_layer = AttentionBlock(d_model=32, n_heads=4, n_kv_heads=2, use_rope=True)
+mqa_layer = AttentionBlock(d_model=32, n_heads=4, n_kv_heads=1, use_rope=True)
+
+with torch.no_grad():
+    out_mha_naive, _ = mha_layer(x_test, causal=True, backend="naive")
+    out_mha_flash, _ = mha_layer(
+        x_test, causal=True, backend="flash", block_q=16, block_kv=12
+    )
+    out_gqa_naive, _ = gqa_layer(x_test, causal=True, backend="naive")
+    out_gqa_flash, _ = gqa_layer(
+        x_test, causal=True, backend="flash", block_q=16, block_kv=12
+    )
+    out_mqa_naive, _ = mqa_layer(x_test, causal=True, backend="naive")
+    out_mqa_flash, _ = mqa_layer(
+        x_test, causal=True, backend="flash", block_q=16, block_kv=12
+    )
+
+    # Compare FlashAttention directly against PyTorch SDPA
+    q_sd = torch.randn(2, 4, 50, 16)
+    k_sd = torch.randn(2, 4, 50, 16)
+    v_sd = torch.randn(2, 4, 50, 16)
+    ref_sdpa = F.scaled_dot_product_attention(q_sd, k_sd, v_sd, is_causal=True)
+    got_flash = flash_causal_attention(q_sd, k_sd, v_sd, block_q=16, block_kv=12)
+
+    # Causal future-perturbation invariance
+    x_pert = x_test.clone()
+    x_pert[:, 30, :] += 12.0
+    out_pert, _ = gqa_layer(
+        x_pert, causal=True, backend="flash", block_q=16, block_kv=12
+    )
+
+    # Padding isolation test (sample 0 has 10 real tokens, sample 1 has 20)
+    x_pad = torch.randn(2, 20, 32)
+    pad_mask = torch.zeros(2, 20, dtype=torch.bool)
+    pad_mask[0, 10:] = True
+    _, w_pad = gqa_layer(x_pad, causal=True, key_pad_mask=pad_mask, backend="naive")
+
+diff_mha = float((out_mha_naive - out_mha_flash).abs().max())
+diff_gqa = float((out_gqa_naive - out_gqa_flash).abs().max())
+diff_mqa = float((out_mqa_naive - out_mqa_flash).abs().max())
+diff_sdpa = float((ref_sdpa - got_flash).abs().max())
+diff_causal = float((out_gqa_flash[:, :30, :] - out_pert[:, :30, :]).abs().max())
+pad_leak = float(w_pad[0, :, :10, 10:].sum())
+
+assert diff_mha < 1e-5 and diff_gqa < 1e-5 and diff_mqa < 1e-5
+assert diff_sdpa < 1e-5
+assert diff_causal == 0.0
+assert pad_leak == 0.0 and not bool(torch.isnan(w_pad).any())
+
+print(
+    f"Equivalence (T=50, 16x12): MHA={diff_mha:.2e} | GQA={diff_gqa:.2e} "
+    f"| MQA={diff_mqa:.2e} | SDPA={diff_sdpa:.2e}"
+)
+print(f"Causal future-leak diff: {diff_causal:.1e} | PAD weight leak: {pad_leak:.1f}")
+
+# --- 2. KV-Cache Benchmark (32 layers, H_q=32, d_head=128, FP16, T=65536) ---
+kv_configs = [("MHA (32)", 32), ("GQA-8 (8)", 8), ("GQA-4 (4)", 4), ("MQA (1)", 1)]
+kv_gbs = [
+    (2 * 32 * h_kv * 128 * 65536 * 2) / (1024**3) for _, h_kv in kv_configs
+]
+for (label, _), gb in zip(kv_configs, kv_gbs):
+    ratio = kv_gbs[0] / gb
+    print(f"KV cache @ 64K FP16 | {label:10s}: {gb:5.2f} GB ({ratio:4.1f}x smaller)")
+
+# --- 3. Real Product-to-Review Cross-Attention (P013 Slim Fit Jeans + R00283) ---
+r283 = reviews.loc[reviews["review_id"] == "R00283"].iloc[0]
+p013 = products.loc[products["product_id"] == "P013"].iloc[0]
+r283_toks = re.findall(r"[a-z']+", r283["text"].lower())
+
+aspect_queries = ["quality", "fit", "size", "sentiment"]
+lexicon = {
+    "quality": {"quality", "material", "feels", "premium"},
+    "fit": {"fit", "does", "not", "match"},
+    "size": {"size", "chart", "fit"},
+    "sentiment": {"sentiment", "however", "not", "bad", "great"},
+}
+
+
+def encode_concept(tok: str) -> list[float]:
+    return [1.0 if tok in lexicon[k] else 0.0 for k in aspect_queries] + [0.15] * 4
+
+
+xq_p = torch.tensor([[encode_concept(k) for k in aspect_queries]], dtype=torch.float32)
+xkv_r = torch.tensor([[encode_concept(t) for t in r283_toks]], dtype=torch.float32)
+cross_layer = CrossAttention(d_model=8, n_heads=2)
+with torch.no_grad():
+    for proj in (cross_layer.w_q, cross_layer.w_k, cross_layer.w_v, cross_layer.w_o):
+        proj.weight.copy_(torch.eye(8) * 2.4)
+    _, w_cr = cross_layer(xq_p, xkv_r)
+
+avg_cr = w_cr[0].mean(dim=0)
+print(f"\nCross-attention ({p013['product']} -> {r283['review_id']}):")
+for qi, q_name in enumerate(aspect_queries):
+    vals, idxs = avg_cr[qi].topk(3)
+    pairs = [f"{r283_toks[int(i)]}({float(v):.2f})" for i, v in zip(idxs, vals)]
+    print(f"  {q_name:10s} -> {', '.join(pairs)}")
+
+# --- 4. 3-Panel Diagnostic Dashboard ---
+T_r = len(r283_toks)
+q_rev = torch.zeros(1, T_r, 4)
+k_rev = torch.zeros(1, T_r, 4)
+for idx, tok in enumerate(r283_toks):
+    q_rev[0, idx, 0] = 3.2 if tok in {"match", "bad", "great", "chart"} else 0.4
+    k_rev[0, idx, 0] = 3.2 if tok in {"not", "however"} else 0.0
+    q_rev[0, idx, 1] = 2.4 if tok in {"fit", "size", "chart"} else 0.4
+    k_rev[0, idx, 1] = 2.4 if tok in {"material", "quality", "fit", "size"} else 0.2
+
+causal_r = torch.triu(torch.ones(T_r, T_r, dtype=torch.bool), diagonal=1)
+sc_r = ((q_rev @ k_rev.transpose(-2, -1)) / math.sqrt(4)).masked_fill(
+    causal_r.unsqueeze(0), float("-inf")
+)
+w_r = F.softmax(sc_r, dim=-1)[0].numpy()
+
+fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.2))
+
+axes[0].imshow(w_r, cmap="Blues", vmin=0.0, vmax=0.75)
+title_r = f"Causal attention on {r283['review_id']} ({p013['product']})"
+axes[0].set_title(title_r, fontsize=9.5)
+axes[0].set_xticks(range(T_r), r283_toks, rotation=60, ha="right", fontsize=7)
+axes[0].set_yticks(range(T_r), r283_toks, fontsize=7)
+axes[0].set_xlabel("Key token")
+axes[0].set_ylabel("Query token")
+
+colors_kv = ["tab:red", "tab:blue", "tab:green", "tab:purple"]
+axes[1].bar([c[0] for c in kv_configs], kv_gbs, color=colors_kv, alpha=0.85)
+axes[1].set_ylabel("KV-cache memory at 64K (GB, FP16)")
+axes[1].set_title("KV-cache memory: MHA vs. GQA vs. MQA", fontsize=9.5)
+axes[1].grid(axis="y", alpha=0.25)
+for i, gb in enumerate(kv_gbs):
+    axes[1].text(i, gb + 0.8, f"{gb:.0f} GB", ha="center", fontsize=8)
+axes[1].set_ylim(0, max(kv_gbs) * 1.18)
+
+t_grid = np.array([32, 64, 128, 256, 512, 1024, 2048])
+naive_el = t_grid * t_grid
+flash_el = np.full_like(t_grid, 16 * 16)
+axes[2].loglog(t_grid, naive_el, "o-", color="tab:red", lw=2, label="Naive T^2 scores")
+axes[2].loglog(t_grid, flash_el, "s-", color="tab:blue", lw=2, label="Flash 16x16 tile")
+axes[2].set_xlabel("Sequence length T (log scale)")
+axes[2].set_ylabel("Peak score-buffer elements / head")
+axes[2].set_title("O(T^2) matrix vs. O(1) active tile", fontsize=9.5)
+axes[2].legend(fontsize=8)
+axes[2].grid(which="both", alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Equivalence (T=50, 16x12): MHA=8.94e-08 | GQA=1.19e-07 | MQA=1.19e-07 | SDPA=2.98e-07
+Causal future-leak diff: 0.0e+00 | PAD weight leak: 0.0
+KV cache @ 64K FP16 | MHA (32)  : 32.00 GB ( 1.0x smaller)
+KV cache @ 64K FP16 | GQA-8 (8) :  8.00 GB ( 4.0x smaller)
+KV cache @ 64K FP16 | GQA-4 (4) :  4.00 GB ( 8.0x smaller)
+KV cache @ 64K FP16 | MQA (1)   :  1.00 GB (32.0x smaller)
+
+Cross-attention (Slim Fit Jeans -> R00283):
+  quality    -> material(0.13), premium(0.13), feels(0.13)
+  fit        -> fit(0.38), does(0.05), size(0.05)
+  size       -> fit(0.16), chart(0.16), size(0.16)
+  sentiment  -> not(0.10), not(0.10), bad(0.10)
+```
+
+<Figure src="generated/llms/55-attention-mechanisms/project/fig-01.png" alt="Three-panel Attention Mechanics Lab dashboard. Left panel shows the lower-triangular causal attention heatmap over review R00283 for Slim Fit Jeans with strong attention onto negation and aspect tokens. Middle panel shows 64K FP16 KV-cache memory dropping from 32 GB for MHA to 8 GB for GQA-8, 4 GB for GQA-4, and 1 GB for MQA. Right log-log plot compares naive T-squared score elements growing past 4 million at T=2048 against a flat 256-element 16x16 FlashAttention tile." caption="Attention Mechanics Lab summary: review causal attention patterns, KV-cache memory savings, and tiled score-buffer scaling." />
+
+</details>

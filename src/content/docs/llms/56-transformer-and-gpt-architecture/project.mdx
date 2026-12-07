@@ -1,0 +1,471 @@
+---
+title: "56. The Transformer and GPT architecture — Mini-project"
+description: Build a configurable Modern MiniGPT & MoE Architecture Bench in PyTorch—supporting both dense SwiGLU and sparse Top-2 MoE blocks, verifying activation-variance stability, auditing exact parameter and 6ND FLOPs formulas, checking causal invariance on data/reviews.csv, and plotting a 2-panel diagnostic figure.
+sidebar:
+  order: 3
+---
+
+import Figure from '~/components/Figure.astro';
+
+## Brief
+
+Build a self-contained **Modern MiniGPT & MoE Architecture Bench** in PyTorch. Your bench must define a single configurable `MiniGPT` model (`GPTConfig`) that can instantiate either a **dense SwiGLU** decoder or a **sparse Top-2 Mixture-of-Experts (MoE)** decoder (using RoPE, Grouped-Query Attention, Pre-LN `RMSNorm`, optional weight tying, and GPT-2 scaled residual initialization).
+
+Before spending a single GPU hour training a new architecture, LLM engineers run an **architecture bench**: verifying exact parameter counts against closed-form analytical formulas, confirming active vs. total FLOPs under the $6ND$ rule, proving causal prefix invariance on real text batches, checking initial cross-entropy loss against $\ln V$, and diagnosing residual-stream activation stability across depth. Your bench will run every one of these checks automatically and output a 2-panel architecture and stability diagnostic figure.
+
+## Dataset
+
+Use `data/reviews.csv` (`3,000` customer product reviews, loaded with `keep_default_na=False`). Encode the first `32` reviews into lossless UTF-8 byte token sequences of length `32` (`vocab_size = 256`) to form real input/target tensors `(32, 31)` for shape, loss, causal invariance, and MoE expert routing audits.
+
+## Requirements
+
+1. **Configurable `GPTConfig` and `MiniGPT`:** Support `dim`, `n_layers`, `n_heads`, `n_kv_heads`, `hidden_dim`, `vocab_size`, `max_seq_len`, `tie_weights`, `scale_resid_init`, `use_moe`, `n_experts`, and `top_k`.
+2. **Dense SwiGLU and Sparse Top-2 MoE blocks:** Each `TransformerBlock` uses Pre-LN `RMSNorm` + RoPE `CausalGQAAttention`, followed by either `SwiGLU` (`use_moe=False`) or `TopKMoE` (`use_moe=True`) returning `(hidden, aux_loss, expert_load)`.
+3. **Analytical vs. empirical parameter and $6ND$ FLOPs audit:** Write an analytical calculator for both total and active non-embedding parameters, assert **exact 0-parameter discrepancy** against `model.count_unique_params()` for both Dense and MoE variants, and compute $6 N_{\text{active}} D$ training FLOPs for $D = 10^8$ tokens.
+4. **Residual-stream activation-variance stability check:** Compare layer-by-layer residual standard deviation across a 12-layer stack with `scale_resid_init=False` vs. `scale_resid_init=True` (using unit-variance Xavier sub-layers to expose unscaled $\sqrt{1 + 2l}$ drift).
+5. **End-to-end verification on `data/reviews.csv`:** Confirm logits shape `(32, 31, 256)`, initial loss near $\ln(256) \approx 5.545$, exact `0.0` causal prefix invariance when the final token is mutated, and finite non-zero gradients across all blocks.
+6. **Two-panel diagnostic figure:** Plot (a) layer-wise residual activation std for unscaled vs. $1/\sqrt{2L}$-scaled residual init across 12 layers, and (b) Dense SwiGLU vs. Sparse Top-2 MoE total and active parameter breakdown (plus per-expert token load on reviews).
+
+## Step plan
+
+1. Load `data/reviews.csv`, lock `torch.set_num_threads(1)` and `torch.manual_seed(42)`, and encode 32 review sequences into byte IDs.
+2. Implement `RMSNorm`, `SwiGLU`, `TopKMoE`, `precompute_rope` / `apply_rope`, `CausalGQAAttention`, `TransformerBlock`, and `MiniGPT`.
+3. Implement `analytical_budget(cfg)` returning exact `total_params`, `active_params`, and `active_non_emb_params`, and assert exact agreement with both Dense and MoE `MiniGPT` instances.
+4. Run the causal invariance test, initial loss check, and backward gradient audit on tokenized reviews for both Dense and MoE models.
+5. Run the 12-layer activation-variance stability sweep (`scale_resid_init=False` vs. `True`) and record layer-by-layer residual stds.
+6. Render the 2-panel Matplotlib diagnostic figure summarizing residual stability and Dense vs. MoE parameter & routing efficiency.
+
+## Rubric
+
+| Criterion | Meets expectations | Exceeds expectations |
+|---|---|---|
+| Architecture correctness | Clean Pre-LN RoPE + GQA + RMSNorm + SwiGLU/MoE forward pass returning `(logits, loss, aux_loss)` | Also validates `dim % n_heads == 0`, `n_heads % n_kv_heads == 0`, and renormalizes top-$k$ router weights |
+| Parameter & $6ND$ audit | Matches empirical unique parameter counts within 1% | Exact `0`-parameter match for both tied Dense and Sparse MoE, separating total vs. active non-embedding params |
+| Stability & causal tests | Runs causal test and variance comparison on synthetic data | Verifies exact `0.0` prefix diff, $\ln V$ initial loss, non-zero per-block grads on `data/reviews.csv`, and $\sqrt{1 + 2l}$ vs. flat variance curves |
+| Visual clarity | Single basic chart of one metric | Crisp 2-panel diagnostic figure comparing residual stability and Dense vs. MoE parameter/routing breakdown |
+
+## Stretch goals
+
+- Add a **Post-LN** toggle to `GPTConfig` and add a third curve to Panel 1 comparing per-layer gradient norms alongside activation std.
+- Add **shared-expert MoE** (DeepSeek-style: 1 always-active shared SwiGLU expert + $E$ routed experts) and update `analytical_budget` to account for the always-active branch.
+- Optimize the MoE router for 50 steps using `loss = ce_loss + 0.05 * aux_loss` on `data/reviews.csv` and compare expert load entropy before and after.
+
+## Reference solution
+
+<details>
+<summary>Reference solution</summary>
+
+```python
+import math
+from dataclasses import dataclass
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.random.seed(42)
+
+
+@dataclass
+class GPTConfig:
+    vocab_size: int = 256
+    dim: int = 128
+    n_layers: int = 4
+    n_heads: int = 4
+    n_kv_heads: int = 2
+    hidden_dim: int = 352
+    max_seq_len: int = 64
+    tie_weights: bool = True
+    scale_resid_init: bool = True
+    use_moe: bool = False
+    n_experts: int = 8
+    top_k: int = 2
+    rope_base: float = 10_000.0
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (
+            x
+            * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            * self.weight
+        )
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class TopKMoE(nn.Module):
+    def __init__(
+        self, dim: int, hidden_dim: int, n_experts: int = 8, top_k: int = 2
+    ) -> None:
+        super().__init__()
+        self.n_experts = n_experts
+        self.top_k = top_k
+        self.router = nn.Linear(dim, n_experts, bias=False)
+        self.experts = nn.ModuleList(
+            [SwiGLU(dim, hidden_dim) for _ in range(n_experts)]
+        )
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz, seq_len, dim = x.shape
+        flat = x.reshape(-1, dim)
+        probs = F.softmax(self.router(flat), dim=-1)
+        top_w, top_idx = torch.topk(probs, k=self.top_k, dim=-1)
+        top_w = top_w / top_w.sum(dim=-1, keepdim=True)
+        out = torch.zeros_like(flat)
+        for expert_id, expert in enumerate(self.experts):
+            mask = top_idx == expert_id
+            if not mask.any():
+                continue
+            tok_pos, slot = mask.nonzero(as_tuple=True)
+            out[tok_pos] += top_w[tok_pos, slot].unsqueeze(-1) * expert(flat[tok_pos])
+        counts = torch.bincount(top_idx.reshape(-1), minlength=self.n_experts).float()
+        frac = counts / (flat.size(0) * self.top_k)
+        aux_loss = self.n_experts * (frac * probs.mean(dim=0)).sum()
+        return out.view(bsz, seq_len, dim), aux_loss, frac
+
+
+def precompute_rope(
+    head_dim: int, max_seq_len: int, base: float = 10_000.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    freqs = 1.0 / (
+        base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+    )
+    angles = torch.outer(torch.arange(max_seq_len, dtype=torch.float32), freqs)
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_rope(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    seq_len = x.shape[2]
+    c = cos[:seq_len].unsqueeze(0).unsqueeze(0)
+    s = sin[:seq_len].unsqueeze(0).unsqueeze(0)
+    xe, xo = x[..., 0::2], x[..., 1::2]
+    return torch.stack((xe * c - xo * s, xe * s + xo * c), dim=-1).flatten(-2)
+
+
+class CausalGQAAttention(nn.Module):
+    def __init__(self, cfg: GPTConfig) -> None:
+        super().__init__()
+        self.n_heads = cfg.n_heads
+        self.n_kv_heads = cfg.n_kv_heads
+        self.head_dim = cfg.dim // cfg.n_heads
+        self.groups = cfg.n_heads // cfg.n_kv_heads
+        self.wq = nn.Linear(cfg.dim, cfg.n_heads * self.head_dim, bias=False)
+        self.wk = nn.Linear(cfg.dim, cfg.n_kv_heads * self.head_dim, bias=False)
+        self.wv = nn.Linear(cfg.dim, cfg.n_kv_heads * self.head_dim, bias=False)
+        self.wo = nn.Linear(cfg.dim, cfg.dim, bias=False)
+
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        q = self.wq(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = (
+            self.wk(x)
+            .view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.wv(x)
+            .view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        if self.groups > 1:
+            k = k.repeat_interleave(self.groups, dim=1)
+            v = v.repeat_interleave(self.groups, dim=1)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        mask = torch.triu(
+            torch.ones(seq_len, seq_len, dtype=torch.bool, device=x.device), diagonal=1
+        )
+        weights = F.softmax(scores.masked_fill(mask, float("-inf")), dim=-1)
+        out = (weights @ v).transpose(1, 2).contiguous().view(bsz, seq_len, dim)
+        return self.wo(out)
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, cfg: GPTConfig) -> None:
+        super().__init__()
+        self.use_moe = cfg.use_moe
+        self.attn_norm = RMSNorm(cfg.dim)
+        self.attn = CausalGQAAttention(cfg)
+        self.ffn_norm = RMSNorm(cfg.dim)
+        if cfg.use_moe:
+            self.ffn: nn.Module = TopKMoE(
+                cfg.dim, cfg.hidden_dim, cfg.n_experts, cfg.top_k
+            )
+        else:
+            self.ffn = SwiGLU(cfg.dim, cfg.hidden_dim)
+
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        x = x + self.attn(self.attn_norm(x), cos, sin)
+        if self.use_moe:
+            delta, aux, load = self.ffn(self.ffn_norm(x))
+            return x + delta, aux, load
+        delta = self.ffn(self.ffn_norm(x))
+        return x + delta, x.new_zeros(()), None
+
+
+class MiniGPT(nn.Module):
+    def __init__(self, cfg: GPTConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(cfg) for _ in range(cfg.n_layers)]
+        )
+        self.norm_f = RMSNorm(cfg.dim)
+        self.lm_head = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
+        cos, sin = precompute_rope(
+            cfg.dim // cfg.n_heads, cfg.max_seq_len, cfg.rope_base
+        )
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+        self.apply(self._init_weights)
+        if cfg.tie_weights:
+            self.lm_head.weight = self.tok_emb.weight
+
+    def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        if isinstance(module, TransformerBlock) and self.cfg.scale_resid_init:
+            resid_std = 0.02 / math.sqrt(2 * self.cfg.n_layers)
+            nn.init.normal_(module.attn.wo.weight, mean=0.0, std=resid_std)
+            if isinstance(module.ffn, SwiGLU):
+                nn.init.normal_(module.ffn.w_down.weight, mean=0.0, std=resid_std)
+            elif isinstance(module.ffn, TopKMoE):
+                for exp in module.ffn.experts:
+                    nn.init.normal_(exp.w_down.weight, mean=0.0, std=resid_std)
+
+    def count_unique_params(self) -> int:
+        seen: set[int] = set()
+        total = 0
+        for p in self.parameters():
+            if id(p) not in seen:
+                seen.add(id(p))
+                total += p.numel()
+        return total
+
+    def forward(
+        self, idx: torch.Tensor, targets: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, list[torch.Tensor]]:
+        x = self.tok_emb(idx)
+        aux_total = x.new_zeros(())
+        loads: list[torch.Tensor] = []
+        for blk in self.blocks:
+            x, aux, load = blk(x, self.rope_cos, self.rope_sin)
+            aux_total = aux_total + aux
+            if load is not None:
+                loads.append(load.detach())
+        logits = self.lm_head(self.norm_f(x))
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)), targets.reshape(-1)
+            )
+        return logits, loss, aux_total / self.cfg.n_layers, loads
+
+
+def analytical_budget(cfg: GPTConfig) -> dict[str, int]:
+    head_dim = cfg.dim // cfg.n_heads
+    kv_dim = cfg.n_kv_heads * head_dim
+    emb = cfg.vocab_size * cfg.dim * (1 if cfg.tie_weights else 2)
+    attn = cfg.n_layers * (cfg.dim * cfg.dim + 2 * cfg.dim * kv_dim + cfg.dim * cfg.dim)
+    norms = (2 * cfg.n_layers + 1) * cfg.dim
+    if cfg.use_moe:
+        router = cfg.n_layers * (cfg.dim * cfg.n_experts)
+        one_expert = 3 * cfg.dim * cfg.hidden_dim
+        ffn_total = router + cfg.n_layers * cfg.n_experts * one_expert
+        ffn_active = router + cfg.n_layers * cfg.top_k * one_expert
+    else:
+        ffn_total = cfg.n_layers * 3 * cfg.dim * cfg.hidden_dim
+        ffn_active = ffn_total
+    return {
+        "emb": emb,
+        "attn": attn,
+        "ffn_total": ffn_total,
+        "ffn_active": ffn_active,
+        "norms": norms,
+        "total": emb + attn + ffn_total + norms,
+        "active": emb + attn + ffn_active + norms,
+        "active_non_emb": attn + ffn_active + norms,
+    }
+
+
+# 1. Load and encode 32 customer reviews
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+rows = [
+    list(t.encode("utf-8"))[:32] + [0] * max(0, 32 - len(t.encode("utf-8")))
+    for t in reviews["text"].iloc[:32]
+]
+tokens = torch.tensor(rows, dtype=torch.long)
+x_in, y_tgt = tokens[:, :-1], tokens[:, 1:]
+
+# 2. Instantiate Dense SwiGLU vs Sparse Top-2 MoE MiniGPT
+cfg_dense = GPTConfig(use_moe=False, hidden_dim=352)
+cfg_moe = GPTConfig(use_moe=True, hidden_dim=192, n_experts=8, top_k=2)
+
+torch.manual_seed(42)
+m_dense = MiniGPT(cfg_dense)
+torch.manual_seed(42)
+m_moe = MiniGPT(cfg_moe)
+
+# 3. Audit exact parameter counts and 6ND FLOPs
+d_tokens = 100_000_000  # 100M tokens
+for label, model, cfg in [
+    ("Dense SwiGLU", m_dense, cfg_dense),
+    ("Sparse Top-2 MoE", m_moe, cfg_moe),
+]:
+    bud = analytical_budget(cfg)
+    empirical = model.count_unique_params()
+    assert empirical == bud["total"], f"Mismatch: {empirical} vs {bud['total']}"
+    flops = 6 * bud["active_non_emb"] * d_tokens
+    print(
+        f"{label:16s} | total={bud['total']:>10,} | active={bud['active']:>9,} "
+        f"({bud['active'] / bud['total']:.1%}) | 6ND(100M)={flops:.2e}"
+    )
+
+# 4. Verify shape, initial loss, causal invariance, and gradients on reviews
+for label, model in [("Dense SwiGLU", m_dense), ("Sparse Top-2 MoE", m_moe)]:
+    model.eval()
+    with torch.no_grad():
+        logits, loss, aux, loads = model(x_in, y_tgt)
+        x_mut = x_in.clone()
+        x_mut[:, -1] = (x_mut[:, -1] + 23) % 256
+        logits_mut, _, _, _ = model(x_mut)
+    prefix_diff = (logits[:, :-1, :] - logits_mut[:, :-1, :]).abs().max().item()
+    assert tuple(logits.shape) == (32, 31, 256)
+    assert prefix_diff == 0.0
+    model.train()
+    _, loss_t, aux_t, _ = model(x_in, y_tgt)
+    (loss_t + 0.01 * aux_t).backward()
+    min_grad = min(
+        math.sqrt(
+            sum(
+                p.grad.pow(2).sum().item()
+                for p in blk.parameters()
+                if p.grad is not None
+            )
+        )
+        for blk in model.blocks
+    )
+    assert min_grad > 0.0
+    print(
+        f"{label:16s} | init loss={loss.item():.4f} (ln256={math.log(256):.4f}) | "
+        f"prefix_diff={prefix_diff:.1e} | min_blk_grad={min_grad:.4f}"
+    )
+
+
+# 5. Residual activation-variance stability across 12 layers (unscaled vs 1/sqrt(2L))
+def trace_residual_std(n_layers: int, scale_resid: bool) -> list[float]:
+    torch.manual_seed(42)
+    cfg_s = GPTConfig(
+        n_layers=n_layers, dim=64, n_heads=4, n_kv_heads=2, hidden_dim=192
+    )
+    net = MiniGPT(cfg_s)
+    for mod in net.modules():
+        if isinstance(mod, nn.Linear):
+            nn.init.xavier_uniform_(mod.weight)
+    if scale_resid:
+        for blk in net.blocks:
+            blk.attn.wo.weight.data /= math.sqrt(2 * n_layers)
+            blk.ffn.w_down.weight.data /= math.sqrt(2 * n_layers)
+    h = torch.randn(8, 24, cfg_s.dim)
+    stds = [h.std().item()]
+    with torch.no_grad():
+        for blk in net.blocks:
+            h, _, _ = blk(h, net.rope_cos, net.rope_sin)
+            stds.append(h.std().item())
+    return stds
+
+
+std_unscaled = trace_residual_std(12, scale_resid=False)
+std_scaled = trace_residual_std(12, scale_resid=True)
+print(
+    f"12-layer residual std | unscaled: {std_unscaled[0]:.2f} -> "
+    f"{std_unscaled[-1]:.2f} | scaled (1/sqrt(2L)): {std_scaled[0]:.2f} -> "
+    f"{std_scaled[-1]:.2f}"
+)
+
+# 6. Plot 2-panel architecture & stability diagnostic figure
+bud_d = analytical_budget(cfg_dense)
+bud_m = analytical_budget(cfg_moe)
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.0))
+layers_axis = np.arange(0, 13)
+ax1.plot(
+    layers_axis, std_unscaled, "s--", color="#d95f02", lw=2.0, label="Unscaled Pre-LN"
+)
+ax1.plot(
+    layers_axis,
+    std_scaled,
+    "o-",
+    color="#1b9e77",
+    lw=2.2,
+    label="Scaled Pre-LN (1/sqrt(2L))",
+)
+ax1.set_title("12-layer residual-stream std across depth")
+ax1.set_xlabel("Transformer layer (0 = input embeddings)")
+ax1.set_ylabel("Activation std")
+ax1.grid(True, alpha=0.3)
+ax1.legend(frameon=False)
+
+labels = ["Dense SwiGLU", "Sparse Top-2 MoE"]
+total_m = [bud_d["total"] / 1e6, bud_m["total"] / 1e6]
+active_m = [bud_d["active"] / 1e6, bud_m["active"] / 1e6]
+x_bar = np.arange(len(labels))
+w = 0.34
+ax2.bar(x_bar - w / 2, total_m, width=w, color="#7570b3", label="Total stored params")
+ax2.bar(
+    x_bar + w / 2, active_m, width=w, color="#1b9e77", label="Active params / token"
+)
+for idx_b, (tot_v, act_v) in enumerate(zip(total_m, active_m)):
+    ax2.text(idx_b - w / 2, tot_v + 0.05, f"{tot_v:.2f}M", ha="center", fontsize=9)
+    ax2.text(idx_b + w / 2, act_v + 0.05, f"{act_v:.2f}M", ha="center", fontsize=9)
+ax2.set_xticks(x_bar)
+ax2.set_xticklabels(labels)
+ax2.set_ylim(0, max(total_m) * 1.2)
+ax2.set_ylabel("Parameters (millions)")
+ax2.set_title("Capacity vs. per-token compute: Dense vs. MoE")
+ax2.grid(True, axis="y", alpha=0.3)
+ax2.legend(frameon=False)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Dense SwiGLU     | total=   771,200 | active=  771,200 (100.0%) | 6ND(100M)=4.43e+14
+Sparse Top-2 MoE | total= 2,593,920 | active=  824,448 (31.8%) | 6ND(100M)=4.75e+14
+Dense SwiGLU     | init loss=5.5818 (ln256=5.5452) | prefix_diff=0.0e+00 | min_blk_grad=2.0401
+Sparse Top-2 MoE | init loss=5.5114 (ln256=5.5452) | prefix_diff=0.0e+00 | min_blk_grad=2.2039
+12-layer residual std | unscaled: 1.00 -> 3.15 | scaled (1/sqrt(2L)): 1.00 -> 1.12
+```
+
+<Figure src="generated/llms/56-transformer-and-gpt-architecture/project/fig-01.png" alt="Two-panel diagnostic chart. Left panel shows 12-layer residual activation std climbing from 1.00 to 3.15 without scaling versus staying flat from 1.00 to 1.12 with 1/sqrt(2L) scaling. Right panel compares Dense SwiGLU (0.77M total and active parameters) against Sparse Top-2 MoE (2.59M total parameters but only 0.82M active parameters per token)." caption="Architecture Bench diagnostics: 12-layer residual activation stability (left) and Dense SwiGLU vs. Sparse Top-2 MoE capacity-to-compute ratio (right)." />
+
+</details>

@@ -1,0 +1,162 @@
+---
+title: "55. Attention mechanisms from scratch — Cheat sheet"
+description: Quick reference for scaled dot-product attention, causal/padding/sliding-window masks, Multi-Head Attention with RoPE, GQA/MQA, cross-attention, KV-cache math, and tiled FlashAttention in PyTorch.
+sidebar:
+  order: 4
+---
+
+The essentials of [module 55](/llms/55-attention-mechanisms/) on one page: tensor shapes, formulas, and compact PyTorch patterns. Every runnable block below is verified against its output.
+
+## Quick lookup
+
+| I want to… | Use… | Math / Shape |
+|---|---|---|
+| compute scaled attention scores | `(q @ k.transpose(-2, -1)) / math.sqrt(d_k)` | $S = Q K^\top / \sqrt{d_k} \in \mathbb{R}^{B \times H \times T_q \times T_k}$ |
+| apply a causal mask (pre-softmax) | `scores.masked_fill(torch.triu(ones, 1), float("-inf"))` | $M_{ij} = -\infty$ for $j \gt i$ |
+| apply a key-padding mask | `scores.masked_fill(~valid[:, None, None, :], float("-inf"))` | blocks `<PAD>` keys across all queries |
+| build a sliding-window causal mask | `((j > i) \| (i - j >= W))` | allows $i - W \lt j \le i$ |
+| split `(B, T, C)` into `H` heads | `x.view(B, T, H, d_head).transpose(1, 2)` | `(B, H, T, d_head)` |
+| merge `H` heads back to `(B, T, C)` | `ctx.transpose(1, 2).contiguous().view(B, T, C)` | `(B, T, d_model)` |
+| apply RoPE inside attention | rotate `q` and `k` only, never `v` | $(q_i^\top k_j)$ depends on $i - j$ |
+| expand KV heads in GQA / MQA | `k.repeat_interleave(n_heads // n_kv_heads, dim=1)` | `(B, H_kv, T, d_h) -> (B, H_q, T, d_h)` |
+| compute KV-cache bytes per sequence | `2 * L * H_kv * d_head * T * dtype_bytes` | scales linearly with $H_{kv}$ and $T$ |
+| run cross-attention over source context | `Q = W_q(x_q)`, `K = W_k(x_kv)`, `V = W_v(x_kv)` | weights `(B, H, T_q, T_kv)`, no causal mask |
+| update online softmax across tiles | `m_new = max(m, bmax); alpha = exp(m - m_new)` | $\ell \leftarrow \alpha\ell + \sum P$, $O \leftarrow \alpha O + P V$ |
+| use PyTorch's fused SDPA kernel | `F.scaled_dot_product_attention(q, k, v, is_causal=True)` | Flash / memory-efficient backend |
+
+## Scaled dot-product attention and masks
+
+```python
+import math
+import torch
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+B, H, T, D = 1, 2, 5, 8
+q = torch.randn(B, H, T, D)
+k = torch.randn(B, H, T, D)
+v = torch.randn(B, H, T, D)
+
+scores = (q @ k.transpose(-2, -1)) / math.sqrt(D)
+
+# 1. Causal mask: True blocks j > i
+causal_mask = torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)
+w_causal = F.softmax(scores.masked_fill(causal_mask, float("-inf")), dim=-1)
+
+# 2. Sliding-window causal mask (window W = 3)
+idx = torch.arange(T)
+win_mask = (idx[None, :] > idx[:, None]) | ((idx[:, None] - idx[None, :]) >= 3)
+w_win = F.softmax(scores.masked_fill(win_mask, float("-inf")), dim=-1)
+
+row4_c = (w_causal[0, 0, 4] > 0).nonzero().squeeze(-1).tolist()
+row4_w = (w_win[0, 0, 4] > 0).nonzero().squeeze(-1).tolist()
+print("Causal upper-triangle sum:", float(w_causal.triu(diagonal=1).sum()))
+print("Row 4 causal active keys:", row4_c)
+print("Row 4 window=3 active keys:", row4_w)
+```
+
+```text title="Output"
+Causal upper-triangle sum: 0.0
+Row 4 causal active keys: [0, 1, 2, 3, 4]
+Row 4 window=3 active keys: [2, 3, 4]
+```
+
+## Head splitting, GQA, and KV-cache math
+
+| Variant | $H_{kv}$ | Group size $g$ | Parameters ($W_Q, W_K, W_V, W_O$) | KV-cache reduction |
+|---|---:|---:|---|---:|
+| **MHA** | $H_q$ | $1$ | $4 \, d_{\text{model}}^2$ | $1\times$ |
+| **GQA** | $1 \lt H_{kv} \lt H_q$ | $H_q / H_{kv}$ | $2 \, d_{\text{model}}^2 (1 + H_{kv}/H_q)$ | $H_q / H_{kv}\times$ |
+| **MQA** | $1$ | $H_q$ | $2 \, d_{\text{model}}^2 (1 + 1/H_q)$ | $H_q\times$ |
+
+```python
+torch.manual_seed(42)
+B, T, d_model, H_q, H_kv = 2, 6, 32, 4, 2
+d_head = d_model // H_q
+group = H_q // H_kv
+
+q = torch.randn(B, T, H_q * d_head).view(B, T, H_q, d_head).transpose(1, 2)
+k_kv = torch.randn(B, T, H_kv * d_head).view(B, T, H_kv, d_head).transpose(1, 2)
+v_kv = torch.randn(B, T, H_kv * d_head).view(B, T, H_kv, d_head).transpose(1, 2)
+
+# Broadcast KV heads to match query heads: [K0, K0, K1, K1]
+k = k_kv.repeat_interleave(group, dim=1)
+v = v_kv.repeat_interleave(group, dim=1)
+
+out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+merged = out.transpose(1, 2).contiguous().view(B, T, d_model)
+
+# Llama-3-8B style KV cache at T=32768 (FP16)
+kv_gb = (2 * 32 * 8 * 128 * 32768 * 2) / (1024**3)
+print(
+    "GQA shapes -> Q:",
+    tuple(q.shape),
+    "K_kv:",
+    tuple(k_kv.shape),
+    "Out:",
+    tuple(merged.shape),
+)
+print(f"32L GQA-8 KV cache at 32K context (FP16): {kv_gb:.2f} GB")
+```
+
+```text title="Output"
+GQA shapes -> Q: (2, 4, 6, 8) K_kv: (2, 2, 6, 8) Out: (2, 6, 32)
+32L GQA-8 KV cache at 32K context (FP16): 4.00 GB
+```
+
+## Online softmax and tiled FlashAttention
+
+```python
+torch.manual_seed(42)
+
+
+def online_causal_tile(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bq: int = 8, bkv: int = 8
+) -> torch.Tensor:
+    B, H, T, D = q.shape
+    scale = 1.0 / math.sqrt(D)
+    out = torch.zeros_like(q)
+    for qs in range(0, T, bq):
+        qe = min(qs + bq, T)
+        qb = q[:, :, qs:qe, :]
+        m = torch.full((B, H, qe - qs, 1), float("-inf"), dtype=q.dtype)
+        l_acc = torch.zeros((B, H, qe - qs, 1), dtype=q.dtype)
+        o_acc = torch.zeros((B, H, qe - qs, D), dtype=q.dtype)
+        q_pos = torch.arange(qs, qe)[:, None]
+        for ks in range(0, qe, bkv):
+            ke = min(ks + bkv, T)
+            sc = (qb @ k[:, :, ks:ke, :].transpose(-2, -1)) * scale
+            sc = sc.masked_fill(torch.arange(ks, ke)[None, :] > q_pos, float("-inf"))
+            m_new = torch.maximum(m, sc.max(dim=-1, keepdim=True).values)
+            alpha = torch.exp(m - m_new)
+            p = torch.exp(sc - m_new)
+            l_acc = alpha * l_acc + p.sum(dim=-1, keepdim=True)
+            o_acc = alpha * o_acc + p @ v[:, :, ks:ke, :]
+            m = m_new
+        out[:, :, qs:qe, :] = o_acc / l_acc
+    return out
+
+
+q = torch.randn(1, 2, 24, 16)
+k = torch.randn(1, 2, 24, 16)
+v = torch.randn(1, 2, 24, 16)
+ref = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+tiled = online_causal_tile(q, k, v, bq=8, bkv=8)
+print(f"Max abs diff vs PyTorch SDPA: {float((ref - tiled).abs().max()):.2e}")
+```
+
+```text title="Output"
+Max abs diff vs PyTorch SDPA: 2.38e-07
+```
+
+## Gotchas
+
+- **Scale by $\sqrt{d_{\text{head}}}$, never $\sqrt{d_{\text{model}}}$:** Each head's dot product sums over `d_head = d_model // n_heads` coordinates.
+- **Mask *before* softmax with `float("-inf")`:** Zeroing weights *after* softmax leaks future scores through the denominator and breaks row-sum $= 1$.
+- **Avoid all-`-inf` rows:** In padded causal batches, leave `<PAD>` query rows' self-diagonal unmasked (or `torch.where` NaN outputs to `0.0`) so `0 / 0` never produces `NaN`.
+- **Reshape then transpose:** Always run `.view(B, T, H, d_head).transpose(1, 2)`—never `.view(B, H, T, d_head)` directly.
+- **`repeat_interleave`, not `repeat`:** In GQA, `k.repeat_interleave(group, dim=1)` preserves contiguous groups `[K0, K0, K1, K1]`; `repeat` scrambles them into `[K0, K1, K0, K1]`.
+- **Keep RoPE off $V$:** Apply Rotary Positional Embeddings only to $Q$ and $K$, never to $V$.
+- **Online softmax exponent sign:** Always compute `alpha = torch.exp(m_old - m_new)` (always $\le 0$, safe in $(0, 1]$), never `m_new - m_old`.

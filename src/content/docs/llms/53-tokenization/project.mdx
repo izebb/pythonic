@@ -1,0 +1,425 @@
+---
+title: "53. Tokenization from scratch — Mini-project"
+description: Build a production-style, JSON-serializable regex-pretokenized byte-level BPE tokenizer suite with special-token guards and a multi-domain fertility, compression, and Unicode benchmark report.
+sidebar:
+  order: 3
+verify: page
+---
+
+import Figure from '~/components/Figure.astro';
+
+Put every concept from [module 53](/llms/53-tokenization/) together by engineering a reusable, persistent byte-level BPE tokenizer library and auditing its real-world performance across three course datasets.
+
+## Brief
+
+You are building a **Production-Style Byte-BPE Tokenizer Suite** for a retail analytics LLM pipeline that ingests customer reviews, product catalog names, and international customer records. Your deliverables:
+
+1. **Reusable `ByteBPETokenizer` class:** Implement GPT-style regex pre-tokenization, weighted-chunk BPE training with deterministic tie-breaking, lowest-rank merge-priority encoding, lossless UTF-8 decoding, and `allowed_special` guards for `<|bos|>`, `<|eos|>`, and `<|pad|>`.
+2. **JSON persistence (`save` / `load`):** Serialize the regex pattern, ordered merge list, and special-token map to `output/m53_tokenizer.json`, reload a fresh instance from disk, and prove bit-identical encoding and 100% lossless round-trip decoding.
+3. **Cross-domain benchmark suite:** Compare your byte-level BPE tokenizer against a whitespace word-level baseline on held-out reviews (`data/reviews.csv`), product catalog names (`data/products.csv`), and accented international names (`data/messy_names.txt`, both raw and NFC-normalized), reporting compression ratio (bytes/token), fertility (tokens/word), and OOV rate.
+4. **Two-panel diagnostic figure:** Render one publication-clean 2-panel Matplotlib dashboard showing (left) vocabulary-size compression vs. held-out sequence length and (right) cross-domain fertility and bytes-per-token disparity.
+
+## Dataset
+
+- `data/reviews.csv` (3,000 product reviews, read with `keep_default_na=False`): split into 2,400 training reviews and 600 held-out test reviews.
+- `data/products.csv` (30 product names across 6 categories, including apostrophes, hyphens, and digits).
+- `data/messy_names.txt` (20 accented UTF-8 names, including NFD-decomposed lines 8 and 13).
+
+All files are documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Requirements
+
+- **Tokenizer core:**
+  - Base vocabulary covers all 256 UTF-8 byte values `0..255`.
+  - Pre-tokenization uses a lossless regex separating contractions, optional-space Unicode words, 1–3 digit chunks, punctuation/symbols, underscores, and whitespace.
+  - Pair-frequency ties break deterministically via `min(pair_counts, key=lambda p: (-pair_counts[p], p))`.
+  - Encoding applies the lowest-rank adjacent merge at each step (never greedy longest-match).
+  - Special tokens `<|bos|>`, `<|eos|>`, `<|pad|>` are split out *only* when `allowed_special="all"`; default `allowed_special="none"` treats literal markers as ordinary text.
+- **Persistence & verification:**
+  - Save the trained tokenizer (400 merges + 3 special tokens = 659 vocab) to `output/m53_tokenizer.json`.
+  - Reload with `ByteBPETokenizer.load("output/m53_tokenizer.json")` and assert exact token-ID equality across all held-out reviews, product names, messy names, and a prompt-injection test string containing `<|eos|>`.
+- **Diagnostics & figure:**
+  - Print a cross-domain table with word-level OOV %, byte-BPE OOV %, fertility (tokens/word), and compression ratio (bytes/token).
+  - Quantify the exact NFC vs. NFD token-count difference on `data/messy_names.txt`.
+  - Produce one 2-panel Matplotlib figure with clear titles, axis labels, legends, and grids.
+
+## Step plan
+
+1. Implement `ByteBPETokenizer` with `train`, `encode`, `decode`, `save`, and `load` methods.
+2. Train on the first 2,400 reviews from `data/reviews.csv` with `num_merges=400` and register `<|bos|>`, `<|eos|>`, and `<|pad|>`.
+3. Persist to `output/m53_tokenizer.json`, reload into a new instance, and run round-trip, equality, and prompt-injection safety assertions.
+4. Benchmark compression ratio, fertility, word-level OOV, and NFC-vs-NFD drift across `reviews.csv`, `products.csv`, and `messy_names.txt`.
+5. Plot the 2-panel diagnostic dashboard summarizing the vocab-size sweep and cross-domain fertility gap.
+
+## Rubric
+
+| Criterion | Needs work | Meets expectations | Strong |
+|---|---|---|---|
+| Byte-BPE implementation | Fails round-trip on Unicode or breaks ties nondeterministically | Clean weighted-chunk BPE with regex pre-tokenization and exact round-trip | Modular class with deterministic tie-breaking, lowest-rank encoding, and sub-second training |
+| Special tokens & I/O | Hardcoded special IDs or no JSON reload test | Saves/loads merges and handles `<\|bos\|>`/`<\|eos\|>` | Enforces `allowed_special` safety against prompt injection and asserts bit-identical reload |
+| Cross-domain audit | Only evaluates on training reviews | Reports fertility and compression on all three datasets | Contrasts word-level OOV against 0% byte-BPE OOV and isolates NFC vs. NFD drift on `messy_names.txt` |
+| Diagnostic figure | Missing labels or single cramped plot | Clean 2-panel chart of vocab curve and domain fertility | Clear 2-panel dashboard with reference baselines, dual metrics, and readable labels |
+
+## Stretch goals
+
+- Add a `batch_encode(texts, pad_side="right", add_bos=True, add_eos=True)` method returning `(input_ids, attention_mask)` NumPy arrays padded with `<|pad|>`.
+- Add an optional `normalize_nfc: bool = False` toggle to `ByteBPETokenizer` and measure how it affects deduplication and cache hit rates on `data/messy_names.txt`.
+- Train a second domain-balanced tokenizer on `reviews.csv` + `products.csv` + `data/logs/app.log` and overlay its domain fertility bars directly against the reviews-only tokenizer.
+
+## Reference solution
+
+<details>
+<summary>Reference solution</summary>
+
+**Part 1 — `ByteBPETokenizer` class with regex pre-tokenization, special tokens, and JSON I/O**
+
+```python
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import unicodedata
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+DEFAULT_PATTERN = (
+    r"'(?:s|t|re|ve|m|ll|d|S|T|RE|VE|M|LL|D)"
+    r"| ?[^\W\d_]+"
+    r"| ?\d{1,3}"
+    r"| ?[^\s\w]+"
+    r"| ?_+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+
+def _merge_seq(
+    seq: tuple[int, ...], pair: tuple[int, int], new_id: int
+) -> tuple[int, ...]:
+    p0, p1 = pair
+    out: list[int] = []
+    i = 0
+    n = len(seq)
+    while i < n:
+        if i + 1 < n and seq[i] == p0 and seq[i + 1] == p1:
+            out.append(new_id)
+            i += 2
+        else:
+            out.append(seq[i])
+            i += 1
+    return tuple(out)
+
+
+class ByteBPETokenizer:
+    """Lossless regex-pretokenized byte-level BPE tokenizer with JSON persistence."""
+
+    def __init__(self, pattern: str = DEFAULT_PATTERN) -> None:
+        self.pattern = pattern
+        self._regex = re.compile(pattern)
+        self.merges: dict[tuple[int, int], int] = {}
+        self.special_tokens: dict[str, int] = {}
+        self.vocab: dict[int, bytes] = {i: bytes([i]) for i in range(256)}
+        self._special_re: re.Pattern[str] | None = None
+
+    def _rebuild_vocab(self) -> None:
+        self.vocab = {i: bytes([i]) for i in range(256)}
+        for (a, b), new_id in sorted(self.merges.items(), key=lambda kv: kv[1]):
+            self.vocab[new_id] = self.vocab[a] + self.vocab[b]
+        for tok, tid in self.special_tokens.items():
+            self.vocab[tid] = tok.encode("utf-8")
+        if self.special_tokens:
+            escaped = "|".join(
+                re.escape(k)
+                for k in sorted(self.special_tokens, key=len, reverse=True)
+            )
+            self._special_re = re.compile(f"({escaped})")
+        else:
+            self._special_re = None
+
+    def train(
+        self,
+        texts: list[str],
+        num_merges: int,
+        special_tokens: list[str] | None = None,
+    ) -> "ByteBPETokenizer":
+        chunk_freqs: Counter[tuple[int, ...]] = Counter()
+        for text in texts:
+            for chunk in self._regex.findall(text):
+                if chunk:
+                    chunk_freqs[tuple(chunk.encode("utf-8"))] += 1
+
+        self.merges = {}
+        for step in range(num_merges):
+            pair_counts: Counter[tuple[int, int]] = Counter()
+            for seq, freq in chunk_freqs.items():
+                for a, b in zip(seq, seq[1:]):
+                    pair_counts[(a, b)] += freq
+            if not pair_counts:
+                break
+            best_pair = min(pair_counts, key=lambda p: (-pair_counts[p], p))
+            new_id = 256 + step
+            self.merges[best_pair] = new_id
+
+            updated: Counter[tuple[int, ...]] = Counter()
+            p0 = best_pair[0]
+            for seq, freq in chunk_freqs.items():
+                if len(seq) >= 2 and p0 in seq:
+                    seq = _merge_seq(seq, best_pair, new_id)
+                updated[seq] += freq
+            chunk_freqs = updated
+
+        next_id = 256 + len(self.merges)
+        self.special_tokens = {}
+        for tok in special_tokens or []:
+            self.special_tokens[tok] = next_id
+            next_id += 1
+        self._rebuild_vocab()
+        return self
+
+    def _encode_chunk(
+        self, chunk_bytes: bytes, max_rank: int | None = None
+    ) -> list[int]:
+        ids = tuple(chunk_bytes)
+        while len(ids) >= 2:
+            best_pair: tuple[int, int] | None = None
+            best_rank: int | None = None
+            for pair in zip(ids, ids[1:]):
+                rank = self.merges.get(pair)
+                if rank is None:
+                    continue
+                if max_rank is not None and rank >= max_rank:
+                    continue
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_pair = pair
+            if best_pair is None or best_rank is None:
+                break
+            ids = _merge_seq(ids, best_pair, best_rank)
+        return list(ids)
+
+    def _encode_ordinary(
+        self, text: str, max_rank: int | None = None
+    ) -> list[int]:
+        out: list[int] = []
+        for chunk in self._regex.findall(text):
+            if chunk:
+                out.extend(self._encode_chunk(chunk.encode("utf-8"), max_rank))
+        return out
+
+    def encode(
+        self,
+        text: str,
+        allowed_special: str = "none",
+        max_merges: int | None = None,
+    ) -> list[int]:
+        max_rank = None if max_merges is None else 256 + max_merges
+        if allowed_special == "none" or self._special_re is None:
+            return self._encode_ordinary(text, max_rank=max_rank)
+        if allowed_special != "all":
+            raise ValueError("allowed_special must be 'none' or 'all'")
+        out: list[int] = []
+        for part in self._special_re.split(text):
+            if not part:
+                continue
+            if part in self.special_tokens:
+                out.append(self.special_tokens[part])
+            else:
+                out.extend(self._encode_ordinary(part, max_rank=max_rank))
+        return out
+
+    def decode(self, ids: list[int]) -> str:
+        return b"".join(self.vocab[i] for i in ids).decode(
+            "utf-8", errors="replace"
+        )
+
+    def save(self, path: str | Path) -> None:
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pattern": self.pattern,
+            "merges": [
+                [a, b, new_id]
+                for (a, b), new_id in sorted(
+                    self.merges.items(), key=lambda kv: kv[1]
+                )
+            ],
+            "special_tokens": self.special_tokens,
+        }
+        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str | Path) -> "ByteBPETokenizer":
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        tok = cls(pattern=payload["pattern"])
+        tok.merges = {(a, b): nid for a, b, nid in payload["merges"]}
+        tok.special_tokens = dict(payload["special_tokens"])
+        tok._rebuild_vocab()
+        return tok
+```
+
+**Part 2 — Train, persist to JSON, reload, and run integrity & security checks**
+
+```python
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv")
+with open("data/messy_names.txt", encoding="utf-8") as fh:
+    messy_names = [line.rstrip("\n") for line in fh]
+
+train_reviews = reviews["text"].iloc[:2400].tolist()
+test_reviews = reviews["text"].iloc[2400:].tolist()
+product_names = products["product"].tolist()
+nfc_names = [unicodedata.normalize("NFC", s) for s in messy_names]
+
+tok = ByteBPETokenizer().train(
+    train_reviews,
+    num_merges=400,
+    special_tokens=["<|bos|>", "<|eos|>", "<|pad|>"],
+)
+model_path = Path("output/m53_tokenizer.json")
+tok.save(model_path)
+reloaded = ByteBPETokenizer.load(model_path)
+
+# Verify exact reload equivalence and lossless round-trip on all corpora
+for corpus in (test_reviews, product_names, messy_names):
+    for text in corpus:
+        ids_a = tok.encode(text)
+        ids_b = reloaded.encode(text)
+        assert ids_a == ids_b
+        assert reloaded.decode(ids_b) == text
+
+# Verify special-token framing vs prompt-injection defense
+framed = "<|bos|>Fast shipping!<|eos|>"
+trusted = reloaded.encode(framed, allowed_special="all")
+untrusted = reloaded.encode(framed, allowed_special="none")
+assert trusted[0] == reloaded.special_tokens["<|bos|>"]
+assert trusted[-1] == reloaded.special_tokens["<|eos|>"]
+assert reloaded.special_tokens["<|eos|>"] not in untrusted
+assert reloaded.decode(trusted) == framed
+assert reloaded.decode(untrusted) == framed
+
+print(
+    f"Vocab size: {len(reloaded.vocab)} "
+    f"(256 bytes + {len(reloaded.merges)} merges + "
+    f"{len(reloaded.special_tokens)} special)"
+)
+print(f"JSON saved ({model_path.stat().st_size:,} bytes) & reloaded cleanly: True")
+print(f"Trusted framing IDs: {trusted}")
+print(f"Untrusted injection guarded (len={len(untrusted)}, no <|eos|> ID): True")
+```
+
+```text title="Output"
+Vocab size: 659 (256 bytes + 400 merges + 3 special)
+JSON saved (18,122 bytes) & reloaded cleanly: True
+Trusted framing IDs: [656, 70, 315, 640, 33, 657]
+Untrusted injection guarded (len=18, no <|eos|> ID): True
+```
+
+**Part 3 — Cross-domain fertility, compression, OOV, and NFC-vs-NFD benchmark**
+
+```python
+train_word_vocab = {w for text in train_reviews for w in text.split()}
+
+
+def audit_corpus(name: str, texts: list[str]) -> dict[str, float | str]:
+    words = [w for t in texts for w in t.split()]
+    word_oov = sum(w not in train_word_vocab for w in words) / len(words)
+    nbytes = sum(len(t.encode("utf-8")) for t in texts)
+    ntoks = sum(len(reloaded.encode(t)) for t in texts)
+    return {
+        "domain": name,
+        "word_oov_pct": 100.0 * word_oov,
+        "bpe_oov_pct": 0.0,
+        "fertility": ntoks / len(words),
+        "bytes_per_tok": nbytes / ntoks,
+        "total_tokens": float(ntoks),
+    }
+
+
+benchmarks = [
+    audit_corpus("Reviews (test)", test_reviews),
+    audit_corpus("Products", product_names),
+    audit_corpus("Messy names (NFC)", nfc_names),
+    audit_corpus("Messy names (raw)", messy_names),
+]
+summary_df = pd.DataFrame(benchmarks)
+print(summary_df.to_string(index=False, float_format=lambda v: f"{v:.2f}"))
+
+nfd_extra = int(
+    benchmarks[3]["total_tokens"] - benchmarks[2]["total_tokens"]
+)
+print(f"Extra tokens caused by NFD accents in messy_names.txt: +{nfd_extra}")
+```
+
+```text title="Output"
+           domain  word_oov_pct  bpe_oov_pct  fertility  bytes_per_tok  total_tokens
+   Reviews (test)          0.20         0.00       1.76           3.18      16972.00
+         Products         92.13         0.00       4.51           1.47        401.00
+Messy names (NFC)         97.67         0.00       6.33           1.20        272.00
+Messy names (raw)         97.67         0.00       6.40           1.20        275.00
+Extra tokens caused by NFD accents in messy_names.txt: +3
+```
+
+**Part 4 — Two-panel diagnostic dashboard**
+
+```python
+merge_steps = [0, 50, 100, 200, 300, 400]
+raw_bytes_test = sum(len(t.encode("utf-8")) for t in test_reviews)
+sweep_bpt: list[float] = []
+sweep_fert: list[float] = []
+total_test_words = sum(len(t.split()) for t in test_reviews)
+
+for m in merge_steps:
+    ntoks = sum(len(reloaded.encode(t, max_merges=m)) for t in test_reviews)
+    sweep_bpt.append(raw_bytes_test / ntoks)
+    sweep_fert.append(ntoks / total_test_words)
+
+fig, axes = plt.subplots(1, 2, figsize=(10.6, 4.0))
+
+v_sizes = [256 + m for m in merge_steps]
+ax0 = axes[0]
+l1 = ax0.plot(
+    v_sizes, sweep_bpt, marker="o", color="#1f77b4", lw=2, label="Bytes / token"
+)
+ax0.set_xlabel("Vocabulary size V (base bytes + merges)")
+ax0.set_ylabel("Compression (bytes / token)", color="#1f77b4")
+ax0.set_title("Held-out Reviews: Compression vs. Fertility")
+ax0.grid(alpha=0.3)
+
+ax0_r = ax0.twinx()
+l2 = ax0_r.plot(
+    v_sizes,
+    sweep_fert,
+    marker="s",
+    color="#d95f02",
+    lw=2,
+    linestyle="--",
+    label="Fertility (tok / word)",
+)
+ax0_r.set_ylabel("Fertility (tokens / word)", color="#d95f02")
+lines = l1 + l2
+ax0.legend(lines, [ln.get_label() for ln in lines], loc="center right", fontsize=8.5)
+
+domains = [str(row["domain"]) for row in benchmarks]
+ferts = [float(row["fertility"]) for row in benchmarks]
+bpts = [float(row["bytes_per_tok"]) for row in benchmarks]
+x = np.arange(len(domains))
+w = 0.36
+
+axes[1].bar(x - w / 2, ferts, width=w, color="#d95f02", label="Fertility (tok/word)")
+axes[1].bar(x + w / 2, bpts, width=w, color="#1f77b4", label="Compression (B/tok)")
+axes[1].axhline(1.0, color="black", linestyle=":", lw=1)
+axes[1].set_xticks(x, domains, rotation=15, ha="right", fontsize=8.5)
+axes[1].set_title("Cross-Domain Fertility vs. Compression (V=659)")
+axes[1].set_ylabel("Ratio")
+axes[1].legend(fontsize=8.5)
+axes[1].grid(axis="y", alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/llms/53-tokenization/project/fig-01.png" alt="Two-panel tokenizer diagnostic dashboard: left panel plots held-out review compression climbing from 1.00 to 3.18 bytes per token as fertility drops from 5.59 to 1.76 tokens per word across vocabulary sizes 256 to 656; right panel compares fertility and bytes per token across reviews, products, and NFC versus raw messy names." caption="Byte-BPE vocabulary sweep on held-out reviews (left) and cross-domain fertility vs. compression disparity (right)." />
+
+</details>

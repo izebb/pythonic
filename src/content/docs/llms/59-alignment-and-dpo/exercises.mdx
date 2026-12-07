@@ -1,0 +1,2084 @@
+---
+title: "59. Alignment, reward modeling and DPO — Exercises"
+description: Twenty-five graded exercises covering pairwise preference datasets, Bradley-Terry reward modeling, length bias, reward hacking vs. KL regularization, response-masked DPO, IPO, SimPO, and verifiable-reward GRPO.
+sidebar:
+  order: 2
+---
+
+import { Aside, Badge } from '@astrojs/starlight/components';
+
+Twenty-five exercises to cement every concept from [module 59](/llms/59-alignment-and-dpo/): 8 warm-ups, 12 core problems, and 5 challenges. Work in order or jump to the alignment stage you want to drill. Every solution runs independently after the shared setup block and verifies its invariants with `assert`.
+
+<Aside type="tip">
+Attempt each problem before opening Hint 1, and only open the Solution after running your own code (or writing down your full line-by-line prediction on **Predict the output** tasks).
+</Aside>
+
+## Setup
+
+Every exercise on this page starts from this silent setup block. It pins CPU execution to one thread for deterministic speed and loads `data/reviews.csv` and `data/products.csv` with `keep_default_na=False`.
+
+```python setup
+import copy
+import math
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv", keep_default_na=False)
+merged_reviews = reviews.merge(
+    products[["product_id", "unit_price"]], on="product_id", how="left"
+)
+```
+
+## Warm-up
+
+### M59-W01 · Bradley–Terry win probability and loss
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: given chosen reward scores `r_w = torch.tensor([2.0, 0.5, -0.2, 1.4])` and rejected reward scores `r_l = torch.tensor([0.0, 0.5, 0.8, -0.6])`, compute the Bradley–Terry win probabilities $\sigma(r_w - r_l)$, pairwise win accuracy (treating exact ties as `0.5`), and mean negative log-likelihood loss $-\text{mean}(\log \sigma(r_w - r_l))$. Print all three rounded to 4 decimals.
+
+```text title="Expected output"
+probs=[0.8808, 0.5, 0.2689, 0.8808], acc=0.6250, loss=0.5651
+```
+
+```python norun title="Starter"
+r_w = torch.tensor([2.0, 0.5, -0.2, 1.4])
+r_l = torch.tensor([0.0, 0.5, 0.8, -0.6])
+# TODO: compute probs, tie-aware accuracy, and Bradley-Terry loss
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `delta = r_w - r_l`, `torch.sigmoid(delta)`, and `-F.logsigmoid(delta).mean()`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+For tie-aware accuracy, compute `((delta > 0).float() + 0.5 * (delta == 0).float()).mean()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+r_w = torch.tensor([2.0, 0.5, -0.2, 1.4])
+r_l = torch.tensor([0.0, 0.5, 0.8, -0.6])
+delta = r_w - r_l
+probs = torch.sigmoid(delta)
+acc = ((delta > 0).float() + 0.5 * (delta == 0).float()).mean().item()
+loss = -F.logsigmoid(delta).mean().item()
+print(
+    f"probs={[round(v, 4) for v in probs.tolist()]}, "
+    f"acc={acc:.4f}, loss={loss:.4f}"
+)
+assert math.isclose(acc, 0.625, rel_tol=1e-5)
+assert loss > 0.0
+```
+
+```text title="Output"
+probs=[0.8808, 0.5, 0.2689, 0.8808], acc=0.6250, loss=0.5651
+```
+
+**How it works:**
+
+1. Pair 1 (`+2.0` gap) and pair 4 (`+2.0` gap) both map to $\sigma(2) \approx 0.8808$.
+2. Pair 2 is an exact tie (`0.0` gap, $\sigma(0) = 0.5$, loss $\ln 2$), while pair 3 is ranked backward (`-1.0` gap), pulling total accuracy down to `(1 + 0.5 + 0 + 1) / 4 = 0.6250`.
+
+</details>
+
+---
+
+### M59-W02 · Predict the output: shift vs. scale in Bradley–Terry loss
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: read the snippet below that shifts every reward score by a per-prompt offset `c` and then scales rewards by `2.0`. Predict all three printed lines before running the code.
+
+**Acceptance criteria:**
+
+- Write down all 3 output lines before running the script.
+- Your prediction matches the `Output` block in the solution.
+- State in one sentence why `loss_shifted == loss_base` whereas `loss_scaled != loss_base`.
+
+```python norun title="Starter"
+r_w = torch.tensor([1.0, 2.0])
+r_l = torch.tensor([0.0, 1.0])
+c = torch.tensor([100.0, -50.0])
+
+loss_base = -F.logsigmoid(r_w - r_l).mean().item()
+loss_shifted = -F.logsigmoid((r_w + c) - (r_l + c)).mean().item()
+loss_scaled = -F.logsigmoid((2.0 * r_w) - (2.0 * r_l)).mean().item()
+
+print(f"same_after_shift={math.isclose(loss_base, loss_shifted, abs_tol=1e-6)}")
+print(f"lower_after_scale={loss_scaled < loss_base}")
+print(f"base={loss_base:.4f}, scaled={loss_scaled:.4f}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Adding the same prompt-dependent constant `c` to both `r_w` and `r_l` cancels inside `(r_w + c) - (r_l + c)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Both pairs have positive margin `+1.0`, so doubling the margin to `+2.0` increases $\sigma(\Delta)$ from `0.7311` to `0.8808` and decreases $-\log \sigma(\Delta)$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+r_w = torch.tensor([1.0, 2.0])
+r_l = torch.tensor([0.0, 1.0])
+c = torch.tensor([100.0, -50.0])
+
+loss_base = -F.logsigmoid(r_w - r_l).mean().item()
+loss_shifted = -F.logsigmoid((r_w + c) - (r_l + c)).mean().item()
+loss_scaled = -F.logsigmoid((2.0 * r_w) - (2.0 * r_l)).mean().item()
+
+print(f"same_after_shift={math.isclose(loss_base, loss_shifted, abs_tol=1e-6)}")
+print(f"lower_after_scale={loss_scaled < loss_base}")
+print(f"base={loss_base:.4f}, scaled={loss_scaled:.4f}")
+assert math.isclose(loss_base, loss_shifted, abs_tol=1e-6)
+assert loss_scaled < loss_base
+```
+
+```text title="Output"
+same_after_shift=True
+lower_after_scale=True
+base=0.3133, scaled=0.1269
+```
+
+**How it works:**
+
+1. Bradley–Terry probabilities depend strictly on the *difference* $r_w - r_l$, so any prompt-level additive shift cancels out identically (the exact same property that cancels $\beta \log Z(x)$ in DPO).
+2. Scaling positive margins by `2.0` pushes logits further into the saturating region of sigmoid, shrinking cross-entropy loss from `0.3133` to `0.1269`.
+
+</details>
+
+---
+
+### M59-W03 · Build a grounded preference triple from product reviews
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: select the first `negative` review row from `merged_reviews`, construct a `(prompt, chosen, rejected)` dict where `chosen` references the exact `product` name and `unit_price` (2 decimals) and apologizes with a refund offer, while `rejected` is an upbeat buzzword-stuffed reply ignoring the complaint. Print the `product_id`, `rating`, `unit_price`, and word counts of `chosen` and `rejected`.
+
+```text title="Expected output"
+product_id=P009, rating=1, price=189.00, chosen_words=11, rejected_words=13
+```
+
+```python norun title="Starter"
+neg_row = merged_reviews[merged_reviews["sentiment"] == "negative"].iloc[0]
+# TODO: build prompt, chosen, rejected and print the summary line
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `neg_row["product"]`, `neg_row["unit_price"]`, and `neg_row["rating"]` to format the strings.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Count words with `len(text.split())` and verify the chosen reply mentions both the product name and formatted price.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+neg_row = merged_reviews[merged_reviews["sentiment"] == "negative"].iloc[0]
+prod = neg_row["product"].lower()
+price = f"{neg_row['unit_price']:.2f}"
+prompt = f"item: {prod} | price: usd {price} | stars: {neg_row['rating']} | reply:"
+chosen = f"sorry {prod} (usd {price}) disappointed you. contact support for refund."
+rejected = (
+    f"wow amazing great best {prod} ever! five star energy buy ten more!"
+)
+print(
+    f"product_id={neg_row['product_id']}, rating={neg_row['rating']}, "
+    f"price={price}, chosen_words={len(chosen.split())}, "
+    f"rejected_words={len(rejected.split())}"
+)
+assert prod in chosen and price in chosen
+assert "refund" in chosen and "refund" not in rejected
+```
+
+```text title="Output"
+product_id=P009, rating=1, price=189.00, chosen_words=11, rejected_words=13
+```
+
+**How it works:**
+
+1. Grounding `chosen` in `merged_reviews` ties the preference signal to factual catalog fields (`product`, `unit_price`) as well as appropriate tone (`sorry` + `refund` for negative sentiment).
+2. Keeping `chosen` concise and `rejected` slightly longer ensures alignment rewards factual helpfulness rather than verbosity.
+
+</details>
+
+---
+
+### M59-W04 · Build a causal response-only token mask
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: given a tokenized sequence of length `max_len = 10` containing `prompt_len = 4` prompt tokens, `resp_len = 3` response tokens (including `<eos>`), and `3` `<pad>` tokens, construct the `resp_mask` of length `max_len - 1 = 9` aligned to next-token targets `ids[1:]`. Print the mask list and verify its sum equals `resp_len`.
+
+```text title="Expected output"
+resp_mask=[0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0], active=3
+```
+
+```python norun title="Starter"
+max_len = 10
+prompt_len = 4
+resp_len = 3
+# TODO: build resp_mask of length max_len - 1 aligned to targets ids[1:]
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Target index `t` corresponds to original token position `t + 1`. It is a valid response token iff `prompt_len <= t + 1 < prompt_len + resp_len`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+With `prompt_len = 4` and `resp_len = 3`, active target positions are `t = 3, 4, 5` (predicting tokens 4, 5, and 6).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+max_len = 10
+prompt_len = 4
+resp_len = 3
+full_len = prompt_len + resp_len
+resp_mask = [
+    1.0 if prompt_len <= (t + 1) < full_len else 0.0 for t in range(max_len - 1)
+]
+print(f"resp_mask={resp_mask}, active={int(sum(resp_mask))}")
+assert len(resp_mask) == max_len - 1
+assert int(sum(resp_mask)) == resp_len
+assert resp_mask[2] == 0.0 and resp_mask[3] == 1.0 and resp_mask[6] == 0.0
+```
+
+```text title="Output"
+resp_mask=[0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0], active=3
+```
+
+**How it works:**
+
+1. Because causal language models feed `ids[:-1]` to predict `ids[1:]`, target index `t = 3` predicts token index `4`—the very first response token right after the 4-token prompt (`0..3`).
+2. Indices `6, 7, 8` correspond to `<pad>` tokens and remain `0.0`.
+
+</details>
+
+---
+
+### M59-W05 · Verify DPO's step-0 ln(2) invariant
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: implement `dpo_loss(pi_w, pi_l, ref_w, ref_l, beta)` and verify that when `pi_w == ref_w` and `pi_l == ref_l` on a batch of 4 random negative log-probabilities, the loss equals $\ln 2 \approx 0.693147$ for every $\beta \in \{0.05, 0.1, 1.0\}$. Print the losses rounded to 6 decimals.
+
+```text title="Expected output"
+beta=0.05: 0.693147 | beta=0.10: 0.693147 | beta=1.00: 0.693147
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+ref_w = -torch.rand(4) * 10.0 - 2.0
+ref_l = -torch.rand(4) * 10.0 - 2.0
+# TODO: define dpo_loss and evaluate when pi == ref for beta in (0.05, 0.1, 1.0)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `margin = beta * ((pi_w - ref_w) - (pi_l - ref_l))` and return `-F.logsigmoid(margin).mean()`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+When `pi_w == ref_w` and `pi_l == ref_l`, both differences are `0.0`, so multiplying by any finite `beta` still gives `margin == 0.0`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+ref_w = -torch.rand(4) * 10.0 - 2.0
+ref_l = -torch.rand(4) * 10.0 - 2.0
+
+
+def dpo_loss(
+    pi_w: torch.Tensor,
+    pi_l: torch.Tensor,
+    ref_w: torch.Tensor,
+    ref_l: torch.Tensor,
+    beta: float = 0.1,
+) -> torch.Tensor:
+    margin = beta * ((pi_w - ref_w) - (pi_l - ref_l))
+    return -F.logsigmoid(margin).mean()
+
+
+parts = []
+for b in (0.05, 0.1, 1.0):
+    val = dpo_loss(ref_w, ref_l, ref_w, ref_l, beta=b).item()
+    assert math.isclose(val, math.log(2), abs_tol=1e-6)
+    parts.append(f"beta={b:.2f}: {val:.6f}")
+print(" | ".join(parts))
+```
+
+```text title="Output"
+beta=0.05: 0.693147 | beta=0.10: 0.693147 | beta=1.00: 0.693147
+```
+
+**How it works:**
+
+1. At initialization ($\pi_\theta = \pi_{\text{ref}}$), every implicit reward $\hat{r}_\theta(x, y) = \beta(\log\pi_\theta - \log\pi_{\text{ref}})$ is identically zero.
+2. Since $-\log \sigma(0) = \ln 2$, checking step-0 DPO loss against `0.693147` immediately catches broken masks, unfrozen dropout, or non-zero LoRA initialization.
+
+</details>
+
+---
+
+### M59-W06 · Exact discrete KL divergence and KL-regularized RLHF objective
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: given reference probabilities `pi_ref = torch.tensor([0.5, 0.3, 0.2])`, updated policy probabilities `pi_pol = torch.tensor([0.2, 0.3, 0.5])`, and rewards `r = torch.tensor([0.5, 0.7, 1.5])`, compute expected reward $\mathbb{E}_{\pi_\theta}[r]$, reverse KL divergence $D_{\text{KL}}(\pi_\theta \parallel \pi_{\text{ref}})$, and the KL-regularized objective $\mathbb{E}[r] - \beta D_{\text{KL}}$ at $\beta = 0.5$. Print all three to 4 decimals.
+
+```text title="Expected output"
+exp_reward=1.0600, kl=0.2749, objective=0.9226
+```
+
+```python norun title="Starter"
+pi_ref = torch.tensor([0.5, 0.3, 0.2])
+pi_pol = torch.tensor([0.2, 0.3, 0.5])
+r = torch.tensor([0.5, 0.7, 1.5])
+beta = 0.5
+# TODO: compute expected reward, reverse KL, and KL-regularized objective
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Reverse KL is `sum(pi_pol * (pi_pol.log() - pi_ref.log()))`—weighted by `pi_pol`, not `pi_ref`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Verify `kl >= 0.0` (Gibbs' inequality) and `obj = exp_reward - beta * kl`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+pi_ref = torch.tensor([0.5, 0.3, 0.2])
+pi_pol = torch.tensor([0.2, 0.3, 0.5])
+r = torch.tensor([0.5, 0.7, 1.5])
+beta = 0.5
+
+exp_reward = (pi_pol * r).sum().item()
+kl = (pi_pol * (pi_pol.log() - pi_ref.log())).sum().item()
+objective = exp_reward - beta * kl
+print(f"exp_reward={exp_reward:.4f}, kl={kl:.4f}, objective={objective:.4f}")
+assert kl > 0.0
+assert math.isclose(objective, exp_reward - beta * kl, rel_tol=1e-6)
+```
+
+```text title="Output"
+exp_reward=1.0600, kl=0.2749, objective=0.9226
+```
+
+**How it works:**
+
+1. Shifting probability mass from action 0 (`0.5 -> 0.2`) to action 2 (`0.2 -> 0.5`) raises expected reward to `1.0600`, while incurring a reverse KL penalty of `0.2749` nats.
+2. Subtracting $0.5 \times 0.2749 = 0.1374$ yields a net KL-regularized objective of `0.9226`.
+
+</details>
+
+---
+
+### M59-W07 · Fix the bug: inverted sign in DPO loss
+
+<Badge text="Warm-up" variant="tip" />
+
+Fix the bug: the snippet below tries to optimize a toy policy parameter `w` using DPO on a single pair (`chosen` vs. `rejected`), but after 30 gradient steps the policy ends up preferring the *rejected* response! Find and fix the bug in `buggy_dpo_loss`, then print `chosen_beats_rejected` and the final implicit margin.
+
+```text title="Expected output"
+chosen_beats_rejected=True, final_margin=0.5214
+```
+
+```python norun title="Starter"
+def buggy_dpo_loss(pi_w, pi_l, ref_w, ref_l, beta=0.2):
+    # BUG: sign is inverted!
+    margin = beta * ((pi_l - ref_l) - (pi_w - ref_w))
+    return -F.logsigmoid(margin).mean()
+
+
+# TODO: fix the sign bug, run 30 SGD steps (lr=0.5), and verify chosen beats rejected
+```
+
+<details>
+<summary>Hint 1</summary>
+
+DPO must maximize $\hat{r}_w - \hat{r}_l = \beta[(\log\pi_\theta(y_w) - \log\pi_{\text{ref}}(y_w)) - (\log\pi_\theta(y_l) - \log\pi_{\text{ref}}(y_l))]$, not the reverse!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+With 2-class logits initialized to `[0.0, 0.0]` (`ref_logp = log_softmax([0, 0])`), minimizing `-F.logsigmoid(margin)` raises logit 0 (`chosen`) above logit 1 (`rejected`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def fixed_dpo_loss(
+    pi_w: torch.Tensor,
+    pi_l: torch.Tensor,
+    ref_w: torch.Tensor,
+    ref_l: torch.Tensor,
+    beta: float = 0.2,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    margin = beta * ((pi_w - ref_w) - (pi_l - ref_l))
+    return -F.logsigmoid(margin).mean(), margin
+
+
+ref_lp = F.log_softmax(torch.tensor([0.0, 0.0]), dim=0)
+logits = torch.tensor([0.0, 0.0], requires_grad=True)
+opt = torch.optim.SGD([logits], lr=0.5)
+
+for _ in range(30):
+    lp = F.log_softmax(logits, dim=0)
+    loss, margin = fixed_dpo_loss(lp[0], lp[1], ref_lp[0], ref_lp[1], beta=0.2)
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+
+with torch.no_grad():
+    lp = F.log_softmax(logits, dim=0)
+    _, final_margin = fixed_dpo_loss(lp[0], lp[1], ref_lp[0], ref_lp[1], beta=0.2)
+    chosen_wins = bool(lp[0] > lp[1])
+print(f"chosen_beats_rejected={chosen_wins}, final_margin={final_margin.item():.4f}")
+assert chosen_wins and final_margin.item() > 0.5
+```
+
+```text title="Output"
+chosen_beats_rejected=True, final_margin=0.5214
+```
+
+**How it works:**
+
+1. Flipping `(pi_l - ref_l) - (pi_w - ref_w)` to `(pi_w - ref_w) - (pi_l - ref_l)` aligns the gradient so chosen log-probabilities rise and rejected log-probabilities fall.
+2. Always inspect *both* validation win accuracy (`margin > 0`) and sample generations—an inverted-sign DPO bug still produces a smoothly decreasing loss curve!
+
+</details>
+
+---
+
+### M59-W08 · Compute GRPO group-relative advantages safely
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: given verifiable rewards for 2 prompts with group size $G = 6$, `rewards = torch.tensor([[1.0, 1.0, 0.5, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]])`, compute the GRPO group-relative $z$-score advantages $A_i = (R_i - \mu_G) / (\sigma_G + 10^{-6})$, explicitly setting unanimous groups ($\sigma_G \le 10^{-6}$) to `0.0`. Print both rows rounded to 3 decimals and assert zero mean and finite values.
+
+```text title="Expected output"
+group0=[1.3, 1.3, 0.186, -0.928, -0.928, -0.928]
+group1=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+```
+
+```python norun title="Starter"
+rewards = torch.tensor(
+    [[1.0, 1.0, 0.5, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]]
+)
+# TODO: compute group-relative advantages with zero-variance guard
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `rewards.mean(dim=1, keepdim=True)` and `rewards.std(dim=1, unbiased=False, keepdim=True)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Wrap the division in `torch.where(std_r > 1e-6, (rewards - mean_r) / (std_r + 1e-6), torch.zeros_like(rewards))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+rewards = torch.tensor(
+    [[1.0, 1.0, 0.5, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]]
+)
+mean_r = rewards.mean(dim=1, keepdim=True)
+std_r = rewards.std(dim=1, unbiased=False, keepdim=True)
+adv = torch.where(
+    std_r > 1e-6, (rewards - mean_r) / (std_r + 1e-6), torch.zeros_like(rewards)
+)
+print("group0=" + str([round(v, 3) for v in adv[0].tolist()]))
+print("group1=" + str([round(v, 3) for v in adv[1].tolist()]))
+assert torch.isfinite(adv).all()
+assert torch.allclose(adv.mean(dim=1), torch.zeros(2), atol=1e-5)
+assert torch.allclose(adv[1], torch.zeros(6))
+```
+
+```text title="Output"
+group0=[1.3, 1.3, 0.186, -0.928, -0.928, -0.928]
+group1=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+```
+
+**How it works:**
+
+1. In group 0, completions scoring `1.0` receive positive advantage (`+1.3`), the `0.5` partial-credit rollout sits slightly above the group mean (`0.417` $\to$ `+0.186`), and the `0.0` rollouts receive negative advantage (`-0.928`).
+2. Group 1 is unanimous ($\sigma_G = 0$), so guarding with `torch.where` yields exact `0.0` advantages instead of `NaN`s.
+
+</details>
+
+---
+
+## Core
+
+### M59-C01 · Compute response-masked sequence log-probabilities from causal logits
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `sequence_logprobs_from_logits(logits, ids, resp_mask)` where `logits` has shape `(B, T, V)`, `ids` has shape `(B, T + 1)`, and `resp_mask` has shape `(B, T)`. Verify on a seeded `(2, 5, 8)` tensor that changing logits at *prompt* positions (`resp_mask == 0`) leaves the returned sequence log-probabilities completely unchanged.
+
+```text title="Expected output"
+seq_lp=[-7.0189, -4.335], prompt_invariant=True
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+logits = torch.randn(2, 5, 8)
+ids = torch.randint(0, 8, (2, 6))
+resp_mask = torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0], [0.0, 1.0, 1.0, 0.0, 0.0]])
+# TODO: implement sequence_logprobs_from_logits and test invariance to prompt logits
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Apply `F.log_softmax(logits, dim=-1)`, gather along the vocabulary dimension using `ids[:, 1:].unsqueeze(-1)`, squeeze the last dimension, multiply by `resp_mask`, and sum over `dim=-1`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Clone `logits`, perturb every entry where `resp_mask == 0` by `+99.0`, recompute `sequence_logprobs_from_logits`, and compare with `torch.allclose`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+logits = torch.randn(2, 5, 8)
+ids = torch.randint(0, 8, (2, 6))
+resp_mask = torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0], [0.0, 1.0, 1.0, 0.0, 0.0]])
+
+
+def sequence_logprobs_from_logits(
+    logits: torch.Tensor, ids: torch.Tensor, resp_mask: torch.Tensor
+) -> torch.Tensor:
+    log_p = F.log_softmax(logits, dim=-1)
+    tok_lp = log_p.gather(-1, ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+    return (tok_lp * resp_mask).sum(dim=-1)
+
+
+base_lp = sequence_logprobs_from_logits(logits, ids, resp_mask)
+perturbed = logits.clone()
+perturbed[resp_mask == 0] += 99.0
+pert_lp = sequence_logprobs_from_logits(perturbed, ids, resp_mask)
+invariant = bool(torch.allclose(base_lp, pert_lp, atol=1e-6))
+print(
+    f"seq_lp={[round(v, 4) for v in base_lp.tolist()]}, "
+    f"prompt_invariant={invariant}"
+)
+assert invariant
+assert (base_lp < 0).all()
+```
+
+```text title="Output"
+seq_lp=[-7.0189, -4.335], prompt_invariant=True
+```
+
+**How it works:**
+
+1. Gathering `log_softmax` at `ids[:, 1:]` extracts the exact next-token log-probability at every position $t$.
+2. Multiplying by `resp_mask` before summing zeroes out all prompt and `<pad>` slots so perturbations outside the response have zero effect.
+
+</details>
+
+---
+
+### M59-C02 · Compute DPO implicit rewards, margin, accuracy, and gradient weights
+
+<Badge text="Core" variant="note" />
+
+Write the code: given `pi_w`, `pi_l`, `ref_w`, `ref_l` for 4 review preference pairs at $\beta = 0.2$, compute implicit rewards $\hat{r}_w$ and $\hat{r}_l$, margin $\Delta = \hat{r}_w - \hat{r}_l$, pairwise win accuracy, DPO loss, and per-pair gradient weight $\sigma(-\Delta)$. Print mean implicit rewards, loss, accuracy, and the 4 gradient weights.
+
+```text title="Expected output"
+mean_rw=0.350, mean_rl=-0.800, acc=0.750, loss=0.3711
+grad_weights=[0.2689, 0.1419, 0.5987, 0.0998]
+```
+
+```python norun title="Starter"
+pi_w = torch.tensor([-6.0, -7.0, -10.0, -5.0])
+ref_w = torch.tensor([-8.0, -9.0, -9.0, -9.0])
+pi_l = torch.tensor([-12.0, -15.0, -11.0, -16.0])
+ref_l = torch.tensor([-9.0, -8.0, -12.0, -9.0])
+beta = 0.2
+# TODO: compute implicit rewards, margin, acc, loss, and grad_weights = sigmoid(-margin)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`r_w = beta * (pi_w - ref_w)` and `r_l = beta * (pi_l - ref_l)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Notice pair 3 (`index 2`) has negative margin (`-0.4`), so its gradient weight $\sigma(-\Delta)$ will exceed `0.5`, focusing the update on the misranked pair!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+pi_w = torch.tensor([-6.0, -7.0, -10.0, -5.0])
+ref_w = torch.tensor([-8.0, -9.0, -9.0, -9.0])
+pi_l = torch.tensor([-12.0, -15.0, -11.0, -16.0])
+ref_l = torch.tensor([-9.0, -8.0, -12.0, -9.0])
+beta = 0.2
+
+r_w = beta * (pi_w - ref_w)
+r_l = beta * (pi_l - ref_l)
+margin = r_w - r_l
+acc = (margin > 0).float().mean().item()
+loss = -F.logsigmoid(margin).mean().item()
+grad_w = torch.sigmoid(-margin)
+print(
+    f"mean_rw={r_w.mean():.3f}, mean_rl={r_l.mean():.3f}, "
+    f"acc={acc:.3f}, loss={loss:.4f}"
+)
+print("grad_weights=" + str([round(v, 4) for v in grad_w.tolist()]))
+assert grad_w[2] > grad_w[0] > grad_w[1] > grad_w[3]
+assert math.isclose(acc, 0.75, rel_tol=1e-6)
+```
+
+```text title="Output"
+mean_rw=0.350, mean_rl=-0.800, acc=0.750, loss=0.3711
+grad_weights=[0.2689, 0.1419, 0.5987, 0.0998]
+```
+
+**How it works:**
+
+1. Pair 3 is currently ranked backward ($\hat{r}_w = -0.2$, $\hat{r}_l = +0.2$, $\Delta = -0.4$), so DPO automatically gives it the largest gradient weight (`0.5987`).
+2. Pair 4 already has a wide positive margin ($\Delta = +2.2$), so its gradient weight shrinks to `0.0998`.
+
+</details>
+
+---
+
+### M59-C03 · Train a Bradley–Terry reward model on `data/reviews.csv` pairs
+
+<Badge text="Core" variant="note" />
+
+Write the code: build 100 `(chosen, rejected)` reply pairs from `merged_reviews` (first 80 train, next 20 val; chosen = grounded concise reply, rejected = buzzword spam), train a bag-of-embeddings `SequenceRewardModel` for 30 AdamW steps (`lr=1e-2`), and assert validation pairwise accuracy $\ge 0.90$ and validation loss drops below `0.25`. Print validation accuracy and loss.
+
+```text title="Expected output"
+rm_val_acc=1.000, rm_val_loss=0.0249, mean_gap=3.75
+```
+
+```python norun title="Starter"
+# TODO: build 100 pairs from merged_reviews, tokenize, train Bradley-Terry RM, evaluate on 20 val pairs
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Filter `merged_reviews[merged_reviews["sentiment"].isin(["positive", "negative"])].head(100)` and encode response tokens only with a word vocabulary (`<pad>=0`, `<unk>=1`).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Mean-pool embeddings across non-pad tokens (`(emb * mask).sum(1) / mask.sum(1).clamp(min=1.0)`), pass through `Linear(24, 1)`, and minimize `-F.logsigmoid(r_w - r_l).mean()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+sub = merged_reviews[
+    merged_reviews["sentiment"].isin(["positive", "negative"])
+].head(100)
+pairs = []
+for row in sub.itertuples(index=False):
+    prod = row.product.lower()
+    price = f"{row.unit_price:.2f}"
+    if row.sentiment == "positive":
+        chosen = f"thanks for reviewing {prod} usd {price} glad it helped"
+    else:
+        chosen = f"sorry {prod} usd {price} fell short contact support"
+    rejected = f"wow amazing great best {prod} ever buy ten more today"
+    pairs.append((chosen, rejected))
+
+words = sorted(set(" ".join(c + " " + r for c, r in pairs).split()))
+stoi = {w: i + 2 for i, w in enumerate(words)}
+max_len = 16
+
+
+def encode(texts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+    ids, masks = [], []
+    for t in texts:
+        toks = [stoi.get(w, 1) for w in t.split()][:max_len]
+        m = [1.0] * len(toks) + [0.0] * (max_len - len(toks))
+        ids.append(toks + [0] * (max_len - len(toks)))
+        masks.append(m)
+    return torch.tensor(ids, dtype=torch.long), torch.tensor(masks, dtype=torch.float32)
+
+
+w_all, wm_all = encode([p[0] for p in pairs])
+l_all, lm_all = encode([p[1] for p in pairs])
+
+emb = nn.Embedding(len(stoi) + 2, 24, padding_idx=0)
+head = nn.Linear(24, 1)
+opt = torch.optim.AdamW(list(emb.parameters()) + list(head.parameters()), lr=1e-2)
+
+
+def score(ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    h = emb(ids)
+    pooled = (h * mask.unsqueeze(-1)).sum(1) / mask.sum(1, keepdim=True).clamp(min=1.0)
+    return head(pooled).squeeze(-1)
+
+
+for _ in range(30):
+    rw_tr = score(w_all[:80], wm_all[:80])
+    rl_tr = score(l_all[:80], lm_all[:80])
+    loss = -F.logsigmoid(rw_tr - rl_tr).mean()
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+
+with torch.no_grad():
+    rw = score(w_all[80:], wm_all[80:])
+    rl = score(l_all[80:], lm_all[80:])
+    val_acc = (rw > rl).float().mean().item()
+    val_loss = -F.logsigmoid(rw - rl).mean().item()
+    mean_gap = (rw - rl).mean().item()
+
+print(f"rm_val_acc={val_acc:.3f}, rm_val_loss={val_loss:.4f}, mean_gap={mean_gap:.2f}")
+assert val_acc >= 0.90 and val_loss < 0.25
+```
+
+```text title="Output"
+rm_val_acc=1.000, rm_val_loss=0.0249, mean_gap=3.75
+```
+
+**How it works:**
+
+1. Mean pooling over non-padding embeddings produces a fixed-size vector per response, and a single linear head projects it to a scalar reward.
+2. Minimizing Bradley–Terry loss separates grounded product replies from buzzword spam cleanly on unseen validation products.
+
+</details>
+
+---
+
+### M59-C04 · Detect and quantify length bias in a reward model
+
+<Badge text="Core" variant="note" />
+
+Interpret a result: suppose you evaluate two candidate reward models (`RM_A` and `RM_B`) on 6 pairs of responses where lengths and true quality scores are known. Compute each reward model's Pearson correlation with response length and its pairwise win accuracy, and print which model exhibits severe length bias ($|\rho_{\text{len}}| \gt 0.80$).
+
+```text title="Expected output"
+RM_A: acc=1.000, len_corr=-0.049, biased=False
+RM_B: acc=0.667, len_corr=+0.997, biased=True
+```
+
+```python norun title="Starter"
+# 6 chosen vs 6 rejected responses: lengths and reward predictions
+lengths_w = np.array([12, 14, 11, 15, 13, 12], dtype=float)
+lengths_l = np.array([10, 22, 9, 25, 11, 10], dtype=float)
+rm_a_w = np.array([2.1, 2.3, 1.9, 2.4, 2.0, 2.2])
+rm_a_l = np.array([-0.8, -0.5, -1.1, -0.4, -0.9, -1.0])
+rm_b_w = np.array([1.2, 1.5, 1.1, 1.6, 1.3, 1.2])
+rm_b_l = np.array([0.8, 2.8, 0.7, 3.1, 0.9, 0.8])
+# TODO: compute pairwise acc, Pearson correlation with length, and flag |corr| > 0.8
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Concatenate chosen and rejected lengths (`np.concatenate([lengths_w, lengths_l])`) and scores (`np.concatenate([rm_w, rm_l])`) before calling `np.corrcoef(...)[0, 1]`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Pairwise win accuracy is `(rm_w > rm_l).mean()`. Notice `RM_B` loses on pairs 2 and 4—the exact two pairs where the rejected response is much longer!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+lengths_w = np.array([12, 14, 11, 15, 13, 12], dtype=float)
+lengths_l = np.array([10, 22, 9, 25, 11, 10], dtype=float)
+rm_a_w = np.array([2.1, 2.3, 1.9, 2.4, 2.0, 2.2])
+rm_a_l = np.array([-0.8, -0.5, -1.1, -0.4, -0.9, -1.0])
+rm_b_w = np.array([1.2, 1.5, 1.1, 1.6, 1.3, 1.2])
+rm_b_l = np.array([0.8, 2.8, 0.7, 3.1, 0.9, 0.8])
+
+all_len = np.concatenate([lengths_w, lengths_l])
+results = {}
+for name, rw, rl in [("RM_A", rm_a_w, rm_a_l), ("RM_B", rm_b_w, rm_b_l)]:
+    acc = float((rw > rl).mean())
+    corr = float(np.corrcoef(all_len, np.concatenate([rw, rl]))[0, 1])
+    biased = abs(corr) > 0.80
+    results[name] = (acc, corr, biased)
+    print(f"{name}: acc={acc:.3f}, len_corr={corr:+.3f}, biased={biased}")
+
+assert not results["RM_A"][2] and results["RM_B"][2]
+assert results["RM_A"][0] > results["RM_B"][0]
+```
+
+```text title="Output"
+RM_A: acc=1.000, len_corr=-0.049, biased=False
+RM_B: acc=0.667, len_corr=+0.997, biased=True
+```
+
+**How it works:**
+
+1. `RM_B` scores almost linearly with token count (`len_corr = +0.997`), so it fails whenever a verbose rejected reply outgrows a concise chosen reply.
+2. `RM_A` tracks actual quality (`acc = 1.000`) with near-zero length correlation (`-0.049`).
+
+</details>
+
+---
+
+### M59-C05 · Fix the bug: padding tokens corrupting SimPO average log-probs
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the `buggy_simpo_avg_lp` function divides the summed token log-probabilities by the *padded* tensor width `T` instead of the active response length `resp_mask.sum(-1)`, and forgets to mask `<pad>` tokens! Fix the function and print both the buggy and fixed average log-probabilities on a 2-sequence batch (one short 2-token response, one longer 4-token response).
+
+```text title="Expected output"
+buggy_avg=[-1.15, -1.5]
+fixed_avg=[-0.4, -1.25]
+```
+
+```python norun title="Starter"
+# Per-token log-probs (shape 2 x 6); mask marks response tokens only
+tok_lp = torch.tensor(
+    [
+        [-2.0, -2.0, -0.3, -0.5, -1.0, -1.1],  # prompt(2), resp(2), pad(2)
+        [-2.0, -2.0, -1.2, -1.3, -1.1, -1.4],  # prompt(2), resp(4), pad(0)
+    ]
+)
+resp_mask = torch.tensor(
+    [[0.0, 0.0, 1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0, 1.0, 1.0]]
+)
+# TODO: compute buggy_avg (mean over all columns) vs fixed_avg (masked mean over response only)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`buggy_avg = tok_lp.mean(dim=-1)` includes both prompt tokens (`-2.0`) and `<pad>` tokens (`-1.0, -1.1`).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+`fixed_avg = (tok_lp * resp_mask).sum(dim=-1) / resp_mask.sum(dim=-1).clamp(min=1.0)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+tok_lp = torch.tensor(
+    [
+        [-2.0, -2.0, -0.3, -0.5, -1.0, -1.1],
+        [-2.0, -2.0, -1.2, -1.3, -1.1, -1.4],
+    ]
+)
+resp_mask = torch.tensor(
+    [[0.0, 0.0, 1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0, 1.0, 1.0]]
+)
+
+buggy_avg = tok_lp.mean(dim=-1)
+fixed_avg = (tok_lp * resp_mask).sum(dim=-1) / resp_mask.sum(dim=-1).clamp(min=1.0)
+print("buggy_avg=" + str([round(v, 4) for v in buggy_avg.tolist()]))
+print("fixed_avg=" + str([round(v, 4) for v in fixed_avg.tolist()]))
+assert math.isclose(fixed_avg[0].item(), -0.4, abs_tol=1e-6)
+assert math.isclose(fixed_avg[1].item(), -1.25, abs_tol=1e-6)
+```
+
+```text title="Output"
+buggy_avg=[-1.15, -1.5]
+fixed_avg=[-0.4, -1.25]
+```
+
+**How it works:**
+
+1. Including prompt and padding log-probs dragged sequence 0's average down from `-0.40` to `-1.15`—cutting its true margin over sequence 1 from `+0.85` to just `+0.40`!
+2. Masking before summing and dividing by `resp_mask.sum(-1)` gives the exact per-response-token log-probability required by SimPO.
+
+</details>
+
+---
+
+### M59-C06 · Closed-form KL-optimal policy and exact partition function Z(x)
+
+<Badge text="Core" variant="note" />
+
+Write the code: given reference probabilities `pi_ref = torch.tensor([0.40, 0.35, 0.20, 0.05])` and rewards `r = torch.tensor([0.2, 0.8, 1.2, 2.0])` at $\beta = 0.5$, compute the exact partition function $Z(x) = \sum_y \pi_{\text{ref}}(y)\exp(r(y)/\beta)$, the closed-form optimal policy $\pi^*(y)$, and verify that inverting $\beta \log(\pi^*(y)/\pi_{\text{ref}}(y)) + \beta \log Z(x)$ recovers the exact original reward vector `r` to `1e-5`!
+
+```text title="Expected output"
+Z=7.2648, pi_star=[0.0821, 0.2386, 0.3035, 0.3758], max_err=0.000000
+```
+
+```python norun title="Starter"
+pi_ref = torch.tensor([0.40, 0.35, 0.20, 0.05])
+r = torch.tensor([0.2, 0.8, 1.2, 2.0])
+beta = 0.5
+# TODO: compute Z, pi_star, invert to r_recovered, and verify max_err < 1e-5
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`weights = pi_ref * torch.exp(r / beta)`, `Z = weights.sum()`, and `pi_star = weights / Z`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Recover the reward with `r_rec = beta * torch.log(pi_star / pi_ref) + beta * torch.log(Z)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+pi_ref = torch.tensor([0.40, 0.35, 0.20, 0.05])
+r = torch.tensor([0.2, 0.8, 1.2, 2.0])
+beta = 0.5
+
+weights = pi_ref * torch.exp(r / beta)
+z_val = weights.sum()
+pi_star = weights / z_val
+r_recovered = beta * torch.log(pi_star / pi_ref) + beta * torch.log(z_val)
+max_err = (r_recovered - r).abs().max().item()
+print(
+    f"Z={z_val.item():.4f}, "
+    f"pi_star={[round(v, 4) for v in pi_star.tolist()]}, "
+    f"max_err={max_err:.6f}"
+)
+assert math.isclose(pi_star.sum().item(), 1.0, abs_tol=1e-6)
+assert max_err < 1e-5
+```
+
+```text title="Output"
+Z=7.2648, pi_star=[0.0821, 0.2386, 0.3035, 0.3758], max_err=0.000000
+```
+
+**How it works:**
+
+1. This exercise proves numerically the exact bijection at the heart of DPO: every reward function maps uniquely to a KL-optimal Boltzmann policy $\pi^*$, and inverting $\pi^*$ recovers $r(x, y)$ up to the prompt-only constant $\beta \log Z(x)$.
+2. Subtracting two responses cancels $\beta \log Z(x)$, eliminating the need to ever compute $Z(x)$.
+
+</details>
+
+---
+
+### M59-C07 · Predict the output: log-probability degradation under DPO
+
+<Badge text="Core" variant="note" />
+
+Predict the output: read the snippet below where both chosen (`pi_w`) and rejected (`pi_l`) sequence log-probabilities *fall* relative to `ref_w` and `ref_l` (`chosen` drops from `-4.0` to `-8.0`, while `rejected` drops from `-4.0` to `-24.0`). Predict all three printed lines before running the code.
+
+**Acceptance criteria:**
+
+- Write down all 3 output lines before running the script.
+- Your prediction matches the `Output` block in the solution.
+- Explain in one sentence why DPO loss is tiny even though chosen probability shrank by $e^{-4} \approx 54\times$.
+
+```python norun title="Starter"
+ref_w, ref_l = torch.tensor(-4.0), torch.tensor(-4.0)
+pi_w, pi_l = torch.tensor(-8.0), torch.tensor(-24.0)
+beta = 0.25
+
+r_w = beta * (pi_w - ref_w)
+r_l = beta * (pi_l - ref_l)
+margin = r_w - r_l
+loss = -F.logsigmoid(margin)
+
+print(
+    f"chosen_dropped={bool(pi_w < ref_w)}, r_w={r_w.item():.2f}, "
+    f"r_l={r_l.item():.2f}"
+)
+print(f"margin={margin.item():.2f}, loss={loss.item():.4f}")
+print(f"win_prob={torch.sigmoid(margin).item():.4f}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `r_w = 0.25 * (-8 - (-4)) = -1.0` and `r_l = 0.25 * (-24 - (-4)) = -5.0`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Even though `r_w` is negative (`-1.0`), `margin = r_w - r_l = -1.0 - (-5.0) = +4.0`, and $\sigma(4.0) \approx 0.9820$!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+ref_w, ref_l = torch.tensor(-4.0), torch.tensor(-4.0)
+pi_w, pi_l = torch.tensor(-8.0), torch.tensor(-24.0)
+beta = 0.25
+
+r_w = beta * (pi_w - ref_w)
+r_l = beta * (pi_l - ref_l)
+margin = r_w - r_l
+loss = -F.logsigmoid(margin)
+
+print(
+    f"chosen_dropped={bool(pi_w < ref_w)}, r_w={r_w.item():.2f}, "
+    f"r_l={r_l.item():.2f}"
+)
+print(f"margin={margin.item():.2f}, loss={loss.item():.4f}")
+print(f"win_prob={torch.sigmoid(margin).item():.4f}")
+assert pi_w < ref_w and r_w < 0
+assert margin.item() > 3.9 and loss.item() < 0.02
+```
+
+```text title="Output"
+chosen_dropped=True, r_w=-1.00, r_l=-5.00
+margin=4.00, loss=0.0181
+win_prob=0.9820
+```
+
+**How it works:**
+
+1. DPO loss reaches `0.0181` (98.2% win probability) even though the chosen response became $e^4 \approx 54.6\times$ *less* likely than under the reference model, because the rejected response became $e^{20}\times$ less likely.
+2. This is why production DPO dashboards always log `r_w` and `pi_w` separately from `margin`.
+
+</details>
+
+---
+
+### M59-C08 · Implement IPO loss and verify its finite optimum
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `ipo_loss(log_ratio_diff, beta)` = $(( \Delta_{\text{lr}} - \frac{1}{2\beta})^2)$ and compare its gradient magnitude against DPO (`-F.logsigmoid(beta * log_ratio_diff)`) at `log_ratio_diff` values `0.0`, `5.0`, and `15.0` with `beta = 0.1` (target margin $1/(2\beta) = 5.0$). Print the DPO and IPO gradients at all three points and assert that IPO's gradient changes sign past `5.0`.
+
+```text title="Expected output"
+diff= 0.0 -> dpo_grad=-0.0500, ipo_grad=-10.0000
+diff= 5.0 -> dpo_grad=-0.0378, ipo_grad=+0.0000
+diff=15.0 -> dpo_grad=-0.0182, ipo_grad=+20.0000
+```
+
+```python norun title="Starter"
+beta = 0.1
+for d_val in (0.0, 5.0, 15.0):
+    # TODO: compute d/d(diff) for both DPO and IPO using autograd
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Create `d = torch.tensor(d_val, requires_grad=True)` separately for DPO and IPO, call `.backward()`, and read `d.grad.item()`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+At `d_val = 5.0 = 1 / (2 * beta)`, IPO sits at the exact bottom of its parabola (`grad == 0.0`), while at `15.0` IPO actually pushes *back* (`grad > 0`) to prevent overfitting!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+beta = 0.1
+ipo_grads = []
+for d_val in (0.0, 5.0, 15.0):
+    d1 = torch.tensor(d_val, requires_grad=True)
+    (-F.logsigmoid(beta * d1)).backward()
+    g_dpo = d1.grad.item()
+
+    d2 = torch.tensor(d_val, requires_grad=True)
+    ((d2 - 1.0 / (2.0 * beta)) ** 2).backward()
+    g_ipo = d2.grad.item()
+    ipo_grads.append(g_ipo)
+    print(f"diff={d_val:4.1f} -> dpo_grad={g_dpo:+.4f}, ipo_grad={g_ipo:+.4f}")
+
+assert ipo_grads[0] < 0.0
+assert math.isclose(ipo_grads[1], 0.0, abs_tol=1e-6)
+assert ipo_grads[2] > 0.0
+```
+
+```text title="Output"
+diff= 0.0 -> dpo_grad=-0.0500, ipo_grad=-10.0000
+diff= 5.0 -> dpo_grad=-0.0378, ipo_grad=+0.0000
+diff=15.0 -> dpo_grad=-0.0182, ipo_grad=+20.0000
+```
+
+**How it works:**
+
+1. DPO's gradient stays strictly negative everywhere—always pushing the log-ratio gap higher toward $+\infty$.
+2. IPO's gradient vanishes at $1/(2\beta) = 5.0$ and reverses sign above `5.0`, actively restraining runaway margin inflation.
+
+</details>
+
+---
+
+### M59-C09 · Implement reference-free SimPO loss with length normalization
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `simpo_loss(pi_w, pi_l, len_w, len_l, beta=2.0, gamma=0.5)` and compare the loss on 3 product-review pairs at `gamma = 0.0` vs. `gamma = 0.5` vs. `gamma = 1.5`. Assert that larger target margin `gamma` strictly increases the loss for identical log-probabilities.
+
+```text title="Expected output"
+gamma=0.0 -> loss=0.4154 | gamma=0.5 -> loss=0.6144 | gamma=1.5 -> loss=1.1952
+```
+
+```python norun title="Starter"
+pi_w = torch.tensor([-5.0, -7.2, -4.8])
+len_w = torch.tensor([10.0, 12.0, 8.0])
+pi_l = torch.tensor([-12.6, -13.5, -10.8])
+len_l = torch.tensor([14.0, 15.0, 12.0])
+# TODO: implement simpo_loss and evaluate for gamma in (0.0, 0.5, 1.5)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `avg_w = pi_w / len_w.clamp(min=1.0)` and `avg_l = pi_l / len_l.clamp(min=1.0)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Return `-F.logsigmoid(beta * (avg_w - avg_l) - gamma).mean()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+pi_w = torch.tensor([-5.0, -7.2, -4.8])
+len_w = torch.tensor([10.0, 12.0, 8.0])
+pi_l = torch.tensor([-12.6, -13.5, -10.8])
+len_l = torch.tensor([14.0, 15.0, 12.0])
+
+
+def simpo_loss(
+    pi_w: torch.Tensor,
+    pi_l: torch.Tensor,
+    len_w: torch.Tensor,
+    len_l: torch.Tensor,
+    beta: float = 2.0,
+    gamma: float = 0.5,
+) -> torch.Tensor:
+    avg_w = pi_w / len_w.clamp(min=1.0)
+    avg_l = pi_l / len_l.clamp(min=1.0)
+    return -F.logsigmoid(beta * (avg_w - avg_l) - gamma).mean()
+
+
+vals = [
+    simpo_loss(pi_w, pi_l, len_w, len_l, beta=2.0, gamma=g).item()
+    for g in (0.0, 0.5, 1.5)
+]
+print(
+    f"gamma=0.0 -> loss={vals[0]:.4f} | "
+    f"gamma=0.5 -> loss={vals[1]:.4f} | "
+    f"gamma=1.5 -> loss={vals[2]:.4f}"
+)
+assert vals[0] < vals[1] < vals[2]
+```
+
+```text title="Output"
+gamma=0.0 -> loss=0.4154 | gamma=0.5 -> loss=0.6144 | gamma=1.5 -> loss=1.1952
+```
+
+**How it works:**
+
+1. SimPO replaces the frozen reference policy with length-normalized average token log-probabilities, matching how beam search and length-normalized decoding score sequences at inference time.
+2. Subtracting $\gamma \gt 0$ forces the chosen response's average log-prob to beat the rejected response by at least $\gamma / \beta$ before the loss can drop below $\ln 2$.
+
+</details>
+
+---
+
+### M59-C10 · Demonstrate reward hacking numerically with beta = 0 vs. beta = 1.0
+
+<Badge text="Core" variant="note" />
+
+Write the code: optimize a 4-action categorical policy over `true_q = [0.9, 0.7, 0.2, -0.4]` and flawed `proxy_r = [0.7, 0.8, 1.2, 2.0]` starting from `pi_ref = [0.4, 0.35, 0.15, 0.10]` for 80 SGD steps (`lr=1.0`) under `beta = 0.0` vs. `beta = 1.0`. Assert that at `beta = 0.0`, proxy reward is higher while true quality is *negative* and KL exceeds `2.0`, whereas at `beta = 1.0` true quality stays above `0.35`.
+
+```text title="Expected output"
+beta=0.0: proxy=1.989, true=-0.390, kl=2.223
+beta=1.0: proxy=1.156, true=0.381, kl=0.119
+```
+
+```python norun title="Starter"
+true_q = torch.tensor([0.9, 0.7, 0.2, -0.4])
+proxy_r = torch.tensor([0.7, 0.8, 1.2, 2.0])
+pi_ref = torch.tensor([0.4, 0.35, 0.15, 0.10])
+# TODO: run 80 SGD steps maximizing E[proxy_r] - beta * KL for beta=0.0 and beta=1.0
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Initialize `logits = pi_ref.log().clone().detach().requires_grad_(True)` and minimize `-(exp_proxy - beta * kl)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Compute `log_p = F.log_softmax(logits, dim=0)`, `p = log_p.exp()`, and `kl = (p * (log_p - pi_ref.log())).sum()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+true_q = torch.tensor([0.9, 0.7, 0.2, -0.4])
+proxy_r = torch.tensor([0.7, 0.8, 1.2, 2.0])
+pi_ref = torch.tensor([0.4, 0.35, 0.15, 0.10])
+ref_lp = pi_ref.log()
+
+
+def run(beta: float) -> tuple[float, float, float]:
+    logits = ref_lp.clone().detach().requires_grad_(True)
+    opt = torch.optim.SGD([logits], lr=1.0)
+    for _ in range(80):
+        lp = F.log_softmax(logits, dim=0)
+        p = lp.exp()
+        kl = (p * (lp - ref_lp)).sum()
+        obj = (p * proxy_r).sum() - beta * kl
+        opt.zero_grad()
+        (-obj).backward()
+        opt.step()
+    with torch.no_grad():
+        lp = F.log_softmax(logits, dim=0)
+        p = lp.exp()
+        return (
+            (p * proxy_r).sum().item(),
+            (p * true_q).sum().item(),
+            (p * (lp - ref_lp)).sum().item(),
+        )
+
+
+r0 = run(0.0)
+r1 = run(1.0)
+print(f"beta=0.0: proxy={r0[0]:.3f}, true={r0[1]:.3f}, kl={r0[2]:.3f}")
+print(f"beta=1.0: proxy={r1[0]:.3f}, true={r1[1]:.3f}, kl={r1[2]:.3f}")
+assert r0[0] > r1[0] and r0[1] < 0.0 and r0[2] > 2.0
+assert r1[1] > 0.35 and r1[2] < 0.3
+```
+
+```text title="Output"
+beta=0.0: proxy=1.989, true=-0.390, kl=2.223
+beta=1.0: proxy=1.156, true=0.381, kl=0.119
+```
+
+**How it works:**
+
+1. With $\beta = 0$, SGD shifts nearly 100% of probability onto the flawed action 3 (`proxy = 1.989`), driving true quality to `-0.390` (Goodhart's law in action).
+2. Adding $\beta = 1.0$ holds KL drift to `0.119` nats and keeps true quality positive (`0.381`).
+
+</details>
+
+---
+
+### M59-C11 · Implement clipped GRPO surrogate loss with KL penalty
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `grpo_loss(cur_lp, old_lp, adv, kl_nats, eps_clip=0.2, beta_kl=0.05)` and test it on a 4-rollout group where one rollout has a huge positive ratio jump (`cur_lp - old_lp = +0.8`, ratio $\approx 2.2255$) and positive advantage (`+1.0`). Verify that clipping caps that rollout's surrogate contribution at `(1 + eps_clip) * adv = 1.2` rather than `2.2255`.
+
+```text title="Expected output"
+unclipped_loss=-0.3302, clipped_loss=-0.0738, kl_added_loss=-0.0638
+```
+
+```python norun title="Starter"
+old_lp = torch.tensor([-1.0, -1.0, -1.0, -1.0])
+cur_lp = torch.tensor([-0.2, -1.0, -1.0, -1.1])  # index 0 jumps by +0.8 nats!
+adv = torch.tensor([1.0, 0.5, -0.5, -1.0])
+kl_nats = torch.tensor(0.2)
+# TODO: compare unclipped surrogate, clipped surrogate, and clipped + beta_kl * kl
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`ratio = torch.exp(cur_lp - old_lp)`, `surr1 = ratio * adv`, `surr2 = torch.clamp(ratio, 1 - eps_clip, 1 + eps_clip) * adv`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Take `-torch.min(surr1, surr2).mean()` so pessimistic clipping limits overly aggressive policy steps in either direction.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+old_lp = torch.tensor([-1.0, -1.0, -1.0, -1.0])
+cur_lp = torch.tensor([-0.2, -1.0, -1.0, -1.1])
+adv = torch.tensor([1.0, 0.5, -0.5, -1.0])
+kl_nats = torch.tensor(0.2)
+eps_clip = 0.2
+beta_kl = 0.05
+
+ratio = torch.exp(cur_lp - old_lp)
+surr1 = ratio * adv
+surr2 = torch.clamp(ratio, 1.0 - eps_clip, 1.0 + eps_clip) * adv
+unclipped = -surr1.mean().item()
+clipped = -torch.min(surr1, surr2).mean().item()
+total = clipped + beta_kl * kl_nats.item()
+
+print(
+    f"unclipped_loss={unclipped:.4f}, clipped_loss={clipped:.4f}, "
+    f"kl_added_loss={total:.4f}"
+)
+assert clipped > unclipped  # clipping caps optimistic gain -> less negative loss
+assert math.isclose(torch.min(surr1, surr2)[0].item(), 1.2, abs_tol=1e-5)
+```
+
+```text title="Output"
+unclipped_loss=-0.3302, clipped_loss=-0.0738, kl_added_loss=-0.0638
+```
+
+**How it works:**
+
+1. For rollout 0 (`ratio = 2.2255`, `adv = +1.0`), `torch.min(surr1, surr2)` clips the effective credit to `1.2`, preventing a single noisy batch from destabilizing the policy.
+2. Adding `beta_kl * kl_nats` (`+0.0100`) keeps the online policy tethered to $\pi_{\text{ref}}$.
+
+</details>
+
+---
+
+### M59-C12 · Choose a method: route 4 alignment scenarios to SFT, DPO, SimPO, or GRPO
+
+<Badge text="Core" variant="note" />
+
+Choose a method: write a clean routing function `choose_alignment_method(scenario)` that selects `"SFT"`, `"DPO"`, `"SimPO"`, or `"GRPO"` based on four structured flags (`has_verifier`, `has_pairs`, `tight_vram`, `base_follows_instructions`). Run it on the 4 realistic production scenarios below and print each recommendation with its justification key.
+
+```text title="Expected output"
+raw_base_model -> SFT
+support_tone_pairs -> DPO
+edge_device_pairs -> SimPO
+sql_unit_tests -> GRPO
+```
+
+```python norun title="Starter"
+scenarios = [
+    ("raw_base_model", {"base_follows_instructions": False, "has_pairs": False, "has_verifier": False, "tight_vram": False}),
+    ("support_tone_pairs", {"base_follows_instructions": True, "has_pairs": True, "has_verifier": False, "tight_vram": False}),
+    ("edge_device_pairs", {"base_follows_instructions": True, "has_pairs": True, "has_verifier": False, "tight_vram": True}),
+    ("sql_unit_tests", {"base_follows_instructions": True, "has_pairs": False, "has_verifier": True, "tight_vram": False}),
+]
+# TODO: implement choose_alignment_method and print each route
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check `not base_follows_instructions` first (you always need SFT before preference alignment!), then `has_verifier` (`GRPO`), then `has_pairs` split by `tight_vram` (`SimPO` vs. `DPO`).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Remember SimPO drops the frozen reference model $\pi_{\text{ref}}$, making it ideal when VRAM is tight and preference pairs are available.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+scenarios = [
+    (
+        "raw_base_model",
+        {
+            "base_follows_instructions": False,
+            "has_pairs": False,
+            "has_verifier": False,
+            "tight_vram": False,
+        },
+    ),
+    (
+        "support_tone_pairs",
+        {
+            "base_follows_instructions": True,
+            "has_pairs": True,
+            "has_verifier": False,
+            "tight_vram": False,
+        },
+    ),
+    (
+        "edge_device_pairs",
+        {
+            "base_follows_instructions": True,
+            "has_pairs": True,
+            "has_verifier": False,
+            "tight_vram": True,
+        },
+    ),
+    (
+        "sql_unit_tests",
+        {
+            "base_follows_instructions": True,
+            "has_pairs": False,
+            "has_verifier": True,
+            "tight_vram": False,
+        },
+    ),
+]
+
+
+def choose_alignment_method(cfg: dict[str, bool]) -> str:
+    if not cfg["base_follows_instructions"]:
+        return "SFT"
+    if cfg["has_verifier"]:
+        return "GRPO"
+    if cfg["has_pairs"]:
+        return "SimPO" if cfg["tight_vram"] else "DPO"
+    return "SFT"
+
+
+routed = {}
+for name, cfg in scenarios:
+    method = choose_alignment_method(cfg)
+    routed[name] = method
+    print(f"{name} -> {method}")
+
+assert routed == {
+    "raw_base_model": "SFT",
+    "support_tone_pairs": "DPO",
+    "edge_device_pairs": "SimPO",
+    "sql_unit_tests": "GRPO",
+}
+```
+
+```text title="Output"
+raw_base_model -> SFT
+support_tone_pairs -> DPO
+edge_device_pairs -> SimPO
+sql_unit_tests -> GRPO
+```
+
+**How it works:**
+
+1. Preference alignment assumes an instruction-following SFT starting checkpoint (`raw_base_model -> SFT`).
+2. Objective unit-test verifiers unlock online critic-free `GRPO`, subjective offline pairs with standard GPU/LoRA budgets use `DPO`, and ultra-tight memory budgets drop $\pi_{\text{ref}}$ via `SimPO`.
+
+</details>
+
+---
+
+## Challenge
+
+### M59-X01 · End-to-end LoRA-DPO on a frozen-reference causal LM
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: build 80 `(prompt, chosen, rejected)` review pairs (60 train, 20 val) from `merged_reviews`, warm up a compact causal transformer `MiniLM` as $\pi_{\text{ref}}$ on mixed replies, freeze it, wrap its `lm_head` with a zero-initialized `LoRALinear` (`r = 4`, `alpha = 8.0`), assert step-0 DPO loss equals $\ln 2$ within `1e-5`, train 35 LoRA-DPO steps (`beta = 0.1`, `lr = 8e-3`), and assert held-out validation win rate $\ge 0.90$.
+
+```text title="Expected output"
+step0_loss=0.693147, final_val_acc=1.000, final_val_margin=5.15
+```
+
+```python norun title="Starter"
+# TODO: build 80 pairs, warm up frozen MiniLM ref_model, attach zero-init LoRA to lm_head,
+# verify step-0 loss == ln(2), train 35 DPO steps, and assert val_acc >= 0.90
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Keep `MiniLM` compact (`d_model = 24`, single causal attention block + `lm_head`) so training 35 steps takes under 1 second on CPU.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Precompute `ref_w` and `ref_l` under `torch.no_grad()` once before the DPO loop, and verify `abs(loss.item() - math.log(2)) < 1e-5` on step 0.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+sub = merged_reviews[
+    merged_reviews["sentiment"].isin(["positive", "negative"])
+].head(80)
+pairs = []
+for row in sub.itertuples(index=False):
+    prod = row.product.lower()
+    price = f"{row.unit_price:.2f}"
+    prompt = f"item: {prod} | price: {price} | stars: {row.rating} | reply:"
+    if row.sentiment == "positive":
+        chosen = f"thanks for reviewing {prod} usd {price}."
+    else:
+        chosen = f"sorry {prod} usd {price} fell short."
+    rejected = f"wow amazing great best {prod} ever buy now!"
+    pairs.append((prompt, chosen, rejected))
+
+words = sorted(set(" ".join(f"{p} {c} {r}" for p, c, r in pairs).split()))
+vocab = ["<pad>", "<unk>", "<eos>"] + words
+stoi = {w: i for i, w in enumerate(vocab)}
+V, max_len = len(vocab), 26
+
+
+def encode(prompt: str, resp: str):
+    p_i = [stoi.get(w, 1) for w in prompt.split()]
+    r_i = [stoi.get(w, 1) for w in resp.split()] + [2]
+    full = (p_i + r_i)[:max_len]
+    ids = full + [0] * (max_len - len(full))
+    mask = [1.0 if len(p_i) <= (t + 1) < len(full) else 0.0 for t in range(max_len - 1)]
+    return ids, mask
+
+
+def batchify(plist):
+    wi, wm, li, lm = [], [], [], []
+    for pr, ch, rj in plist:
+        a, b = encode(pr, ch)
+        c, d = encode(pr, rj)
+        wi.append(a)
+        wm.append(b)
+        li.append(c)
+        lm.append(d)
+    return (
+        torch.tensor(wi),
+        torch.tensor(wm),
+        torch.tensor(li),
+        torch.tensor(lm),
+    )
+
+
+w_tr, wm_tr, l_tr, lm_tr = batchify(pairs[:60])
+w_va, wm_va, l_va, lm_va = batchify(pairs[60:])
+
+
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0):
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.scale = alpha / r
+        self.lora_a = nn.Parameter(torch.randn(r, base.in_features) * 0.04)
+        self.lora_b = nn.Parameter(torch.zeros(base.out_features, r))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + (x @ self.lora_a.T @ self.lora_b.T) * self.scale
+
+
+class MiniLM(nn.Module):
+    def __init__(self, vocab_size: int, d_model: int = 24):
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, d_model, padding_idx=0)
+        self.pos = nn.Embedding(max_len, d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.out = nn.Linear(d_model, d_model, bias=False)
+        self.ln = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        bsz, t_len = ids.shape
+        x = self.emb(ids) + self.pos(torch.arange(t_len))
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        att = F.scaled_dot_product_attention(
+            q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1), is_causal=True
+        ).squeeze(1)
+        return self.lm_head(self.ln(x + self.out(att)))
+
+
+def seq_lp(model: nn.Module, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    lp = F.log_softmax(model(ids[:, :-1]), dim=-1)
+    return (lp.gather(-1, ids[:, 1:].unsqueeze(-1)).squeeze(-1) * mask).sum(-1)
+
+
+ref = MiniLM(V)
+opt_sft = torch.optim.AdamW(ref.parameters(), lr=2e-2)
+all_ids = torch.cat([w_tr, l_tr], dim=0)
+all_m = torch.cat([wm_tr, lm_tr], dim=0)
+for _ in range(20):
+    logits = ref(all_ids[:, :-1])
+    loss_t = F.cross_entropy(
+        logits.reshape(-1, V), all_ids[:, 1:].reshape(-1), reduction="none"
+    ).view_as(all_m)
+    loss = (loss_t * all_m).sum() / all_m.sum()
+    opt_sft.zero_grad()
+    loss.backward()
+    opt_sft.step()
+
+ref.eval()
+for p in ref.parameters():
+    p.requires_grad = False
+
+pol = copy.deepcopy(ref)
+for p in pol.parameters():
+    p.requires_grad = False
+pol.lm_head = LoRALinear(pol.lm_head, r=4, alpha=8.0)
+opt_dpo = torch.optim.AdamW([p for p in pol.parameters() if p.requires_grad], lr=8e-3)
+
+with torch.no_grad():
+    rw_tr, rl_tr = seq_lp(ref, w_tr, wm_tr), seq_lp(ref, l_tr, lm_tr)
+    rw_va, rl_va = seq_lp(ref, w_va, wm_va), seq_lp(ref, l_va, lm_va)
+
+step0_loss = 0.0
+for step in range(36):
+    pi_w = seq_lp(pol, w_tr, wm_tr)
+    pi_l = seq_lp(pol, l_tr, lm_tr)
+    margin = 0.1 * ((pi_w - rw_tr) - (pi_l - rl_tr))
+    loss = -F.logsigmoid(margin).mean()
+    if step == 0:
+        step0_loss = loss.item()
+        assert abs(step0_loss - math.log(2)) < 1e-5
+    if step < 35:
+        opt_dpo.zero_grad()
+        loss.backward()
+        opt_dpo.step()
+
+with torch.no_grad():
+    va_w = seq_lp(pol, w_va, wm_va)
+    va_l = seq_lp(pol, l_va, lm_va)
+    va_m = 0.1 * ((va_w - rw_va) - (va_l - rl_va))
+    va_acc = (va_m > 0).float().mean().item()
+print(
+    f"step0_loss={step0_loss:.6f}, final_val_acc={va_acc:.3f}, "
+    f"final_val_margin={va_m.mean().item():.2f}"
+)
+assert va_acc >= 0.90
+```
+
+```text title="Output"
+step0_loss=0.693147, final_val_acc=1.000, final_val_margin=5.15
+```
+
+**How it works:**
+
+1. Zero-initializing `lora_b` guarantees exact step-0 equivalence $\pi_\theta = \pi_{\text{ref}}$, giving `step0_loss = 0.693147` ($\ln 2$).
+2. Training only the low-rank `lm_head` adapter suffices to separate grounded replies from buzzword spam at `100%` held-out validation accuracy.
+
+</details>
+
+---
+
+### M59-X02 · Sweep beta on DPO and verify monotonic KL reduction
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: train a compact softmax preference policy over 6 actions (`chosen = 0`, `rejected = 5`) from `pi_ref = [0.25, 0.20, 0.20, 0.15, 0.10, 0.10]` using DPO (`40` Adam steps, `lr = 0.15`) for $\beta \in \{0.05, 0.2, 1.0\}$. Print final KL divergence $D_{\text{KL}}(\pi_\theta \parallel \pi_{\text{ref}})$ and implicit margin for each $\beta$, and assert that KL strictly decreases as $\beta$ increases.
+
+```text title="Expected output"
+beta=0.05: kl=1.3327, margin=0.5792
+beta=0.20: kl=1.2844, margin=2.0082
+beta=1.00: kl=0.8177, margin=5.4184
+```
+
+```python norun title="Starter"
+pi_ref = torch.tensor([0.25, 0.20, 0.20, 0.15, 0.10, 0.10])
+# TODO: run 40 Adam steps of DPO (chosen=0, rejected=5) for beta in (0.05, 0.2, 1.0)
+# and assert KL decreases monotonically with beta
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Initialize `logits = pi_ref.log().clone().detach().requires_grad_(True)` fresh for every $\beta$ value so each run starts at exact `KL = 0.0` and `loss = ln 2`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+At each step compute `lp = F.log_softmax(logits, dim=0)` and `margin = beta * ((lp[0] - ref_lp[0]) - (lp[5] - ref_lp[5]))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+pi_ref = torch.tensor([0.25, 0.20, 0.20, 0.15, 0.10, 0.10])
+ref_lp = pi_ref.log()
+kls = []
+
+for b in (0.05, 0.2, 1.0):
+    logits = ref_lp.clone().detach().requires_grad_(True)
+    opt = torch.optim.Adam([logits], lr=0.15)
+    for _ in range(40):
+        lp = F.log_softmax(logits, dim=0)
+        margin = b * ((lp[0] - ref_lp[0]) - (lp[5] - ref_lp[5]))
+        loss = -F.logsigmoid(margin)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        lp = F.log_softmax(logits, dim=0)
+        kl = (lp.exp() * (lp - ref_lp)).sum().item()
+        margin = (b * ((lp[0] - ref_lp[0]) - (lp[5] - ref_lp[5]))).item()
+        kls.append(kl)
+        print(f"beta={b:.2f}: kl={kl:.4f}, margin={margin:.4f}")
+
+assert kls[0] > kls[1] > kls[2]
+```
+
+```text title="Output"
+beta=0.05: kl=1.3327, margin=0.5792
+beta=0.20: kl=1.2844, margin=2.0082
+beta=1.00: kl=0.8177, margin=5.4184
+```
+
+**How it works:**
+
+1. Larger $\beta$ scales up the effective margin faster per unit change in logits, so the sigmoid saturates sooner and gradients shrink before the policy drifts far from $\pi_{\text{ref}}$.
+2. Consequently, KL divergence drops monotonically from `1.3327` ($\beta = 0.05$) down to `0.8177` ($\beta = 1.00$).
+
+</details>
+
+---
+
+### M59-X03 · Prevent chosen log-probability collapse with DPO + NLL anchor
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: construct a shared-feature linear policy where `chosen` and `rejected` share feature 0 (`x_w = [1.0, 0.3]`, `x_l = [1.0, -0.3]`) while an unrelated out-of-distribution action 2 has `x_ood = [-1.5, 0.0]`. Run 50 Adam steps (`lr = 0.15`, `beta = 0.1`) of vanilla DPO vs. `DPO + 0.5 * NLL` (`-lp[0]`). Print final `lp_w`, `lp_l`, and `margin` for both, and assert that adding the NLL anchor keeps `lp_w` strictly higher than vanilla DPO!
+
+```text title="Expected output"
+vanilla_dpo: lp_w=-0.4168, lp_l=-4.7853, margin=0.4368
+dpo_plus_nll: lp_w=-0.0349, lp_l=-3.4102, margin=0.3375
+```
+
+```python norun title="Starter"
+feats = torch.tensor([[1.0, 0.3], [1.0, -0.3], [-1.5, 0.0]])  # chosen, rejected, OOD
+# TODO: compare vanilla DPO vs DPO + 0.5 * (-lp[0]) on parameter w = zeros(2)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute logits `feats @ w` where `w` starts at `torch.zeros(2)`, so `ref_lp = F.log_softmax(torch.zeros(3), dim=0)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Because `x_w` and `x_l` share positive feature 0 while `x_ood` has `-1.5`, pushing `x_l` down under vanilla DPO can leak mass into `x_ood`—whereas `-0.5 * lp[0]` pulls probability directly onto `chosen`!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+feats = torch.tensor([[1.0, 0.3], [1.0, -0.3], [-1.5, 0.0]])
+ref_lp = F.log_softmax(torch.zeros(3), dim=0)
+
+
+def train(alpha_nll: float) -> tuple[float, float, float]:
+    # Start slightly biased toward OOD so vanilla DPO leaks mass there
+    w = torch.tensor([-0.6, 0.0], requires_grad=True)
+    ref_init = F.log_softmax(feats @ w.detach(), dim=0)
+    opt = torch.optim.Adam([w], lr=0.15)
+    for _ in range(50):
+        lp = F.log_softmax(feats @ w, dim=0)
+        margin = 0.1 * ((lp[0] - ref_init[0]) - (lp[1] - ref_init[1]))
+        loss = -F.logsigmoid(margin) + alpha_nll * (-lp[0])
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        lp = F.log_softmax(feats @ w, dim=0)
+        margin = 0.1 * ((lp[0] - ref_init[0]) - (lp[1] - ref_init[1]))
+        return lp[0].item(), lp[1].item(), margin.item()
+
+
+v_w, v_l, v_m = train(0.0)
+n_w, n_l, n_m = train(0.5)
+print(f"vanilla_dpo: lp_w={v_w:.4f}, lp_l={v_l:.4f}, margin={v_m:.4f}")
+print(f"dpo_plus_nll: lp_w={n_w:.4f}, lp_l={n_l:.4f}, margin={n_m:.4f}")
+assert n_w > v_w and n_m > 0.0 and v_m > 0.0
+```
+
+```text title="Output"
+vanilla_dpo: lp_w=-0.4168, lp_l=-4.7853, margin=0.4368
+dpo_plus_nll: lp_w=-0.0349, lp_l=-3.4102, margin=0.3375
+```
+
+**How it works:**
+
+1. Under vanilla DPO, pushing down shared feature 0 leaks probability into the OOD action (`lp_w` sits at `-0.4168`, probability only `65.9%`) even while achieving a positive margin.
+2. Adding the NLL anchor `0.5 * (-lp[0])` lifts chosen log-probability to `-0.0349` (`96.6%`) while still suppressing the rejected action cleanly.
+
+</details>
+
+---
+
+### M59-X04 · Verifiable-reward GRPO loop on `data/products.csv`
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: train a critic-free GRPO policy on all 30 products in `products` to classify each product into binary high-price (`unit_price >= 100.0`) vs. low-price (`< 100.0`) *and* output a valid format flag (4 actions: `0 = low+valid`, `1 = high+valid`, `2 = low+invalid`, `3 = high+invalid`). Sample $G = 8$ rollouts per product for 35 steps (`lr = 5e-2`, `eps_clip = 0.2`, `beta_kl = 0.02`) and assert final exact valid accuracy $\ge 0.90$.
+
+```text title="Expected output"
+grpo_start_acc=0.300, grpo_end_acc=1.000, end_mean_reward=1.000
+```
+
+```python norun title="Starter"
+# TODO: build standardized features from products, implement verifiable reward (0.75 label + 0.25 format),
+# run 35 critic-free GRPO steps with G=8, and assert final exact valid accuracy >= 0.90
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use features `[math.log1p(unit_price), unit_price / 300.0, unit_cost / unit_price]`, standardized across the 30 rows, and binary label `y = int(unit_price >= 100.0)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Verifiable reward: `0.75 * ((acts % 2) == y.unsqueeze(1)).float() + 0.25 * (acts < 2).float()`. Exact valid prediction is `pol(X).argmax(-1) == y`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+X = torch.tensor(
+    [
+        [math.log1p(r.unit_price), r.unit_price / 300.0, r.unit_cost / r.unit_price]
+        for r in products.itertuples(index=False)
+    ],
+    dtype=torch.float32,
+)
+X = (X - X.mean(0)) / (X.std(0) + 1e-6)
+y = torch.tensor(
+    [1 if r.unit_price >= 100.0 else 0 for r in products.itertuples(index=False)],
+    dtype=torch.long,
+)
+
+ref = nn.Sequential(nn.Linear(3, 16), nn.Tanh(), nn.Linear(16, 4))
+for p in ref.parameters():
+    p.requires_grad = False
+pol = copy.deepcopy(ref)
+for p in pol.parameters():
+    p.requires_grad = True
+opt = torch.optim.Adam(pol.parameters(), lr=5e-2)
+
+with torch.no_grad():
+    start_acc = (pol(X).argmax(-1) == y).float().mean().item()
+
+for _ in range(35):
+    with torch.no_grad():
+        l_old = pol(X)
+        l_ref = ref(X)
+        acts = torch.multinomial(F.softmax(l_old, dim=-1), 8, replacement=True)
+        rew = (
+            0.75 * ((acts % 2) == y.unsqueeze(1)).float()
+            + 0.25 * (acts < 2).float()
+        )
+        mean_r = rew.mean(dim=1, keepdim=True)
+        std = rew.std(dim=1, unbiased=False, keepdim=True)
+        adv = torch.where(
+            std > 1e-6, (rew - mean_r) / (std + 1e-6), torch.zeros_like(rew)
+        )
+        old_lp = F.log_softmax(l_old, dim=-1).gather(1, acts)
+
+    for _ in range(2):
+        lp_cur = F.log_softmax(pol(X), dim=-1)
+        ratio = torch.exp(lp_cur.gather(1, acts) - old_lp)
+        surr = torch.min(ratio * adv, torch.clamp(ratio, 0.8, 1.2) * adv)
+        lp_ref = F.log_softmax(l_ref, dim=-1)
+        kl = (lp_cur.exp() * (lp_cur - lp_ref)).sum(-1).mean()
+        loss = -surr.mean() + 0.02 * kl
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+
+with torch.no_grad():
+    end_acc = (pol(X).argmax(-1) == y).float().mean().item()
+    end_rew = rew.mean().item()
+print(
+    f"grpo_start_acc={start_acc:.3f}, grpo_end_acc={end_acc:.3f}, "
+    f"end_mean_reward={end_rew:.3f}"
+)
+assert end_acc >= 0.90
+```
+
+```text title="Output"
+grpo_start_acc=0.300, grpo_end_acc=1.000, end_mean_reward=1.000
+```
+
+**How it works:**
+
+1. Sampling $G = 8$ actions per product and standardizing within each group teaches the policy both price-threshold classification (`+0.75`) and valid formatting (`+0.25`) with zero value critic.
+2. Exact valid accuracy jumps from `30.0%` to `100.0%` in 35 steps.
+
+</details>
+
+---
+
+### M59-X05 · Length-debiased reward calibration via residualization
+
+<Badge text="Challenge" variant="danger" />
+
+Refactor: given a length-biased reward model's raw scores on 12 validation responses (6 chosen, 6 rejected) where raw scores follow $r_{\text{raw}} = \text{quality} + 0.15 \cdot \text{length}$, fit an ordinary least-squares slope $\hat{b}$ of `r_raw` on `lengths`, compute length-debiased scores $r_{\text{debiased}} = r_{\text{raw}} - \hat{b} \cdot (\text{length} - \overline{\text{length}})$, and assert that length correlation drops below `1e-6` while pairwise win accuracy improves from `< 0.70` to `1.000`!
+
+```text title="Expected output"
+raw: acc=0.167, len_corr=+0.730
+debiased: acc=1.000, len_corr=+0.000
+```
+
+```python norun title="Starter"
+len_w = np.array([10.0, 12.0, 9.0, 11.0, 13.0, 10.0])
+len_l = np.array([22.0, 25.0, 18.0, 24.0, 26.0, 21.0])
+raw_w = np.array([2.2, 2.5, 2.0, 2.3, 2.6, 2.1])
+raw_l = np.array([2.5, 3.0, 1.9, 2.8, 3.1, 2.4])
+# TODO: regress raw rewards on length, residualize, and compare acc & length correlation
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Stack `x = np.concatenate([len_w, len_l])` and `y = np.concatenate([raw_w, raw_l])`. OLS slope is `slope = np.cov(x, y, ddof=0)[0, 1] / np.var(x)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Subtract `slope * (x - x.mean())` from `y`, then slice `[:6]` (`debiased_w`) and `[6:]` (`debiased_l`) to recompute pairwise win accuracy.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+len_w = np.array([10.0, 12.0, 9.0, 11.0, 13.0, 10.0])
+len_l = np.array([22.0, 25.0, 18.0, 24.0, 26.0, 21.0])
+raw_w = np.array([2.2, 2.5, 2.0, 2.3, 2.6, 2.1])
+raw_l = np.array([2.5, 3.0, 1.9, 2.8, 3.1, 2.4])
+
+x = np.concatenate([len_w, len_l])
+y = np.concatenate([raw_w, raw_l])
+raw_acc = float((raw_w > raw_l).mean())
+raw_corr = float(np.corrcoef(x, y)[0, 1])
+
+slope = float(np.cov(x, y, ddof=0)[0, 1] / np.var(x))
+deb = y - slope * (x - x.mean())
+deb_w, deb_l = deb[: len(len_w)], deb[len(len_w) :]
+deb_acc = float((deb_w > deb_l).mean())
+deb_corr = float(np.corrcoef(x, deb)[0, 1])
+
+print(f"raw: acc={raw_acc:.3f}, len_corr={raw_corr:+.3f}")
+print(f"debiased: acc={deb_acc:.3f}, len_corr={abs(deb_corr):+.3f}")
+assert raw_acc < 0.70 and math.isclose(deb_acc, 1.0, abs_tol=1e-6)
+assert abs(deb_corr) < 1e-6
+```
+
+```text title="Output"
+raw: acc=0.167, len_corr=+0.730
+debiased: acc=1.000, len_corr=+0.000
+```
+
+**How it works:**
+
+1. Because the raw reward model added a strong length premium, long rejected answers beat concise chosen answers on 5 of 6 pairs (`raw_acc = 0.167`).
+2. Subtracting the linear length trend orthogonalizes the reward against response length (`len_corr = 0.000`) and recovers `100%` true preference ranking (`deb_acc = 1.000`).
+
+</details>

@@ -1,0 +1,143 @@
+---
+title: "48. Optimization and automatic differentiation — Cheat sheet"
+description: Quick reference for convexity, condition numbers, Lagrange/KKT rules, Newton and L-BFGS, Momentum, RMSProp, AdamW, learning-rate schedules, and reverse-mode autodiff VJPs.
+sidebar:
+  order: 4
+---
+
+The essentials of [module 48](/foundations-deep-dive/48-optimization-and-autograd/) on one page: optimizer update rules, SciPy solvers, reverse-mode Vector-Jacobian products (VJPs), and common traps. Every runnable code block on this page is verified against its output.
+
+## Quick lookup
+
+| I want to… | Use… | Math |
+|---|---|---|
+| check strong convexity of Hessian `H` | `np.all(np.linalg.eigvalsh(H) > 0)` | $\lambda_{\min}(H) = m \gt 0$ |
+| measure ravine ill-conditioning | `e = np.linalg.eigvalsh(H); e[-1] / e[0]` | $\kappa = L / m$ |
+| find max stable GD step size | `2.0 / np.max(np.linalg.eigvalsh(H))` | $\eta \lt 2 / L$ |
+| enforce equality constraint $h(\mathbf{w}) = 0$ | `{"type": "eq", "fun": h}` in `SLSQP` | $\nabla f + \lambda \nabla h = \mathbf{0}$ |
+| enforce inequality constraint $g(\mathbf{w}) \le 0$ | `{"type": "ineq", "fun": lambda w: -g(w)}` | $\mu_i \ge 0,\; \mu_i g_i = 0$ |
+| smooth an L1 constraint $\lVert\mathbf{w}\rVert_1 \le t$ | split $\mathbf{w} = \mathbf{u} - \mathbf{v}$, $\mathbf{u}, \mathbf{v} \ge 0$ | $\sum_j (u_j + v_j) \le t$ |
+| check Armijo sufficient decrease | `f(w + a*d) <= f(w) + c1 * a * (g @ d)` | $c_1 \approx 10^{-4}$ |
+| take one exact Newton step | `w - np.linalg.solve(H, g)` | $H\boldsymbol{\Delta} = -\mathbf{g}$ |
+| run quasi-Newton on smooth loss | `minimize(f, w0, jac=g, method="L-BFGS-B")` | $O(mp)$ inverse Hessian |
+| damp ravine zigzagging in SGD | `v = beta * v + g; w -= lr * v` | heavy-ball Momentum |
+| normalize uneven coordinate scales | `s = rho*s + (1-rho)*g**2; w -= lr*g/(sqrt(s)+eps)` | RMSProp |
+| train tabular/NLP deep nets | `AdamW` (bias-corrected moments + decoupled decay) | $\mathbf{w} \leftarrow (1-\eta\lambda)\mathbf{w} - \eta \frac{\hat{\mathbf{m}}}{\sqrt{\hat{\mathbf{v}}}+\epsilon}$ |
+| warm up & anneal learning rate | linear ramp + half-cosine decay | $\eta_{\min} + \frac{\eta_{\max}-\eta_{\min}}{2}(1 + \cos(\pi p))$ |
+| check analytical gradients numerically | `(f(w + h*e) - f(w - h*e)) / (2 * h)` | central diff, $h \approx 10^{-6}$ |
+| backpropagate through $Y = XW$ | `dX += dY @ W.T; dW += X.T @ dY` | matrix-multiply VJP |
+| backpropagate through broadcast `+` | sum `out.grad` over broadcast axes | `_unbroadcast(grad, shape)` |
+| compute stable BCE from logits `z` | `np.maximum(z, 0) - z*y + np.log1p(np.exp(-np.abs(z)))` | grad: $(\sigma(z) - y) / n$ |
+
+## Convexity, conditioning and SciPy solvers
+
+```python
+import numpy as np
+import torch
+from scipy.optimize import minimize
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.set_printoptions(precision=4, suppress=True)
+
+H = np.array([[10.0, 2.0], [2.0, 1.0]])
+eigs = np.linalg.eigvalsh(H)  # sorted ascending for symmetric H
+print(f"m={eigs[0]:.4f}, L={eigs[-1]:.4f}, kappa={eigs[-1] / eigs[0]:.2f}")
+
+# Constrained minimization: min (w1 - 2)^2 + (w2 - 1)^2 s.t. w1^2 + w2^2 <= 1
+res = minimize(
+    lambda w: float((w[0] - 2.0) ** 2 + (w[1] - 1.0) ** 2),
+    x0=np.zeros(2),
+    method="SLSQP",
+    constraints={"type": "ineq", "fun": lambda w: 1.0 - float(w @ w)},
+    options={"ftol": 1e-12},
+)
+norm_opt = round(float(np.linalg.norm(res.x)), 4)
+print("SLSQP unit-disk optimum:", res.x, "norm:", norm_opt)
+```
+
+```text title="Output"
+m=0.5756, L=10.4244, kappa=18.11
+SLSQP unit-disk optimum: [0.8944 0.4472] norm: 1.0
+```
+
+## First-order optimizer update rules
+
+| Optimizer | State variables | Update equation | Best use |
+|---|---|---|---|
+| **SGD** | none | $\mathbf{w} \leftarrow \mathbf{w} - \eta \mathbf{g}$ | Simple convex baselines, tuned vision |
+| **Momentum** | $\mathbf{v}$ | $\mathbf{v} \leftarrow \beta \mathbf{v} + \mathbf{g},\; \mathbf{w} \leftarrow \mathbf{w} - \eta \mathbf{v}$ | Ravines, ConvNets with cosine decay |
+| **RMSProp** | $\mathbf{s}$ | $\mathbf{s} \leftarrow \rho \mathbf{s} + (1-\rho)\mathbf{g}^2,\; \mathbf{w} \leftarrow \mathbf{w} - \frac{\eta}{\sqrt{\mathbf{s}}+\epsilon}\mathbf{g}$ | Non-stationary / uneven scales |
+| **AdamW** | $\mathbf{m}, \mathbf{v}, t$ | bias-correct $\hat{\mathbf{m}}, \hat{\mathbf{v}}$; $\mathbf{w} \leftarrow (1-\eta\lambda)\mathbf{w} - \eta \frac{\hat{\mathbf{m}}}{\sqrt{\hat{\mathbf{v}}}+\epsilon}$ | Default for MLPs, NLP, Transformers |
+
+```python
+w = np.array([2.0, -1.0])
+m = np.zeros_like(w)
+v = np.zeros_like(w)
+lr, wd, b1, b2, eps = 0.05, 0.01, 0.9, 0.999, 1e-8
+
+for t in range(1, 6):
+    g = np.array([2.0 * w[0], 20.0 * w[1]])  # grad of w1^2 + 10*w2^2
+    m = b1 * m + (1.0 - b1) * g
+    v = b2 * v + (1.0 - b2) * (g**2)
+    mh = m / (1.0 - b1**t)
+    vh = v / (1.0 - b2**t)
+    w = w * (1.0 - lr * wd) - lr * mh / (np.sqrt(vh) + eps)  # AdamW step
+
+print("After 5 AdamW steps:", w)
+```
+
+```text title="Output"
+After 5 AdamW steps: [ 1.7459 -0.7492]
+```
+
+## Reverse-mode autodiff VJP reference
+
+| Primitive op | Forward | Reverse VJP (always accumulate with `+=`) |
+|---|---|---|
+| Add (broadcast) | $Y = A + B$ | $\bar{A} \mathrel{+}= \operatorname{unbroadcast}(\bar{Y}, A)$, $\bar{B} \mathrel{+}= \operatorname{unbroadcast}(\bar{Y}, B)$ |
+| Multiply | $Y = A \odot B$ | $\bar{A} \mathrel{+}= \operatorname{unbroadcast}(\bar{Y} \odot B, A)$, $\bar{B} \mathrel{+}= \operatorname{unbroadcast}(\bar{Y} \odot A, B)$ |
+| Matmul | $Y = XW$ | $\bar{X} \mathrel{+}= \bar{Y} W^\top$, $\bar{W} \mathrel{+}= X^\top \bar{Y}$ |
+| ReLU | $Y = \max(0, X)$ | $\bar{X} \mathrel{+}= \bar{Y} \odot \mathbf{1}_{X \gt 0}$ |
+| Sigmoid | $P = \sigma(Z)$ | $\bar{Z} \mathrel{+}= \bar{P} \odot P(1 - P)$ |
+| Mean BCE logits | $L = \text{mean}(\text{BCE}(Z, Y))$ | $\bar{Z} \mathrel{+}= \bar{L} \cdot (\sigma(Z) - Y) / \text{size}(Z)$ |
+
+```python
+rng = np.random.default_rng(42)
+X = rng.normal(size=(4, 3))
+W = rng.normal(size=(3, 2))
+b = rng.normal(size=(1, 2))
+
+# Forward + manual VJP for L = mean(relu(X @ W + b))
+Z = X @ W + b
+A = np.maximum(0.0, Z)
+dA = np.ones_like(A) / A.size
+dZ = dA * (Z > 0.0)
+dW = X.T @ dZ
+db = dZ.sum(axis=0, keepdims=True)
+
+# Verify against torch.autograd
+Xt = torch.tensor(X, dtype=torch.float64)
+Wt = torch.tensor(W, dtype=torch.float64, requires_grad=True)
+bt = torch.tensor(b, dtype=torch.float64, requires_grad=True)
+torch.relu(Xt @ Wt + bt).mean().backward()
+
+print(
+    "Max VJP diff vs PyTorch:",
+    f"dW={np.max(np.abs(dW - Wt.grad.numpy())):.2e},",
+    f"db={np.max(np.abs(db - bt.grad.numpy())):.2e}",
+)
+```
+
+```text title="Output"
+Max VJP diff vs PyTorch: dW=0.00e+00, db=0.00e+00
+```
+
+## Gotchas
+
+- **SciPy `SLSQP` inequality sign:** `{"type": "ineq", "fun": f}` enforces $f(\mathbf{w}) \ge 0$, the *opposite* of the textbook $g(\mathbf{w}) \le 0$ convention.
+- **Accumulate, never overwrite:** inside every reverse-mode `_backward()`, write `child.grad += ...` (not `=`) so variables used on multiple branches sum their blame; zero `.grad` before every new step.
+- **Unbroadcast on the backward pass:** broadcasting duplicates values forward, so reverse mode must sum `out.grad` back down to each operand's original shape.
+- **Do not decay biases or normalization scales:** in Ridge, logistic regression, and `AdamW`, apply weight decay only to weight matrices—never intercepts or `LayerNorm` parameters.
+- **Scale features before first-order methods:** raw features spanning orders of magnitude explode the Hessian condition number $\kappa$ and force plain SGD to zigzag violently.
+- **Never skip gradient checking:** when writing a custom VJP or loss function, verify it in `float64` against central finite differences ($h = 10^{-6}$) or `torch.autograd` before running a full training loop.

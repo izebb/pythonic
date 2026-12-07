@@ -1,0 +1,1638 @@
+---
+title: "60. Quantization and efficient inference"
+description: Master floating-point number anatomy (FP32, FP16, BF16, FP8), symmetric and asymmetric INT8 quantization, group-wise INT4 under outliers, SmoothQuant, AWQ and NF4/QLoRA, LLM VRAM and roofline arithmetic intensity, and lossless speculative decoding from scratch in PyTorch.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+In [module 59](/llms/59-alignment-and-dpo/) you aligned a language model so its responses are helpful, accurate, and well-behaved. Now comes the moment of truth: deploying that model to real users. A 70-billion-parameter model stored in standard 32-bit floats (`FP32`) weighs **280 GB**—more than three top-tier 80 GB data-center GPUs just to load the weights, before a single user types a prompt! Even a compact 7B model in `FP16` (14 GB) crawls through autoregressive generation at a fraction of the GPU's peak compute because the chip spends nearly all its time waiting for bytes to trickle in from memory. How do engineers squeeze a 70B model onto a single workstation or laptop without destroying its perplexity, why does a single outlier number ruin naive 4-bit compression, and how can a tiny draft model triple decoding speed *without changing the output distribution by even a hair*? This module builds every piece of modern **quantization** and **efficient inference** from scratch in PyTorch and NumPy—preparing your models to run fast and lean before you connect them to live knowledge bases in [module 61](/llms/61-retrieval-augmented-generation/).
+
+## What you will learn
+
+- Dissect **FP32**, **FP16**, **BFloat16 (BF16)**, and **FP8** bit layouts (sign, exponent, mantissa) to explain why BF16 avoids gradient overflow and underflow during LLM training.
+- Implement **symmetric** (absmax) and **asymmetric (affine)** INT8 **post-training quantization (PTQ)** from scratch, measuring scale factors, **zero-points**, and dequantization error.
+- Diagnose why **activation outliers** and weight outliers wreck per-tensor INT4, and rescue accuracy by more than $10\times$ with **per-channel** and **group-wise quantization** ($g = 16, 32, 64, 128$) while accounting for **effective bits per weight**.
+- Prove the exact diagonal invariance behind **SmoothQuant**, and connect it to **AWQ**, **NormalFloat4 (NF4)**, and **double quantization** in QLoRA.
+- Model full LLM VRAM budgets (weights plus GQA KV-cache), apply **arithmetic intensity** and the **roofline model** to contrast compute-bound prefill against memory-bandwidth-bound decode, and understand **PagedAttention** and **continuous batching**.
+- Implement exact, lossless **speculative decoding** from scratch using rejection sampling on a draft-and-target `MiniGPT` pair trained on `data/reviews.csv`, proving its output matches the target distribution.
+
+## Prerequisites
+
+- Alignment, reward modeling, and preference optimization: [59. Alignment, reward modeling and DPO](/llms/59-alignment-and-dpo/).
+- Supervised fine-tuning and low-rank adaptation: [58. Supervised fine-tuning and LoRA](/llms/58-sft-and-lora/).
+- Pre-training, perplexity, KV-cache prefill vs. decode, and sampling: [57. Pre-training, KV-cache and decoding](/llms/57-pretraining-and-decoding/).
+- Decoder-only Transformer architecture, RMSNorm, and GQA: [56. The Transformer and GPT architecture](/llms/56-transformer-and-gpt-architecture/).
+- Matrix multiplication shapes and diagonal transformations: [46. Linear algebra in depth](/foundations-deep-dive/46-linear-algebra-in-depth/).
+- The course dataset `data/reviews.csv`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one deterministic setup block for the lesson. It pins PyTorch to one CPU thread, fixes random seeds, loads a normalized subset of `data/reviews.csv`, and trains a compact `MiniGPT` target model (plus a smaller 1-layer draft model we will reuse for quantization sweeps and speculative decoding).
+
+```python
+import copy
+import math
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.set_printoptions(precision=4, suppress=True)
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 4)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+clean_texts = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"]]
+corpus = "\n".join(clean_texts[:900]) + "\n"
+
+chars = sorted(set(corpus))
+stoi = {ch: i for i, ch in enumerate(chars)}
+itos = {i: ch for i, ch in enumerate(chars)}
+vocab_size = len(chars)
+data_ids = torch.tensor([stoi[ch] for ch in corpus], dtype=torch.long)
+split_idx = int(0.85 * len(data_ids))
+train_ids, val_ids = data_ids[:split_idx], data_ids[split_idx:]
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x / rms) * self.weight
+
+
+class MiniBlock(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.norm1 = RMSNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.proj = nn.Linear(d_model, d_model, bias=False)
+        self.norm2 = RMSNorm(d_model)
+        self.fc1 = nn.Linear(d_model, hidden_dim, bias=False)
+        self.fc2 = nn.Linear(hidden_dim, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        q, k, v = self.qkv(self.norm1(x)).chunk(3, dim=-1)
+        q = q.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        mask = torch.triu(
+            torch.ones(seq_len, seq_len, dtype=torch.bool, device=x.device), diagonal=1
+        )
+        attn = F.softmax(scores.masked_fill(mask, float("-inf")), dim=-1) @ v
+        out = attn.transpose(1, 2).contiguous().view(bsz, seq_len, dim)
+        x = x + self.proj(out)
+        return x + self.fc2(F.silu(self.fc1(self.norm2(x))))
+
+
+class MiniGPT(nn.Module):
+    def __init__(
+        self, vocab_size: int, d_model: int = 64, n_layers: int = 2, n_heads: int = 4
+    ) -> None:
+        super().__init__()
+        self.max_len = 64
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(self.max_len, d_model)
+        self.blocks = nn.ModuleList(
+            [MiniBlock(d_model, n_heads, 2 * d_model) for _ in range(n_layers)]
+        )
+        self.norm_f = RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.lm_head.weight = self.tok_emb.weight
+        self.apply(self._init_weights)
+
+    @staticmethod
+    def _init_weights(mod: nn.Module) -> None:
+        if isinstance(mod, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(mod.weight, mean=0.0, std=0.04)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        pos = torch.arange(idx.shape[1], device=idx.device)
+        x = self.tok_emb(idx) + self.pos_emb(pos)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.lm_head(self.norm_f(x))
+
+
+def sample_batch(
+    stream: torch.Tensor, bs: int, seq_len: int, gen: torch.Generator
+) -> tuple[torch.Tensor, torch.Tensor]:
+    starts = torch.randint(0, len(stream) - seq_len - 1, (bs,), generator=gen)
+    seqs = torch.stack([stream[s : s + seq_len + 1] for s in starts])
+    return seqs[:, :-1], seqs[:, 1:]
+
+
+@torch.no_grad()
+def eval_ppl(model: nn.Module, stream: torch.Tensor, seq_len: int = 48) -> float:
+    model.eval()
+    xs = torch.stack([stream[i * seq_len : (i + 1) * seq_len] for i in range(32)])
+    ys = torch.stack(
+        [stream[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(32)]
+    )
+    loss = F.cross_entropy(model(xs).reshape(-1, vocab_size), ys.reshape(-1))
+    return math.exp(loss.item())
+
+
+def train_minigpt(model: nn.Module, steps: int, max_lr: float) -> None:
+    opt = torch.optim.AdamW(model.parameters(), lr=max_lr, weight_decay=0.01)
+    gen = torch.Generator().manual_seed(42)
+    for step in range(steps):
+        lr = max_lr * (0.1 + 0.45 * (1.0 + math.cos(math.pi * step / steps)))
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+        xb, yb = sample_batch(train_ids, bs=16, seq_len=48, gen=gen)
+        loss = F.cross_entropy(model(xb).reshape(-1, vocab_size), yb.reshape(-1))
+        opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
+
+torch.manual_seed(42)
+target_gpt = MiniGPT(vocab_size, d_model=64, n_layers=2, n_heads=4)
+train_minigpt(target_gpt, steps=240, max_lr=8e-3)
+
+torch.manual_seed(42)
+draft_gpt = MiniGPT(vocab_size, d_model=32, n_layers=1, n_heads=2)
+train_minigpt(draft_gpt, steps=180, max_lr=1e-2)
+
+fp32_val_ppl = eval_ppl(target_gpt, val_ids)
+draft_val_ppl = eval_ppl(draft_gpt, val_ids)
+n_target_params = sum(p.numel() for p in target_gpt.parameters())
+n_draft_params = sum(p.numel() for p in draft_gpt.parameters())
+print(f"target_gpt: params={n_target_params:,}, val_ppl={fp32_val_ppl:.3f}")
+print(f"draft_gpt:  params={n_draft_params:,}, val_ppl={draft_val_ppl:.3f}")
+```
+
+```text title="Output"
+target_gpt: params=72,896, val_ppl=8.432
+draft_gpt:  params=11,808, val_ppl=10.718
+```
+
+### Floating-point anatomy: FP32, FP16, BF16, and FP8
+
+Before compressing a single weight to integers, ask yourself: *`FP16` and `BF16` both use **16 bits** per number, so why did early LLM training runs in `FP16` constantly explode into `NaN` or stall with zero gradients, while `BF16` trains 70B models smoothly without even needing loss scaling?*
+
+Every IEEE-style floating-point number splits its $b$ bits into three fields:
+
+$$
+x = (-1)^{\text{sign}} \times 2^{\,E - \text{bias}} \times \left(1 + \frac{M}{2^{m}}\right)
+$$
+
+- **Sign bit** ($1$ bit): positive or negative.
+- **Exponent bits** ($e$ bits): control **dynamic range**—how astronomically large or vanishingly small a number can get before hitting `inf` (overflow) or `0.0` (underflow).
+- **Mantissa / significand bits** ($m$ bits): control **precision**—how finely spaced adjacent representable numbers are between consecutive powers of 2.
+
+Think of `FP16` vs. **BFloat16 (BF16)** as **trading decimal sharpness on a backyard ruler for a huge mountain range so gradients never slam into the ceiling or vanish beneath the floor**. `FP16` gives 10 bits to the mantissa and only 5 to the exponent, so it measures finely around $1.0$ but overflows to `inf` above $65{,}504$ and underflows tiny gradients below $6 \times 10^{-5}$. **BFloat16 (BF16)** steals 3 mantissa bits and hands them to the exponent—matching `FP32`'s full 8-bit exponent range ($\pm 3.39 \times 10^{38}$)! Neural networks are surprisingly forgiving of $0.5\%$ rounding noise in the mantissa, yet utterly fragile when a single attention logit overflows to `inf` or a small gradient vanishes to `0`.
+
+Going one step further, **FP8** halves memory again to 8 bits using two specialized layouts on modern GPUs: `E4M3` (more precision, max $448$) for forward weights and activations, and `E5M2` (wider range, max $57{,}344$) for backward gradients.
+
+| Format | Total bits | Sign | Exponent ($e$) | Mantissa ($m$) | Max finite value | Min positive normal | Typical LLM role |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `FP32` | 32 | 1 | 8 | 23 | $3.40 \times 10^{38}$ | $1.18 \times 10^{-38}$ | Master optimizer weights, norms |
+| `FP16` | 16 | 1 | 5 | 10 | $65{,}504$ | $6.10 \times 10^{-5}$ | Inference, training with loss scaling |
+| `BF16` | 16 | 1 | 8 | 7 | $3.39 \times 10^{38}$ | $1.18 \times 10^{-38}$ | Default LLM training &amp; serving |
+| `FP8 E4M3` | 8 | 1 | 4 | 3 | $448$ | $1.56 \times 10^{-2}$ | High-throughput weights &amp; activations |
+| `FP8 E5M2` | 8 | 1 | 5 | 2 | $57{,}344$ | $6.10 \times 10^{-5}$ | FP8 backward gradients |
+
+<Aside type="tip" title="Pause and predict">
+Suppose an unscaled residual sum reaches `100_000.0`, while a small weight update is `1e-7`. What happens when you cast both numbers to `torch.float16` versus `torch.bfloat16`? And between `FP16` and `BF16`, which one rounds `1.003` more accurately?
+</Aside>
+
+Let's verify our prediction directly with `torch.finfo` and real tensor casts.
+
+```python
+for name, dt in [
+    ("fp32", torch.float32),
+    ("fp16", torch.float16),
+    ("bf16", torch.bfloat16),
+]:
+    info = torch.finfo(dt)
+    print(
+        f"{name:4s} | max={info.max:10.3e} | "
+        f"tiny={info.tiny:10.3e} | eps={info.eps:.2e}"
+    )
+
+probes = torch.tensor([100_000.0, 1.003, 1e-7], dtype=torch.float32)
+for name, dt in [("fp16", torch.float16), ("bf16", torch.bfloat16)]:
+    casted = probes.to(dt).to(torch.float32)
+    vals = [round(v, 7) if math.isfinite(v) else v for v in casted.tolist()]
+    print(f"{name} -> {vals}")
+```
+
+```text title="Output"
+fp32 | max= 3.403e+38 | tiny= 1.175e-38 | eps=1.19e-07
+fp16 | max= 6.550e+04 | tiny= 6.104e-05 | eps=9.77e-04
+bf16 | max= 3.390e+38 | tiny= 1.175e-38 | eps=7.81e-03
+fp16 -> [inf, 1.0029297, 1e-07]
+bf16 -> [99840.0, 1.0, 1e-07]
+```
+
+Look closely at both lines! `FP16` overflowed `100_000.0` straight to `inf` (poisoning any softmax or dot product with `NaN`), whereas `BF16` stayed finite (`99840.0`)—at the cost of coarser rounding around `1.003` (snapping to `1.0` because `BF16` has machine epsilon $2^{-7} \approx 0.00781$). Notice also why `1e-7` survived in `FP16`: it fell into `FP16`'s subnormal zone (`tiny=6.10e-5`, smallest subnormal `5.96e-8`), where precision degrades down to a single bit; go one factor of ten lower (`1e-8`) and `FP16` wipes it cleanly to `0.0` while `BF16` keeps all 7 mantissa bits intact!
+
+### Symmetric and asymmetric (affine) INT8 quantization from scratch
+
+Now ask the next Socratic question: *almost all trained weights inside a Transformer sit quietly in a narrow bell curve like $[-0.4, +0.4]$—why pay 16 or 32 bits of floating-point machinery for every single weight when 255 evenly spaced integers can cover that interval to three decimal places?*
+
+**Post-training quantization (PTQ)** compresses an already-trained model's floating-point tensors into compact integers without retraining. Picture quantization as **snapping smooth studio audio onto clean stair steps**: if the stair steps are fine enough (INT8 gives 255 levels), your ear cannot tell the quantized waveform from the master tape; make the steps too coarse without care, and violins turn into buzzing 8-bit chiptune.
+
+There are two foundational linear quantization schemes for $b$-bit integers:
+
+1. **Symmetric quantization** (absmax scaling) maps $[-\alpha, +\alpha]$ onto signed integers $[-q_{\max}, +q_{\max}]$, where $q_{\max} = 2^{b-1} - 1$ (so $q_{\max} = 127$ for INT8 and $q_{\max} = 7$ for INT4):
+
+$$
+s = \frac{\max |W|}{q_{\max}}, \qquad
+q = \operatorname{clip}\!\left(\operatorname{round}\!\left(\frac{W}{s}\right), -q_{\max}, q_{\max}\right), \qquad
+\hat{W} = s \cdot q
+$$
+
+Because $0.0$ maps **exactly** to integer $0$, symmetric matrix multiplication is blazingly clean: $(s_x q_x)(s_w q_w)^T = (s_x s_w)(q_x q_w^T)$—pure integer dot products plus one scalar rescale!
+
+2. **Asymmetric (affine) quantization** maps an arbitrary range $[W_{\min}, W_{\max}]$ onto unsigned integers $[0, 2^b - 1]$ (e.g., $[0, 255]$ for UINT8) using both a scale $s$ and an integer **zero-point** $z$:
+
+$$
+s = \frac{W_{\max} - W_{\min}}{2^b - 1}, \qquad
+z = \operatorname{clip}\!\left(\operatorname{round}\!\left(\frac{-W_{\min}}{s}\right), 0, 2^b - 1\right), \qquad
+\hat{W} = s \cdot (q - z)
+$$
+
+When does asymmetric quantization beat symmetric quantization? Whenever values are **lopsided**—such as post-ReLU or post-SiLU activations living in $[0, 6.0]$! Symmetric quantization wastes all 127 negative integer slots on values that never appear, cutting effective resolution in half; asymmetric quantization puts all 256 bins across $[0, 6.0]$. The trade-off is extra cross-terms involving $z$ during integer matrix multiplication, which is why most LLM libraries use **symmetric quantization for bell-shaped weights** and **asymmetric quantization (if needed) for skewed activations**.
+
+<Aside type="tip" title="Pause and predict">
+Consider a non-negative activation vector with range `[0.0, 2.55]`. Under 8-bit **symmetric** quantization (`[-127, 127]`), what is the step size $s$, and how many of the 255 integer levels actually get used? Under 8-bit **asymmetric** quantization (`[0, 255]`), what are the step size $s$ and zero-point $z$?
+</Aside>
+
+Let's implement both schemes from scratch in PyTorch and verify the exact difference on both centered `MiniGPT` weights and non-negative ReLU activations.
+
+```python
+def quantize_symmetric(
+    x: torch.Tensor, bits: int = 8
+) -> tuple[torch.Tensor, torch.Tensor]:
+    qmax = (1 << (bits - 1)) - 1
+    scale = x.abs().amax().clamp(min=1e-8) / qmax
+    q = torch.clamp(torch.round(x / scale), -qmax, qmax).to(torch.int8)
+    return q, scale
+
+
+def dequantize_symmetric(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    return q.to(torch.float32) * scale
+
+
+def quantize_asymmetric(
+    x: torch.Tensor, bits: int = 8
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    qmax = (1 << bits) - 1
+    x_min = x.amin()
+    x_max = x.amax()
+    scale = (x_max - x_min).clamp(min=1e-8) / qmax
+    zero_point = torch.clamp(torch.round(-x_min / scale), 0, qmax).to(torch.int32)
+    q = torch.clamp(torch.round(x / scale) + zero_point, 0, qmax).to(torch.uint8)
+    return q, scale, zero_point
+
+
+def dequantize_asymmetric(
+    q: torch.Tensor, scale: torch.Tensor, zero_point: torch.Tensor
+) -> torch.Tensor:
+    return (q.to(torch.int32) - zero_point).to(torch.float32) * scale
+
+
+# 1) Skewed non-negative activation vector in [0.0, 2.55]
+torch.manual_seed(42)
+relu_act = torch.linspace(0.0, 2.55, 256)
+q_sym, s_sym = quantize_symmetric(relu_act, bits=8)
+q_asym, s_asym, z_asym = quantize_asymmetric(relu_act, bits=8)
+mse_sym = F.mse_loss(dequantize_symmetric(q_sym, s_sym), relu_act).item()
+mse_asym = F.mse_loss(dequantize_asymmetric(q_asym, s_asym, z_asym), relu_act).item()
+print(f"ReLU [0, 2.55] sym : scale={s_sym:.5f}, mse={mse_sym:.2e}")
+print(
+    f"ReLU [0, 2.55] asym: scale={s_asym:.5f}, "
+    f"zp={z_asym.item()}, mse={mse_asym:.2e}"
+)
+
+# 2) Centered trained MiniGPT weight matrix
+w_proj = target_gpt.blocks[0].fc1.weight.detach()
+qw_sym, sw_sym = quantize_symmetric(w_proj, bits=8)
+qw_asym, sw_asym, zw_asym = quantize_asymmetric(w_proj, bits=8)
+mse_w_sym = F.mse_loss(dequantize_symmetric(qw_sym, sw_sym), w_proj).item()
+mse_w_asym = F.mse_loss(
+    dequantize_asymmetric(qw_asym, sw_asym, zw_asym), w_proj
+).item()
+print(f"MiniGPT fc1    sym : mse={mse_w_sym:.2e}, asym: mse={mse_w_asym:.2e}")
+```
+
+```text title="Output"
+ReLU [0, 2.55] sym : scale=0.02008, mse=3.35e-05
+ReLU [0, 2.55] asym: scale=0.01000, zp=0, mse=7.77e-16
+MiniGPT fc1    sym : mse=7.93e-07, asym: mse=7.31e-07
+```
+
+Look at those numbers: on `[0.0, 2.55]`, asymmetric quantization cuts the step size cleanly in half (`0.01000` vs. `0.02008`) with `zp=0`, achieving machine-precision error (`7.77e-16`) on a 256-point grid! Meanwhile on the centered `MiniGPT` weight matrix `fc1`, symmetric and asymmetric INT8 are nearly tied (`7.93e-7` vs. `7.31e-7`), confirming why symmetric quantization is the standard choice for weights.
+
+### Granularity and the outlier crisis: per-tensor, per-channel, and group-wise INT4
+
+INT8 looks effortless—it halves memory over FP16 with almost zero loss. Now push harder to **4-bit weights (INT4)**, where symmetric integers have only **15 levels** (`-7` to `+7`).
+
+Pause and ask: *suppose a weight matrix has 4,095 well-behaved weights in $[-0.2, +0.2]$ and **one single outlier** equal to $3.0$ ($15\times$ larger). What happens to the 4,095 normal weights when you quantize the entire matrix with one shared INT4 absmax scale?*
+
+Picture **a single skyscraper forcing a city map to zoom out so far that every house in town shrinks into a 1-pixel dot**. That is exact per-tensor quantization under an outlier! With $\max |W| = 3.0$ and $q_{\max} = 7$, the single global step size becomes:
+
+$$
+s = \frac{3.0}{7} \approx 0.4286
+$$
+
+Every weight with $|w| \lt s / 2 \approx 0.214$ rounds straight to **integer zero**! All 4,095 normal weights get wiped out into a flat wasteland of zeros just to accommodate one outlier!
+
+How do we fix the city map? **Give each neighborhood its own zoom level.** In quantization, that zoom level is called **granularity**:
+
+- **Per-tensor**: 1 scale for the whole matrix $(d_{\text{out}} \times d_{\text{in}})$. Fast, zero metadata overhead, catastrophic under outliers.
+- **Per-channel quantization**: 1 scale per output row ($d_{\text{out}}$ scales total). Isolates high-magnitude rows from normal rows.
+- **Group-wise quantization**: chop each row into small contiguous blocks of $g$ weights (typically $g = 32, 64,$ or $128$) and assign one FP16 scale per block. One skyscraper affects only the $g - 1$ weights sharing its tiny block; every other neighborhood keeps a razor-sharp step size!
+
+```mermaid
+flowchart LR
+    W["Weight matrix W (d_out x d_in, FP32)"] --> G{"Granularity"}
+    G -->|"Per-tensor"| S1["1 global scale s"]
+    G -->|"Per-channel"| S2["d_out row scales"]
+    G -->|"Group-wise (g=32..128)"| S3["(d_out * d_in / g) block scales"]
+    S1 --> Q["q = clip(round(W / s), -q_max, q_max)"]
+    S2 --> Q
+    S3 --> Q
+    Q --> STORE["Store INT4/INT8 weights + FP16 scales"]
+    STORE --> DQ["On-the-fly dequant: W_hat = q * s"]
+```
+
+Of course, per-group scales aren't free—each group of $g$ weights stores one 16-bit scale (2 bytes). That gives the **effective bits per weight** formula:
+
+$$
+b_{\text{eff}} = b + \frac{b_{\text{scale}}}{g}
+$$
+
+For symmetric INT4 ($b = 4$) with FP16 scales ($b_{\text{scale}} = 16$):
+- $g = 128 \implies 4 + 16/128 = 4.125$ bits/weight (only $+3.1\%$ overhead!)
+- $g = 64 \implies 4 + 16/64 = 4.25$ bits/weight
+- $g = 32 \implies 4 + 16/32 = 4.50$ bits/weight
+
+<Aside type="tip" title="Pause and predict">
+Take a $64 \times 128$ weight matrix ($8{,}192$ weights) whose normal entries live in $[-0.2, 0.2]$, except one single channel scaled $15\times$ up to $3.0$. Under per-tensor INT4, roughly what fraction of the normal weights collapse to `0`? And when you switch to group-wise INT4 with $g = 32$, how many of the $256$ groups are affected by a single outlier weight (or a single outlier row of 128 weights)?
+</Aside>
+
+Let's run this exact $15\times$ outlier stress test on `MiniGPT`'s trained `fc1` weights and plot **Figure 1** comparing FP32, INT8, per-tensor INT4, and group-wise INT4 ($g=32$).
+
+```python
+def quantize_dequantize_sym(
+    w: torch.Tensor, bits: int, group_size: int | None = None
+) -> torch.Tensor:
+    """Symmetric quantize-dequantize (None=tensor, -1=channel, g>0=group)."""
+    qmax = (1 << (bits - 1)) - 1
+    if group_size is None:
+        scale = w.abs().amax().clamp(min=1e-8) / qmax
+        return torch.clamp(torch.round(w / scale), -qmax, qmax) * scale
+    if group_size == -1:
+        scale = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / qmax
+        return torch.clamp(torch.round(w / scale), -qmax, qmax) * scale
+    flat = w.reshape(-1)
+    pad = (-flat.numel()) % group_size
+    if pad:
+        flat = F.pad(flat, (0, pad))
+    groups = flat.reshape(-1, group_size)
+    scale = groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / qmax
+    dq = (torch.clamp(torch.round(groups / scale), -qmax, qmax) * scale).reshape(-1)
+    return dq[: w.numel()].reshape(w.shape)
+
+
+# Take trained MiniGPT fc1 weights (128 x 64) and inject one 15x outlier row
+w_clean = target_gpt.blocks[0].fc1.weight.detach().clone()
+w_outlier = w_clean.clone()
+w_outlier[0] = w_outlier[0] * 15.0  # 1 of 128 output channels is a 15x outlier
+
+w_int8 = quantize_dequantize_sym(w_outlier, bits=8, group_size=None)
+w_int4_pt = quantize_dequantize_sym(w_outlier, bits=4, group_size=None)
+w_int4_g32 = quantize_dequantize_sym(w_outlier, bits=4, group_size=32)
+
+# Measure MSE on the 127 normal channels (the "houses" crushed by the skyscraper)
+normal_ref = w_outlier[1:]
+mse_int8 = F.mse_loss(w_int8[1:], normal_ref).item()
+mse_pt4 = F.mse_loss(w_int4_pt[1:], normal_ref).item()
+mse_g32 = F.mse_loss(w_int4_g32[1:], normal_ref).item()
+zero_frac_pt4 = (w_int4_pt[1:] == 0).float().mean().item()
+zero_frac_g32 = (w_int4_g32[1:] == 0).float().mean().item()
+print(
+    f"Normal-channel MSE | INT8={mse_int8:.2e}, "
+    f"INT4-pt={mse_pt4:.2e}, INT4-g32={mse_g32:.2e}"
+)
+print(
+    f"Group-wise INT4 (g=32) MSE reduction vs per-tensor INT4: "
+    f"{mse_pt4 / mse_g32:.1f}x"
+)
+print(
+    f"Normal weights snapped to 0 | "
+    f"INT4-pt={zero_frac_pt4:.1%}, INT4-g32={zero_frac_g32:.1%}"
+)
+
+# Figure 1: Weight histogram (normal channels) + stair-step transfer curve
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2), dpi=130)
+
+# Left panel: Histogram of normal-channel weights (FP32 vs INT4 per-tensor vs INT4 g=32)
+bins = np.linspace(-0.35, 0.35, 55)
+axes[0].hist(
+    normal_ref.numpy().ravel(),
+    bins=bins,
+    alpha=0.55,
+    color="#4c78a8",
+    label="FP32 (normal channels)",
+)
+axes[0].hist(
+    w_int4_g32[1:].numpy().ravel(),
+    bins=bins,
+    histtype="step",
+    linewidth=1.8,
+    color="#54a24b",
+    label=f"INT4 g=32 (MSE={mse_g32:.1e})",
+)
+axes[0].hist(
+    w_int4_pt[1:].numpy().ravel(),
+    bins=bins,
+    histtype="step",
+    linewidth=2.0,
+    linestyle="--",
+    color="#e45756",
+    label=f"INT4 per-tensor (MSE={mse_pt4:.1e})",
+)
+axes[0].set_title("Normal-channel weights under one 15x outlier")
+axes[0].set_xlabel("Weight value")
+axes[0].set_ylabel("Count")
+axes[0].legend(fontsize=8)
+axes[0].grid(alpha=0.25)
+
+# Right panel: Stair-step quantizer mapping on [-0.35, 0.35]
+grid = torch.linspace(-0.35, 0.35, 400)
+s_pt8 = w_outlier.abs().amax() / 127.0
+s_pt4 = w_outlier.abs().amax() / 7.0
+s_g32 = normal_ref.abs().amax() / 7.0
+axes[1].plot(grid, grid, color="#4c78a8", lw=1.6, label="FP32 identity")
+axes[1].plot(
+    grid,
+    torch.clamp(torch.round(grid / s_pt8), -127, 127) * s_pt8,
+    color="#f58518",
+    lw=1.4,
+    label="INT8 per-tensor",
+)
+axes[1].plot(
+    grid,
+    torch.clamp(torch.round(grid / s_g32), -7, 7) * s_g32,
+    color="#54a24b",
+    lw=1.8,
+    label="INT4 g=32 (local scale)",
+)
+axes[1].plot(
+    grid,
+    torch.clamp(torch.round(grid / s_pt4), -7, 7) * s_pt4,
+    color="#e45756",
+    lw=2.0,
+    ls="--",
+    label="INT4 per-tensor (outlier scale)",
+)
+axes[1].set_title("Stair-step quantizer mapping on normal range")
+axes[1].set_xlabel("Original FP32 weight")
+axes[1].set_ylabel("Dequantized weight")
+axes[1].legend(fontsize=8, loc="upper left")
+axes[1].grid(alpha=0.25)
+
+plt.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Normal-channel MSE | INT8=6.36e-05, INT4-pt=7.72e-03, INT4-g32=7.05e-05
+Group-wise INT4 (g=32) MSE reduction vs per-tensor INT4: 109.5x
+Normal weights snapped to 0 | INT4-pt=99.1%, INT4-g32=12.5%
+```
+
+<Figure src="generated/llms/60-quantization-and-inference/index/fig-01.png" alt="Left: weight histogram showing per-tensor INT4 collapsing 99.1% of normal-channel weights onto a spike at zero under one 15x outlier channel, while group-wise INT4 (g=32) tracks the FP32 bell curve. Right: stair-step quantizer transfer curves showing per-tensor INT4 flatlined at zero across the normal weight range while INT4 g=32 and INT8 preserve clean stairs." caption="Effect of a single 15x outlier channel on normal-channel weights: group-wise INT4 (g=32) cuts reconstruction MSE by 109.5x compared to per-tensor INT4." />
+
+Look at that result—it is dramatic! Under a single $15\times$ outlier channel, **99.1%** of all normal weights collapse to `0.0` under per-tensor INT4, while group-wise INT4 ($g=32$) cuts normal-channel MSE by **109.5×**!
+
+Now let's run the full quantization sweep across every linear layer of our trained `MiniGPT` (`target_gpt`) on `data/reviews.csv`—comparing `FP32`, `INT8 per-tensor`, `INT8 per-channel`, and `INT4` across group sizes $g \in \{16, 32, 64, 128\}$ plus per-tensor INT4—and visualize both weight reconstruction MSE and downstream validation perplexity in **Figure 2**.
+
+```python
+def quantize_model_linears(
+    model: nn.Module, bits: int, group_size: int | None
+) -> tuple[nn.Module, float]:
+    qm = copy.deepcopy(model)
+    mses: list[float] = []
+    seen: set[int] = set()
+    for mod in qm.modules():
+        if isinstance(mod, nn.Linear) and id(mod.weight) not in seen:
+            seen.add(id(mod.weight))
+            w = mod.weight.data
+            wq = quantize_dequantize_sym(w, bits=bits, group_size=group_size)
+            mses.append(F.mse_loss(wq, w).item())
+            mod.weight.data.copy_(wq)
+    return qm, float(np.mean(mses))
+
+
+configs = [
+    ("FP32", 32, None, 32.0),
+    ("INT8 ch", 8, -1, 8.0 + 16 / 64),
+    ("INT8 pt", 8, None, 8.0),
+    ("INT4 g=16", 4, 16, 4.0 + 16 / 16),
+    ("INT4 g=32", 4, 32, 4.0 + 16 / 32),
+    ("INT4 g=64", 4, 64, 4.0 + 16 / 64),
+    ("INT4 g=128", 4, 128, 4.0 + 16 / 128),
+    ("INT4 pt", 4, None, 4.0),
+]
+
+sweep_rows = []
+for label, bits, g, b_eff in configs:
+    if bits == 32:
+        mse, ppl = 0.0, fp32_val_ppl
+    else:
+        qm, mse = quantize_model_linears(target_gpt, bits=bits, group_size=g)
+        ppl = eval_ppl(qm, val_ids)
+    sweep_rows.append(
+        {"scheme": label, "eff_bits": b_eff, "mse": mse, "val_ppl": ppl}
+    )
+
+sweep_df = pd.DataFrame(sweep_rows)
+print(sweep_df.to_string(index=False))
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2), dpi=130)
+q_only = sweep_df[sweep_df["scheme"] != "FP32"]
+colors = ["#4c78a8", "#72b7b2", "#54a24b", "#54a24b", "#f58518", "#f58518", "#e45756"]
+
+axes[0].bar(q_only["scheme"], q_only["mse"] * 1e4, color=colors)
+axes[0].set_title("Mean weight reconstruction MSE (x 1e-4)")
+axes[0].set_ylabel("MSE (x 1e-4)")
+axes[0].tick_params(axis="x", rotation=30)
+axes[0].grid(axis="y", alpha=0.25)
+
+axes[1].plot(
+    sweep_df["scheme"],
+    sweep_df["val_ppl"],
+    marker="o",
+    linewidth=2.0,
+    color="#4c78a8",
+)
+axes[1].axhline(
+    fp32_val_ppl, color="gray", linestyle="--", lw=1.2, label="FP32 baseline"
+)
+axes[1].set_title("MiniGPT validation perplexity on reviews.csv")
+axes[1].set_ylabel("Validation perplexity (lower is better)")
+axes[1].tick_params(axis="x", rotation=30)
+axes[1].legend(fontsize=8)
+axes[1].grid(alpha=0.25)
+
+plt.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+    scheme  eff_bits        mse  val_ppl
+      FP32    32.000 0.0000e+00   8.4318
+   INT8 ch     8.250 2.7315e-07   8.4311
+   INT8 pt     8.000 7.9910e-07   8.4347
+ INT4 g=16     5.000 5.2785e-05   8.5051
+ INT4 g=32     4.500 6.8824e-05   8.5208
+ INT4 g=64     4.250 8.5671e-05   8.6252
+INT4 g=128     4.125 1.0738e-04   8.7498
+   INT4 pt     4.000 2.6441e-04   8.7931
+```
+
+<Figure src="generated/llms/60-quantization-and-inference/index/fig-02.png" alt="Two-panel chart showing weight quantization MSE and MiniGPT validation perplexity across INT8 and INT4 group sizes. MSE climbs from near zero for INT8 to 0.53e-4 at INT4 g=16, 0.69e-4 at g=32, 1.07e-4 at g=128, and 2.64e-4 for per-tensor INT4; validation perplexity tracks the same curve from 8.432 (FP32) up to 8.521 (INT4 g=32) and 8.793 (INT4 per-tensor)." caption="Quantization reconstruction MSE and downstream MiniGPT validation perplexity on data/reviews.csv across bit widths and group sizes." />
+
+Notice the sweet spot immediately visible in Figure 2: `INT4 g=32` and `INT4 g=64` compress weights by **$7\times$ vs. FP32** ($3.5\times$ vs. FP16) while adding less than $+0.1$ to $+0.2$ perplexity—whereas per-tensor INT4 pays **$4\times$ higher weight MSE** and jumps to `8.793`.
+
+### Activation-aware and outlier-friendly quantization: SmoothQuant, AWQ, NF4, and QLoRA
+
+So far we only quantized **weights** (`W4A16` or `W8A16`), keeping activations in FP16/BF16. Now ask a sharper question: *if weights are smooth enough to quantize cleanly, why does quantizing **activations** to INT8 as well (`W8A8`, so Tensor Cores can run fast INT8×INT8 matmuls) cause a 7B+ LLM's perplexity to skyrocket?*
+
+At large scale (typically above ~6B parameters), Transformers develop persistent **activation outliers**: a tiny handful of feature channels (often &lt;1% of hidden dimensions) spike $10\times$ to $100\times$ larger than every other channel on almost every token! Because activations arrive dynamically per token, you cannot cheaply apply per-channel scaling along the input feature dimension during an INT8 matmul—so per-token activation quantization gets hijacked by those skyscraper channels.
+
+Three modern ideas conquer outliers without sacrificing hardware speed:
+
+1. **SmoothQuant** uses an exact algebraic identity—insert $\operatorname{diag}(s)^{-1}\operatorname{diag}(s) = I$ between $X$ and $W$:
+
+$$
+Y = X W = \bigl(X \operatorname{diag}(s)^{-1}\bigr)\bigl(\operatorname{diag}(s) W\bigr) = \hat{X}\,\hat{W}
+$$
+
+Here $s \in \mathbb{R}^{d_{\text{in}}}$ is a positive per-channel smoothing vector computed once on a small calibration set:
+
+$$
+s_j = \frac{\max(|X_{:, j}|)^{\alpha}}{\max(|W_{j, :}|)^{1 - \alpha}}, \qquad \alpha \in [0, 1]\ (\text{typically } \alpha = 0.5)
+$$
+
+Dividing outlier activation channel $j$ by $s_j \gt 1$ shrinks the activation skyscraper down to neighborhood height, while multiplying row $j$ of $W$ by $s_j$ shifts that extra magnitude onto the *weights*—which we already know how to absorb gracefully! Even better, $\operatorname{diag}(s)^{-1}$ fuses directly into the preceding RMSNorm/LayerNorm weight vector at **zero runtime cost**!
+
+2. **Activation-aware weight quantization (AWQ)** observes that not all weights matter equally: the ~1% of weight channels multiplied by **large activation magnitudes** drive most of the output error. Rather than storing mixed FP16/INT4 matrices (slow on GPUs), AWQ scales those salient weight channels *up* by $s_j \gt 1$ before INT4 rounding (and divides the incoming activation by $s_j$), shrinking the relative quantization error of salient channels by $1 / s_j$ while keeping every weight strictly INT4.
+
+3. **NormalFloat4 (NF4)** and **double quantization** (from **QLoRA**) tackle the shape of weight distributions directly. Uniform INT4 spaces its 16 levels evenly from $-\alpha$ to $+\alpha$, wasting levels in the sparse outer tails of a Gaussian bell curve $\mathcal{N}(0, \sigma^2)$. **NF4** places its 16 codebook values at equal-probability quantiles of $\mathcal{N}(0, 1)$, packing far more stair steps near zero where most weights live! And because QLoRA uses small groups ($g = 64$) with FP32 scales ($32 / 64 = 0.5$ bits/weight overhead), **double quantization** quantizes those FP32 scale factors themselves into FP8 (in blocks of 256 scales), cutting metadata overhead from $0.5$ down to $\approx 0.127$ bits/weight (saving $\approx 0.37$ bits/param).
+
+<Aside type="tip" title="Pause and predict">
+Suppose channel $j = 0$ of an activation matrix $X$ has max magnitude `25.0`, while the corresponding weight row $W_{0,:}$ has max magnitude `0.25`. With SmoothQuant ($\alpha = 0.5$), what is the migration factor $s_0$? After replacing $X_{:,0} \leftarrow X_{:,0} / s_0$ and $W_{0,:} \leftarrow s_0 W_{0,:}$, what are the new max magnitudes of both channel $0$ of $\hat{X}$ and row $0$ of $\hat{W}$?
+</Aside>
+
+Let's verify SmoothQuant's exact invariance and W8A8 MSE reduction in PyTorch right now.
+
+```python
+torch.manual_seed(42)
+# Simulate a realistic LLM layer: smooth weights W, activations X with outliers
+X = torch.randn(32, 64) * 0.4
+X[:, 0] *= 40.0  # emergent outlier channel 0
+X[:, 7] *= 30.0  # emergent outlier channel 7
+W = target_gpt.blocks[0].proj.weight.detach().T.clone()  # shape (64, 64)
+
+Y_fp32 = X @ W
+
+# Naive W8A8 (per-token activation INT8, per-tensor weight INT8)
+X_q = quantize_dequantize_sym(X, bits=8, group_size=-1)
+W_q = quantize_dequantize_sym(W, bits=8, group_size=None)
+Y_naive = X_q @ W_q
+
+# SmoothQuant migration (alpha = 0.5)
+alpha = 0.5
+act_max = X.abs().amax(dim=0).clamp(min=1e-5)
+w_max = W.abs().amax(dim=1).clamp(min=1e-5)
+s = (act_max.pow(alpha) / w_max.pow(1.0 - alpha)).clamp(min=1e-5)
+
+X_smooth = X / s.unsqueeze(0)
+W_smooth = W * s.unsqueeze(1)
+exact_diff = (X_smooth @ W_smooth - Y_fp32).abs().max().item()
+
+X_sq = quantize_dequantize_sym(X_smooth, 8, -1)
+W_sq = quantize_dequantize_sym(W_smooth, 8, None)
+Y_sq = X_sq @ W_sq
+mse_naive = F.mse_loss(Y_naive, Y_fp32).item()
+mse_sq = F.mse_loss(Y_sq, Y_fp32).item()
+print(f"Exact FP32 invariance max diff : {exact_diff:.2e}")
+print(
+    f"Naive W8A8 MSE={mse_naive:.2e} -> "
+    f"SmoothQuant W8A8 MSE={mse_sq:.2e} ({mse_naive / mse_sq:.1f}x better)"
+)
+```
+
+```text title="Output"
+Exact FP32 invariance max diff : 9.54e-07
+Naive W8A8 MSE=1.29e-03 -> SmoothQuant W8A8 MSE=4.46e-04 (2.9x better)
+```
+
+Exact mathematical invariance (pure FP32 rounding error), and a dramatic drop in W8A8 matrix-multiplication MSE—without changing a single architectural op at inference time!
+
+### LLM memory budgets, KV-cache scaling, and the arithmetic-intensity roofline
+
+Now zoom out from one matrix to an entire 7B or 70B LLM running on a GPU. Ask yourself a paradox that surprises almost every newcomer: *when you send a 512-token prompt to a 7B model, the GPU digests all 512 tokens in ~30 milliseconds—yet generating 512 output tokens takes over 7 seconds, even though both phases do roughly the same total number of floating-point operations! Why is decode 200× slower per token than prefill?*
+
+Picture **prefill vs. decode** like this:
+- **Prefill** is **reading a whole page in parallel**—you pull the 14 GB library shelf of weights into fast SRAM *once* and multiply all 512 prompt token vectors against those weights simultaneously. Every byte you read from GPU HBM fuels 512 multiply-adds!
+- **Decode** (at batch size $B = 1$) is **carrying that entire 14 GB library shelf across the room just to write one single word**, putting it back, and carrying all 14 GB across the room again for the next word!
+
+Let's put exact numbers on both memory capacity and memory bandwidth.
+
+**1. Total VRAM budget:**
+Every running LLM must hold at least two huge tensors in GPU memory:
+
+$$
+M_{\text{weights}} = N \cdot \frac{b_{\text{eff}}}{8}, \qquad
+M_{\text{KV}} = 2 \cdot L \cdot H_{kv} \cdot d_h \cdot T \cdot B \cdot \text{bytes}_{\text{kv}}
+$$
+
+Here $N$ is the parameter count, $L$ is the number of layers, $H_{kv}$ is the number of GQA key-value heads (from [module 55](/llms/55-attention-mechanisms/)), $d_h$ is head dimension, $T$ is total sequence length, and $B$ is concurrent batch size. Notice the subtle trap: weights are fixed, while the KV-cache grows **linearly with both $T$ and $B$**! At long context (32k–128k tokens) and high concurrency, the KV-cache can overtake the model weights themselves.
+
+**2. Arithmetic intensity and the roofline model:**
+Define **arithmetic intensity** ($\text{AI}$) as floating-point operations performed per byte moved from HBM to compute units:
+
+$$
+\text{AI} = \frac{\text{FLOPs}}{\text{Bytes transferred}}
+$$
+
+For a single linear layer $W \in \mathbb{R}^{d \times d}$ processing $M$ tokens at once (so $M = B \cdot T_{\text{prompt}}$ during prefill, and $M = B$ during decode), multiplying $(M \times d)$ by $(d \times d)$ requires $\approx 2 M d^2$ FLOPs while reading $\approx d^2 \cdot (b/8)$ weight bytes (for $M \ll d$):
+
+$$
+\text{AI}_{\text{linear}} \approx \frac{2 M d^2}{d^2 \cdot (b / 8)} = \frac{16 M}{b}
+$$
+
+Compare that to a modern GPU's **roofline model**: achievable throughput is capped by the minimum of memory bandwidth times arithmetic intensity and peak Tensor Core compute:
+
+$$
+\text{Perf}(\text{AI}) = \min\!\bigl(\text{BW} \times \text{AI},\; \text{Peak FLOPs/s}\bigr)
+$$
+
+The elbow where the two bounds meet is the GPU's **ridge point** $\text{AI}^* = \text{Peak FLOPs/s} / \text{BW}$—typically **150 to 300 FLOPs/byte**!
+- During **FP16 prefill** ($M = 512, b = 16$): $\text{AI} \approx 512 \gt \text{AI}^* \implies$ **compute-bound** (Tensor Cores run near 100%).
+- During **FP16 batch-1 decode** ($M = 1, b = 16$): $\text{AI} \approx \mathbf{1\text{ FLOP/byte}} \ll \text{AI}^* \implies$ **severely memory-bandwidth-bound**!
+- Now quantize the weights to **INT4** ($b = 4$): bytes moved drop by $4\times$, arithmetic intensity jumps $4\times$ (from $1$ to $4$ FLOPs/byte), and the theoretical ceiling on decode speed $\text{BW} / M_{\text{weights}}$ jumps by **$3.5\times$ to $4\times$**!
+
+```mermaid
+flowchart TD
+    REQ["Incoming request (prompt length T, batch B)"] --> PRE["Prefill phase: M = B * T tokens"]
+    PRE -->|"AI = 16*M / b >> Ridge Point"| CB["Compute-bound (Tensor Cores saturated)"]
+    CB --> KV["Populate KV-cache (PagedAttention blocks)"]
+    KV --> DEC["Decode phase: 1 token per sequence (M = B)"]
+    DEC -->|"AI = 16*B / b << Ridge Point"| MB["Memory-bandwidth-bound (streaming weights from HBM)"]
+    MB -->|"Weight quantization (FP16 -> INT4)"| FAST["~3.5x fewer bytes read -> ~3.5x faster tok/s"]
+    MB -->|"Continuous batching (raise B)"| BATCH["Reuse each loaded weight across B users"]
+```
+
+Two serving-engine breakthroughs attack the remaining bottlenecks:
+- **Continuous batching** schedules requests at **iteration (token) granularity** rather than waiting for the longest reply in a static batch to finish—immediately slotting a new user into any freed seat so effective batch size $B$ (and therefore $\text{AI}$) stays high.
+- **PagedAttention** (pioneered by `vLLM`) breaks each request's KV-cache into fixed-size **pages/blocks** (e.g., 16 tokens per block) mapped through a block table—just like operating-system virtual memory—eliminating the 60%+ internal memory waste caused by pre-allocating contiguous `max_seq_len` buffers and enabling zero-copy shared system prompts!
+
+<Aside type="tip" title="Pause and predict">
+Suppose an 8B Llama-style model runs on a consumer GPU with **24 GB VRAM** and **1,000 GB/s** memory bandwidth. Can its weights fit in `FP16` (`16 GB`) vs. `INT4 g=128` (`~4.125 bits/weight`)? Assuming batch-1 decode is 100% memory-bandwidth-bound on weights, what is the theoretical maximum tokens/second in `FP16` vs. `INT4 g=128`?
+</Aside>
+
+Let's plot **Figure 3** (7B and 70B VRAM budgets across precision and context length) and **Figure 4** (roofline arithmetic intensity and decode tokens/sec) right now.
+
+```python
+def vram_gb(
+    n_params_b: float,
+    eff_bits: float,
+    n_layers: int,
+    n_kv_heads: int,
+    head_dim: int,
+    seq_len: int,
+    batch_size: int = 1,
+    kv_bytes: int = 2,
+) -> tuple[float, float]:
+    weight_bytes = n_params_b * 1e9 * (eff_bits / 8.0)
+    kv_total = 2 * n_layers * n_kv_heads * head_dim * seq_len * batch_size * kv_bytes
+    gb = 1024**3
+    return weight_bytes / gb, kv_total / gb
+
+
+# Llama-3-style 8B (L=32, H_kv=8, d_h=128) and 70B (L=80, H_kv=8, d_h=128) specs
+precisions = [("FP32", 32.0), ("FP16", 16.0), ("INT8", 8.0), ("INT4 g128", 4.125)]
+w_8b = [vram_gb(8.0, b, 32, 8, 128, 8192)[0] for _, b in precisions]
+w_70b = [vram_gb(70.0, b, 80, 8, 128, 8192)[0] for _, b in precisions]
+
+ctx_lengths = np.array([1024, 4096, 8192, 16384, 32768, 65536, 131072])
+kv_8b_b8 = [
+    vram_gb(8.0, 4.125, 32, 8, 128, int(t), batch_size=8)[1] for t in ctx_lengths
+]
+kv_70b_b8 = [
+    vram_gb(70.0, 4.125, 80, 8, 128, int(t), batch_size=8)[1] for t in ctx_lengths
+]
+
+print(f"8B weights (GB):  {[round(x, 2) for x in w_8b]}")
+print(f"70B weights (GB): {[round(x, 2) for x in w_70b]}")
+print(
+    f"KV-cache at T=128k, B=8 (FP16): "
+    f"8B={kv_8b_b8[-1]:.1f} GB, 70B={kv_70b_b8[-1]:.1f} GB"
+)
+
+# Figure 3: VRAM weight comparison + KV-cache growth vs context length
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2), dpi=130)
+x_pos = np.arange(len(precisions))
+width = 0.36
+axes[0].bar(x_pos - width / 2, w_8b, width, label="8B model", color="#4c78a8")
+axes[0].bar(x_pos + width / 2, w_70b, width, label="70B model", color="#f58518")
+axes[0].axhline(24, color="#54a24b", ls="--", lw=1.2, label="24 GB GPU")
+axes[0].axhline(80, color="#e45756", ls="--", lw=1.2, label="80 GB GPU")
+axes[0].set_xticks(x_pos)
+axes[0].set_xticklabels([p[0] for p in precisions])
+axes[0].set_yscale("log")
+axes[0].set_ylabel("Weight VRAM (GB, log scale)")
+axes[0].set_title("Model weight footprint across precisions")
+axes[0].legend(fontsize=8)
+axes[0].grid(axis="y", alpha=0.25)
+
+axes[1].plot(
+    ctx_lengths / 1024,
+    [w_8b[3] + kv for kv in kv_8b_b8],
+    marker="o",
+    color="#4c78a8",
+    label="8B INT4 weights + GQA KV (B=8)",
+)
+axes[1].plot(
+    ctx_lengths / 1024,
+    [w_70b[3] + kv for kv in kv_70b_b8],
+    marker="s",
+    color="#f58518",
+    label="70B INT4 weights + GQA KV (B=8)",
+)
+axes[1].axhline(24, color="#54a24b", ls="--", lw=1.2, label="24 GB GPU")
+axes[1].axhline(80, color="#e45756", ls="--", lw=1.2, label="80 GB GPU")
+axes[1].set_xlabel("Context length per request (k tokens)")
+axes[1].set_ylabel("Total VRAM: weights + KV-cache (GB)")
+axes[1].set_title("Total VRAM vs. context length (batch B=8)")
+axes[1].legend(fontsize=8)
+axes[1].grid(alpha=0.25)
+
+plt.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+8B weights (GB):  [29.8, 14.9, 7.45, 3.84]
+70B weights (GB): [260.77, 130.39, 65.19, 33.61]
+KV-cache at T=128k, B=8 (FP16): 8B=128.0 GB, 70B=320.0 GB
+```
+
+<Figure src="generated/llms/60-quantization-and-inference/index/fig-03.png" alt="Left: log-scale bar chart comparing 8B and 70B weight VRAM across FP32, FP16, INT8, and INT4 g128 against 24 GB and 80 GB GPU lines; 70B drops from 260.8 GB in FP32 to 33.6 GB in INT4. Right: total VRAM (INT4 weights plus FP16 GQA KV-cache at batch 8) climbing linearly with context length up to 128k tokens, where KV-cache dominates total memory." caption="7B/8B and 70B LLM VRAM budgets: INT4 quantization fits a 70B model onto a single 80 GB GPU, while long-context batched KV-caches grow linearly until they eclipse the weights." />
+
+Now let's plot **Figure 4** showing the GPU arithmetic-intensity roofline alongside theoretical memory-bandwidth-capped decode tokens/second for `FP16`, `INT8`, and `INT4` on a 2,000 GB/s / 312 TFLOP/s data-center GPU (A100-class spec).
+
+```python
+peak_tflops = 312.0  # FP16/BF16 Tensor Core peak (TFLOP/s)
+bw_tb_s = 2.0  # 2,000 GB/s HBM bandwidth = 2.0 TB/s
+ridge_ai = peak_tflops / bw_tb_s  # 156 FLOPs/byte
+
+ai_grid = np.logspace(-0.3, 3.3, 300)
+roof_tflops = np.minimum(bw_tb_s * ai_grid, peak_tflops)
+
+# Operating points: Decode B=1 (FP16/INT8/INT4), Decode B=32, Prefill T=512
+points = [
+    ("Decode B=1\nFP16", 16 * 1 / 16.0, "#e45756"),
+    ("Decode B=1\nINT8", 16 * 1 / 8.0, "#f58518"),
+    ("Decode B=1\nINT4", 16 * 1 / 4.125, "#54a24b"),
+    ("Decode B=32\nFP16", 16 * 32 / 16.0, "#72b7b2"),
+    ("Prefill T=512\nFP16", 16 * 512 / 16.0, "#4c78a8"),
+]
+
+# Theoretical decode ceiling (tok/s) = BW (GB/s) / (weight bytes in GB) for 8B
+bw_gb_s = 2000.0
+weight_gb_decimal = {
+    "FP16": 8.0 * 2.0,
+    "INT8": 8.0 * 1.0,
+    "INT4 g128": 8.0 * (4.125 / 8.0),
+}
+tok_per_s = {k: bw_gb_s / v for k, v in weight_gb_decimal.items()}
+print(f"GPU ridge point = {ridge_ai:.1f} FLOPs/byte")
+rounded_tok = {k: round(v, 1) for k, v in tok_per_s.items()}
+print("8B theoretical B=1 decode ceiling (2,000 GB/s):", rounded_tok)
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2), dpi=130)
+axes[0].loglog(ai_grid, roof_tflops, color="black", lw=2.2, label="GPU roofline")
+axes[0].axvline(
+    ridge_ai, color="gray", ls=":", lw=1.2, label=f"Ridge ({ridge_ai:.0f} FLOPs/B)"
+)
+offsets = {
+    "Decode B=1\nFP16": (10, -14),
+    "Decode B=1\nINT8": (-52, 8),
+    "Decode B=1\nINT4": (10, -8),
+    "Decode B=32\nFP16": (10, -10),
+    "Prefill T=512\nFP16": (-30, -28),
+}
+for label, ai, col in points:
+    perf = min(bw_tb_s * ai, peak_tflops)
+    axes[0].scatter([ai], [perf], s=75, color=col, zorder=5)
+    axes[0].annotate(
+        label,
+        (ai, perf),
+        xytext=offsets[label],
+        textcoords="offset points",
+        fontsize=7.5,
+    )
+axes[0].set_ylim(0.7, 650)
+axes[0].set_xlabel("Arithmetic intensity (FLOPs / byte)")
+axes[0].set_ylabel("Achievable throughput (TFLOP/s)")
+axes[0].set_title("GPU roofline: prefill vs. decode")
+axes[0].legend(fontsize=8, loc="lower right")
+axes[0].grid(True, which="both", alpha=0.2)
+
+bars = axes[1].bar(
+    list(tok_per_s.keys()),
+    list(tok_per_s.values()),
+    color=["#e45756", "#f58518", "#54a24b"],
+)
+for bar, val in zip(bars, tok_per_s.values(), strict=True):
+    axes[1].text(
+        bar.get_x() + bar.get_width() / 2,
+        val + 12,
+        f"{val:.0f} tok/s",
+        ha="center",
+        fontsize=9,
+    )
+axes[1].set_ylim(0, 560)
+axes[1].set_ylabel("Max theoretical B=1 decode speed (tok/s)")
+axes[1].set_title("8B decode ceiling on 2,000 GB/s GPU")
+axes[1].grid(axis="y", alpha=0.25)
+
+plt.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+GPU ridge point = 156.0 FLOPs/byte
+8B theoretical B=1 decode ceiling (2,000 GB/s): {'FP16': 125.0, 'INT8': 250.0, 'INT4 g128': 484.8}
+```
+
+<Figure src="generated/llms/60-quantization-and-inference/index/fig-04.png" alt="Left: log-log GPU roofline plot with a 156 FLOPs/byte ridge point, showing batch-1 decode in FP16, INT8, and INT4 sitting deep on the memory-bandwidth slope while 512-token prefill hits the flat 312 TFLOP/s compute ceiling. Right: bar chart showing theoretical batch-1 decode throughput for an 8B model jumping from 125 tok/s (FP16) to 250 tok/s (INT8) and 485 tok/s (INT4 g128)." caption="Roofline arithmetic intensity explains why weight quantization speeds up memory-bound LLM decoding nearly linearly with bit reduction." />
+
+### Speculative decoding: lossless acceleration via draft-and-verify
+
+Look back at Figure 4's left panel and ask one brilliant question: *during batch-1 decode, our GPU sits at `1` to `4` FLOPs/byte—more than `40×` below its compute ridge point! That means scoring **5 candidate tokens** in one parallel forward pass takes almost the **exact same wall-clock time** as scoring **1 token** (because we still load the weights only once!). Can we guess 4 future tokens cheaply and verify all 5 in a single target pass—while mathematically guaranteeing the output distribution is 100% identical to running the target model alone?*
+
+Yes! That breakthrough is **speculative decoding**. Picture **a fast junior intern drafting 4 words ahead while the senior editor verifies all 4 words in a single glance**:
+- Whenever the intern's word matches what the senior editor would have written, the editor approves it immediately—free progress!
+- At the very first slip-up, the editor crosses out that word (and any draft words after it) and rewrites that single word from a corrected **residual distribution** so the final published text is statistically indistinguishable from the senior editor writing every word alone!
+- If the intern gets all $K$ words right, the senior editor also gets a **bonus $(K+1)$-th word** from the final verification logits!
+
+Here is the exact **lossless rejection-sampling algorithm** for a fast draft model $q$ and a large target model $p$:
+
+1. **Draft:** Run the tiny draft model $q$ autoregressively for $K$ steps to propose tokens $x_1, \dots, x_K$ along with their probabilities $q_1, \dots, q_K$.
+2. **Verify in parallel:** Run **one** forward pass of the target model $p$ on the prefix plus all $K$ draft tokens, producing $K + 1$ target distributions $p_1, \dots, p_{K+1}$.
+3. **Accept or correct:** For $i = 1, \dots, K$, draw $u \sim \text{Uniform}(0, 1)$:
+   - If $u \lt \min\!\bigl(1, \frac{p_i(x_i)}{q_i(x_i)}\bigr)$, **accept** $x_i$ and continue.
+   - Otherwise, **reject** $x_i$ (and discard $x_{i+1}, \dots, x_K$), sample one replacement token from the residual distribution
+     $$
+     p'_i(x) = \frac{\max\!\bigl(0,\; p_i(x) - q_i(x)\bigr)}{\sum_{v} \max\!\bigl(0,\; p_i(v) - q_i(v)\bigr)},
+     $$
+     and stop this round.
+4. **Bonus token:** If all $K$ draft tokens were accepted, sample one extra token $x_{K+1} \sim p_{K+1}$.
+
+```mermaid
+flowchart TD
+    PRE["Current sequence prefix"] --> DR["Small draft model q proposes K tokens (x1..xK)"]
+    DR --> VER["Target model p scores all K+1 positions in 1 parallel pass"]
+    VER --> CHK{"For i = 1..K: accept x_i with prob min(1, p_i(x_i)/q_i(x_i))?"}
+    CHK -->|"All K accepted"| BON["Keep x1..xK + sample bonus x_(K+1) from p_(K+1)"]
+    CHK -->|"Rejected at first i"| RES["Keep x1..x_(i-1) + sample replacement from norm(max(0, p_i - q_i))"]
+    BON --> NEXT["Append accepted tokens -> next round"]
+    RES --> NEXT
+```
+
+Why is this **100% lossless** (exact equality $P(\text{output} = x) = p(x)$ for every token $x$)? Check both cases:
+- **Case 1 ($q(x) \le p(x)$):** When the draft proposes $x$, it is accepted with probability $1$ (contributing $q(x)$). If another token is rejected (overall rejection probability $1 - \alpha = \sum_v \max(0, p(v) - q(v))$), the residual step picks $x$ with probability $(1 - \alpha) \cdot \frac{p(x) - q(x)}{1 - \alpha} = p(x) - q(x)$. Total probability: $q(x) + (p(x) - q(x)) = p(x)$!
+- **Case 2 ($q(x) \gt p(x)$):** When the draft proposes $x$, it is accepted with probability $\frac{p(x)}{q(x)}$, contributing $q(x) \cdot \frac{p(x)}{q(x)} = p(x)$. Its residual weight $\max(0, p(x) - q(x))$ is $0$. Total probability: $p(x) + 0 = p(x)$!
+
+If the average single-token acceptance probability is $\alpha$, each target forward pass yields on average:
+
+$$
+\mathbb{E}[\text{tokens per target pass}] = \frac{1 - \alpha^{K + 1}}{1 - \alpha}
+$$
+
+<Aside type="tip" title="Pause and predict">
+Suppose your draft model agrees with the target model at average acceptance rate $\alpha = 0.80$ with lookahead $K = 4$. How many tokens do you emit per target forward pass on average? And if for one specific token $q(x) = 0.40$ while $p(x) = 0.20$, what is the acceptance probability if the draft proposes $x$?
+</Aside>
+
+Let's prove exact distribution equivalence numerically with 30,000 Monte Carlo draws before applying it to `MiniGPT` in Example 6.
+
+```python
+rng = np.random.default_rng(42)
+p = np.array([0.45, 0.25, 0.15, 0.10, 0.05])  # target distribution
+q = np.array([0.20, 0.40, 0.20, 0.10, 0.10])  # biased draft distribution
+
+n_draws = 30_000
+draft_samples = rng.choice(len(q), size=n_draws, p=q)
+u = rng.random(n_draws)
+accept_prob = np.minimum(1.0, p[draft_samples] / q[draft_samples])
+accepted = u < accept_prob
+
+residual = np.maximum(0.0, p - q)
+residual /= residual.sum()
+replacements = rng.choice(len(p), size=n_draws, p=residual)
+final_samples = np.where(accepted, draft_samples, replacements)
+
+empirical = np.bincount(final_samples, minlength=len(p)) / n_draws
+tvd = 0.5 * np.abs(empirical - p).sum()
+print(f"Target p   : {np.round(p, 4).tolist()}")
+print(f"Empirical  : {np.round(empirical, 4).tolist()}")
+theory_acc = np.minimum(p, q).sum()
+print(f"Accept rate: {accepted.mean():.3f} (theory={theory_acc:.3f}), TVD={tvd:.4f}")
+```
+
+```text title="Output"
+Target p   : [0.45, 0.25, 0.15, 0.1, 0.05]
+Empirical  : [0.4515, 0.2493, 0.1506, 0.1007, 0.048]
+Accept rate: 0.747 (theory=0.750), TVD=0.0027
+```
+
+Look at that agreement: even with a badly mismatched draft distribution (`q=[0.20, 0.40, ...]`), rejection sampling recovers the exact target distribution `[0.45, 0.25, 0.15, 0.10, 0.05]` to within `TVD = 0.0027`!
+
+### Production inference ecosystem
+
+Every mechanism you just coded from scratch maps directly to the workhorse libraries powering production LLM serving today:
+
+| Concept from this module | Production library / format | What it adds in production |
+|---|---|---|
+| Mixed-precision outlier isolation, NF4 + double quantization | `bitsandbytes` (`LLM.int8()`, `QLoRA`) | Fused CUDA kernels for 4-bit NF4 storage with on-the-fly BF16 dequantization and LoRA training |
+| Activation-aware 4-bit group-wise PTQ | `AWQ` / `GPTQ` (`AutoAWQ`, `GPTQModel`) | Calibration-guided channel scaling (`AWQ`) or second-order Hessian error compensation (`GPTQ`) with fast W4A16 CUDA kernels |
+| Group-wise mixed-bit CPU/GPU storage | `llama.cpp` (`GGUF`: `Q4_K_M`, `Q5_K_M`, `Q8_0`) | Super-block k-quants giving sensitive layers (attention V, FFN down) more bits than tolerant layers for laptops &amp; Apple Silicon |
+| PagedAttention, continuous batching, speculative decoding | `vLLM` | Virtual-memory KV block manager, automatic prefix caching, FP8/AWQ/GPTQ/Marlin kernels, and draft-model speculation |
+| Fused FP8 / W4A16 Tensor Core graphs &amp; draft heads | `TensorRT-LLM` / `SGLang` | Ahead-of-time graph compilation, FP8 KV-cache, RadixAttention prefix trees, and Medusa/EAGLE multi-token heads |
+
+## Worked examples
+
+### Example 1 — Inspect FP32, FP16, and BF16 overflow, underflow, and gradient precision
+
+**Goal:** Measure exactly how `FP16` and `BF16` behave on large attention-scale activations, tiny AdamW gradients, and real `MiniGPT` weights so you can choose the right training and inference dtype.
+
+#### Step 1 — Test overflow and underflow boundaries on synthetic probes
+
+```python
+test_vals = torch.tensor([1e5, 6.5e4, 1.0, 1e-4, 1e-6, 1e-8], dtype=torch.float32)
+rows = []
+for v in test_vals.tolist():
+    t = torch.tensor(v, dtype=torch.float32)
+    f16 = t.to(torch.float16).to(torch.float32).item()
+    bf16 = t.to(torch.bfloat16).to(torch.float32).item()
+    rows.append({"fp32": f"{v:.1e}", "fp16": f"{f16:.3e}", "bf16": f"{bf16:.3e}"})
+print(pd.DataFrame(rows).to_string(index=False))
+```
+
+```text title="Output"
+   fp32      fp16      bf16
+1.0e+05       inf 9.984e+04
+6.5e+04 6.499e+04 6.502e+04
+1.0e+00 1.000e+00 1.000e+00
+1.0e-04 1.000e-04 1.001e-04
+1.0e-06 1.013e-06 9.984e-07
+1.0e-08 0.000e+00 1.001e-08
+```
+
+`FP16` overflows `1e5` to `inf` and wipes `1e-8` completely to `0.0` (underflow), while `BF16` represents every probe from `1e-8` to `1e5` with finite non-zero accuracy.
+
+#### Step 2 — Compare weight rounding error on trained MiniGPT weights
+
+```python
+w_sample = target_gpt.blocks[0].qkv.weight.detach()
+for name, dt in [("fp16", torch.float16), ("bf16", torch.bfloat16)]:
+    w_cast = w_sample.to(dt).to(torch.float32)
+    mse = F.mse_loss(w_cast, w_sample).item()
+    max_err = (w_cast - w_sample).abs().max().item()
+    print(f"{name} on qkv.weight | mse={mse:.2e}, max_abs_err={max_err:.2e}")
+```
+
+```text title="Output"
+fp16 on qkv.weight | mse=4.28e-10, max_abs_err=1.21e-04
+bf16 on qkv.weight | mse=2.65e-08, max_abs_err=9.52e-04
+```
+
+Because `FP16` has 3 more mantissa bits than `BF16`, its rounding error on well-scaled weights is roughly $64\times$ smaller in MSE ($2^6 = 64$, since MSE squares the $2^3 = 8\times$ smaller step size). That is why `BF16` dominates training (range safety) while both `BF16` and `FP16` work smoothly for inference!
+
+**Common mistakes:**
+
+- Running mixed-precision `FP16` training without `torch.amp.GradScaler`—gradients below $6 \times 10^{-8}$ vanish to zero and training silently stalls.
+- Assuming `BF16` is more accurate than `FP16` on small numbers near $1.0$; `BF16` trades 3 bits of mantissa precision for 3 extra bits of exponent range.
+
+### Example 2 — Implement symmetric and asymmetric INT8 quantization on review MiniGPT weights
+
+**Goal:** Quantize both a centered `MiniGPT` weight matrix and a non-negative SiLU/ReLU activation tensor with symmetric and asymmetric INT8, and verify exact bit-level compression and reconstruction error.
+
+#### Step 1 — Quantize and compare memory footprint and MSE on MiniGPT `fc2`
+
+```python
+w_fc2 = target_gpt.blocks[1].fc2.weight.detach()
+q_s, sc_s = quantize_symmetric(w_fc2, bits=8)
+q_a, sc_a, zp_a = quantize_asymmetric(w_fc2, bits=8)
+
+fp32_bytes = w_fc2.numel() * 4
+int8_bytes = q_s.numel() * 1 + 4  # INT8 payload + one FP32 scale
+mse_s = F.mse_loss(dequantize_symmetric(q_s, sc_s), w_fc2).item()
+mse_a = F.mse_loss(dequantize_asymmetric(q_a, sc_a, zp_a), w_fc2).item()
+ratio = fp32_bytes / int8_bytes
+print(f"fc2 bytes: FP32={fp32_bytes} -> INT8={int8_bytes} ({ratio:.2f}x smaller)")
+print(f"fc2 MSE  : symmetric={mse_s:.2e}, asymmetric={mse_a:.2e} (zp={zp_a.item()})")
+```
+
+```text title="Output"
+fc2 bytes: FP32=32768 -> INT8=8196 (4.00x smaller)
+fc2 MSE  : symmetric=4.66e-07, asymmetric=4.37e-07 (zp=123)
+```
+
+Symmetric INT8 shrinks `fc2` by **4.00×** vs. FP32 with virtually identical MSE to asymmetric INT8 (`4.66e-7` vs. `4.37e-7`) and zero `zp` overhead.
+
+#### Step 2 — Compare symmetric vs. asymmetric INT8 on skewed non-negative activations
+
+```python
+with torch.no_grad():
+    sample_x = val_ids[:48].unsqueeze(0)
+    h = target_gpt.tok_emb(sample_x) + target_gpt.pos_emb(torch.arange(48))
+    h_relu = F.relu(target_gpt.blocks[0].fc1(target_gpt.blocks[0].norm2(h)))
+
+qs_act, scs_act = quantize_symmetric(h_relu, bits=8)
+qa_act, sca_act, zpa_act = quantize_asymmetric(h_relu, bits=8)
+mse_act_s = F.mse_loss(dequantize_symmetric(qs_act, scs_act), h_relu).item()
+mse_act_a = F.mse_loss(dequantize_asymmetric(qa_act, sca_act, zpa_act), h_relu).item()
+print(f"ReLU activation range: [{h_relu.min().item():.3f}, {h_relu.max().item():.3f}]")
+gain = mse_act_s / mse_act_a
+print(
+    f"Activation MSE | sym={mse_act_s:.2e}, "
+    f"asym={mse_act_a:.2e} ({gain:.2f}x better)"
+)
+```
+
+```text title="Output"
+ReLU activation range: [0.000, 5.327]
+Activation MSE | sym=7.86e-05, asym=1.94e-05 (4.06x better)
+```
+
+On strictly non-negative activations, asymmetric quantization cuts MSE by **4.06×** (right at the theoretical $4\times$ MSE reduction from halving step size $s$!).
+
+**Common mistakes:**
+
+- Forgetting to clamp the quantized integer tensor to `[-127, 127]` or `[0, 255]` before casting to `int8`/`uint8`, which silently wraps overflowed values around via two's complement!
+- Subtracting `zero_point` while `q` is still `torch.uint8`, causing unsigned underflow instead of casting to signed `int32` first.
+
+### Example 3 — Quantize MiniGPT with group-wise INT4 and measure validation perplexity on `data/reviews.csv`
+
+**Goal:** Audit compression ratio (including per-group FP16 scale overhead) versus validation perplexity on `data/reviews.csv` across per-tensor INT4, per-channel INT4, and group-wise INT4 ($g = 32, 64, 128$).
+
+#### Step 1 — Compute exact effective bits, compression ratio, and validation perplexity
+
+```python
+def effective_bits(bits: int, group_size: int | None, row_width: int = 64) -> float:
+    if group_size is None:
+        return float(bits)
+    if group_size == -1:
+        return bits + 16.0 / row_width
+    return bits + 16.0 / group_size
+
+
+audit_rows = []
+for name, bits, g in [
+    ("INT8 per-channel", 8, -1),
+    ("INT4 group=32", 4, 32),
+    ("INT4 group=64", 4, 64),
+    ("INT4 group=128", 4, 128),
+    ("INT4 per-tensor", 4, None),
+]:
+    qm, mse = quantize_model_linears(target_gpt, bits=bits, group_size=g)
+    ppl = eval_ppl(qm, val_ids)
+    b_eff = effective_bits(bits, g)
+    audit_rows.append(
+        {
+            "method": name,
+            "eff_bits": round(b_eff, 3),
+            "vs_fp16": f"{16.0 / b_eff:.2f}x",
+            "val_ppl": round(ppl, 3),
+            "delta_ppl": f"{ppl - fp32_val_ppl:+.3f}",
+        }
+    )
+
+print(pd.DataFrame(audit_rows).to_string(index=False))
+```
+
+```text title="Output"
+          method  eff_bits vs_fp16  val_ppl delta_ppl
+INT8 per-channel     8.250   1.94x    8.431    -0.001
+   INT4 group=32     4.500   3.56x    8.521    +0.089
+   INT4 group=64     4.250   3.76x    8.625    +0.193
+  INT4 group=128     4.125   3.88x    8.750    +0.318
+ INT4 per-tensor     4.000   4.00x    8.793    +0.361
+```
+
+#### Step 2 — Check NF4 quantile bins vs. uniform INT4 on MiniGPT weights
+
+```python
+# Standard normal 16-level NF4 codebook (symmetric around 0, normalized to [-1, 1])
+nf4_levels = torch.tensor(
+    [
+        -1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
+        0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0,
+    ],
+    dtype=torch.float32,
+)
+
+
+def quantize_nf4_group(w: torch.Tensor, group_size: int = 64) -> torch.Tensor:
+    flat = w.reshape(-1)
+    pad = (-flat.numel()) % group_size
+    if pad:
+        flat = F.pad(flat, (0, pad))
+    groups = flat.reshape(-1, group_size)
+    scale = groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    normed = groups / scale  # in [-1, 1]
+    idx = (normed.unsqueeze(-1) - nf4_levels).abs().argmin(dim=-1)
+    dq = (nf4_levels[idx] * scale).reshape(-1)
+    return dq[: w.numel()].reshape(w.shape)
+
+
+w_test = target_gpt.blocks[0].fc1.weight.detach()
+mse_u4 = F.mse_loss(quantize_dequantize_sym(w_test, 4, 64), w_test).item()
+mse_nf4 = F.mse_loss(quantize_nf4_group(w_test, 64), w_test).item()
+nf4_gain = mse_u4 / mse_nf4
+print(
+    f"g=64 MSE on fc1 | uniform INT4={mse_u4:.2e}, "
+    f"NF4={mse_nf4:.2e} ({nf4_gain:.2f}x better)"
+)
+```
+
+```text title="Output"
+g=64 MSE on fc1 | uniform INT4=8.58e-05, NF4=6.51e-05 (1.32x better)
+```
+
+Using the **exact same 4 bits per weight**, NF4 cuts reconstruction MSE by **1.32×** over uniform INT4 simply by placing its 16 stair steps where bell-shaped neural weights actually live!
+
+**Common mistakes:**
+
+- Reporting INT4 compression as a flat `4.00x` vs. FP16 while forgetting per-group FP16 scales (`g=32` is actually `4.50` bits/weight, or `3.56x`, not `4.00x`).
+- Grouping along the wrong dimension (across output rows instead of within each row), which mixes unrelated channels into one shared scale.
+
+### Example 4 — Migrate activation outliers with SmoothQuant for W8A8 matrix multiplication
+
+**Goal:** Extract real hidden activations from `MiniGPT`, inject realistic emergent outlier channels, tune SmoothQuant's migration exponent $\alpha \in \{0.0, 0.25, 0.50, 0.75, 1.0\}$, and find the optimal balance between activation error and weight error.
+
+#### Step 1 — Capture hidden activations and inject two persistent outlier channels
+
+```python
+with torch.no_grad():
+    seq_in = val_ids[:48].unsqueeze(0)
+    h0 = target_gpt.tok_emb(seq_in) + target_gpt.pos_emb(torch.arange(48))
+    act_real = target_gpt.blocks[0].norm2(h0).squeeze(0).clone()  # (48, 64)
+
+act_real[:, 3] *= 30.0
+act_real[:, 19] *= 20.0
+w_real = target_gpt.blocks[0].fc1.weight.detach().T.clone()  # (64, 128)
+y_ref = act_real @ w_real
+print(
+    f"act_real shape={tuple(act_real.shape)}, "
+    f"max={act_real.abs().max():.2f}, median={act_real.abs().median():.3f}"
+)
+```
+
+```text title="Output"
+act_real shape=(48, 64), max=53.31, median=0.742
+```
+
+#### Step 2 — Sweep SmoothQuant $\alpha$ from 0.0 (no migration) to 1.0 (full migration)
+
+```python
+a_max = act_real.abs().amax(dim=0).clamp(min=1e-5)
+w_max_row = w_real.abs().amax(dim=1).clamp(min=1e-5)
+
+sq_rows = []
+for alpha in [0.0, 0.25, 0.5, 0.75, 1.0]:
+    if alpha == 0.0:
+        s_vec = torch.ones_like(a_max)
+    else:
+        s_vec = (a_max.pow(alpha) / w_max_row.pow(1.0 - alpha)).clamp(min=1e-5)
+    x_hat = act_real / s_vec.unsqueeze(0)
+    w_hat = w_real * s_vec.unsqueeze(1)
+    xq_hat = quantize_dequantize_sym(x_hat, 8, -1)
+    wq_hat = quantize_dequantize_sym(w_hat, 8, None)
+    y_q = xq_hat @ wq_hat
+    sq_rows.append(
+        {
+            "alpha": alpha,
+            "max_x_hat": round(x_hat.abs().max().item(), 2),
+            "max_w_hat": round(w_hat.abs().max().item(), 2),
+            "w8a8_mse": f"{F.mse_loss(y_q, y_ref).item():.2e}",
+        }
+    )
+
+print(pd.DataFrame(sq_rows).to_string(index=False))
+```
+
+```text title="Output"
+ alpha  max_x_hat  max_w_hat w8a8_mse
+  0.00      53.31       0.39 2.73e-03
+  0.25       7.16       1.93 8.96e-04
+  0.50       3.71       3.71 9.50e-04
+  0.75       1.93       7.16 2.74e-03
+  1.00       1.00      13.79 1.31e-02
+```
+
+Notice the clean U-shaped curve! At $\alpha = 0.0$ (naive W8A8), activations explode (`53.31`) and MSE is `2.73e-3`. At $\alpha = 1.0$, you over-migrate the skyscraper onto the weights (`13.79`), causing MSE to spike to `1.31e-2`! Right in the sweet spot around **$\alpha = 0.25\text{–}0.50$**, $\hat{X}$ (`3.71`) and $\hat{W}$ (`3.71`) are perfectly balanced and W8A8 MSE drops by **3×** (`8.96e-4`–`9.50e-4`)!
+
+**Common mistakes:**
+
+- Setting $\alpha = 1.0$ blindly, which merely moves the outlier crisis from activations onto weights instead of splitting the dynamic range evenly.
+- Applying `s` along the output dimension of $W$ instead of the shared inner reduction dimension ($d_{\text{in}}$), breaking the algebraic identity $(X \operatorname{diag}(s)^{-1})(\operatorname{diag}(s) W) = XW$.
+
+### Example 5 — Size 7B and 70B LLM VRAM and decode throughput on real GPU hardware
+
+**Goal:** Write a reusable hardware capacity planner that checks whether a given LLM + precision + context length + batch size fits on a 24 GB consumer GPU or an 80 GB data-center GPU, and predicts theoretical decode throughput.
+
+#### Step 1 — Build the deployment capacity and throughput estimator
+
+```python
+def estimate_serving(
+    name: str,
+    params_b: float,
+    layers: int,
+    n_kv: int,
+    head_dim: int,
+    eff_bits: float,
+    ctx_len: int,
+    batch_size: int,
+    gpu_vram_gb: float,
+    gpu_bw_gb_s: float,
+    kv_bytes: int = 2,
+) -> dict[str, str | float | bool]:
+    w_gb, kv_gb = vram_gb(
+        params_b, eff_bits, layers, n_kv, head_dim, ctx_len, batch_size, kv_bytes
+    )
+    total_gb = w_gb + kv_gb + 1.5  # +1.5 GB activation/CUDA workspace buffer
+    # Each decode step reads weights once + entire active KV-cache once
+    bytes_per_step_gb = (params_b * eff_bits / 8.0) + (kv_gb * (1024**3) / 1e9)
+    est_tok_s = (gpu_bw_gb_s / bytes_per_step_gb) * batch_size
+    return {
+        "config": name,
+        "w_gb": round(w_gb, 1),
+        "kv_gb": round(kv_gb, 1),
+        "total_gb": round(total_gb, 1),
+        "fits": total_gb <= gpu_vram_gb,
+        "agg_tok_s": round(est_tok_s, 1),
+    }
+
+
+scenarios = [
+    estimate_serving("8B FP16 (24G, B=1, 8k)", 8, 32, 8, 128, 16.0, 8192, 1, 24, 1000),
+    estimate_serving(
+        "8B INT4 (24G, B=1, 8k)", 8, 32, 8, 128, 4.125, 8192, 1, 24, 1000
+    ),
+    estimate_serving(
+        "8B INT4 (24G, B=16, 8k)", 8, 32, 8, 128, 4.125, 8192, 16, 24, 1000
+    ),
+    estimate_serving(
+        "70B FP16 (80G, B=1, 8k)", 70, 80, 8, 128, 16.0, 8192, 1, 80, 2000
+    ),
+    estimate_serving(
+        "70B INT4 (80G, B=1, 8k)", 70, 80, 8, 128, 4.125, 8192, 1, 80, 2000
+    ),
+    estimate_serving(
+        "70B INT4 (80G, B=16, 8k)", 70, 80, 8, 128, 4.125, 8192, 16, 80, 2000
+    ),
+]
+print(pd.DataFrame(scenarios).to_string(index=False))
+```
+
+```text title="Output"
+                  config  w_gb  kv_gb  total_gb  fits  agg_tok_s
+  8B FP16 (24G, B=1, 8k)  14.9    1.0      17.4  True       58.6
+  8B INT4 (24G, B=1, 8k)   3.8    1.0       6.3  True      192.4
+ 8B INT4 (24G, B=16, 8k)   3.8   16.0      21.3  True      751.0
+ 70B FP16 (80G, B=1, 8k) 130.4    2.5     134.4 False       14.0
+ 70B INT4 (80G, B=1, 8k)  33.6    2.5      37.6  True       51.6
+70B INT4 (80G, B=16, 8k)  33.6   40.0      75.1  True      404.8
+```
+
+#### Step 2 — Check the effect of quantizing the KV-cache from FP16 to FP8
+
+```python
+fp16_kv = estimate_serving(
+    "70B INT4+FP16KV (B=16, 16k)", 70, 80, 8, 128, 4.125, 16384, 16, 80, 2000, 2
+)
+fp8_kv = estimate_serving(
+    "70B INT4+FP8KV  (B=16, 16k)", 70, 80, 8, 128, 4.125, 16384, 16, 80, 2000, 1
+)
+print(pd.DataFrame([fp16_kv, fp8_kv]).to_string(index=False))
+```
+
+```text title="Output"
+                     config  w_gb  kv_gb  total_gb  fits  agg_tok_s
+70B INT4+FP16KV (B=16, 16k)  33.6   80.0     115.1 False      262.3
+70B INT4+FP8KV  (B=16, 16k)  33.6   40.0      75.1  True      404.8
+```
+
+Look how practical that single calculation is: at $B = 16$ and $T = 16\text{k}$, FP16 KV-cache alone eats `80.0 GB` and OOMs an 80 GB GPU (`115.1 GB` total). Switching the KV-cache to `FP8` (`kv_bytes=1`) slashes KV memory in half (`40.0 GB`), makes the deployment fit comfortably (`75.1 GB <= 80 GB`), and lifts aggregate throughput from `262.3` to `404.8 tok/s`!
+
+**Common mistakes:**
+
+- Counting only weight bytes in the bandwidth denominator and forgetting that every decode step also reads the entire active KV-cache—which dominates traffic at large $B \cdot T$.
+- Confusing per-user latency (`agg_tok_s / B`) with aggregate server throughput (`agg_tok_s`); larger batches lift aggregate throughput while slightly slowing each individual user's stream.
+
+### Example 6 — Implement lossless speculative decoding with a draft-and-target MiniGPT pair
+
+**Goal:** Run exact rejection-sampling speculative decoding using both our smaller 1-layer `draft_gpt` and an INT4-quantized copy of `target_gpt` as draft models, measuring acceptance rate and target-call reduction on `data/reviews.csv`.
+
+#### Step 1 — Implement the speculative draft-and-verify loop
+
+```python
+@torch.no_grad()
+def speculative_decode(
+    target: nn.Module,
+    draft: nn.Module,
+    prompt_ids: list[int],
+    max_new: int = 36,
+    k: int = 4,
+    temperature: float = 0.8,
+    seed: int = 42,
+) -> tuple[list[int], int, int, int]:
+    gen = torch.Generator().manual_seed(seed)
+    seq = list(prompt_ids)
+    target_calls = 0
+    proposed = 0
+    accepted = 0
+
+    while len(seq) - len(prompt_ids) < max_new:
+        draft_seq = list(seq)
+        draft_toks: list[int] = []
+        draft_probs: list[torch.Tensor] = []
+        for _ in range(k):
+            inp = torch.tensor([draft_seq[-draft.max_len :]], dtype=torch.long)
+            q_dist = F.softmax(draft(inp)[0, -1] / temperature, dim=-1)
+            tok = int(torch.multinomial(q_dist, 1, generator=gen).item())
+            draft_toks.append(tok)
+            draft_probs.append(q_dist)
+            draft_seq.append(tok)
+        proposed += k
+
+        # Single parallel target forward pass scoring all K+1 positions
+        ctx = draft_seq[-target.max_len :]
+        logits_t = target(torch.tensor([ctx], dtype=torch.long))[0] / temperature
+        target_calls += 1
+        start = len(ctx) - k - 1
+        p_dists = [F.softmax(logits_t[start + i], dim=-1) for i in range(k + 1)]
+
+        all_accepted = True
+        for i in range(k):
+            tok, p_i, q_i = draft_toks[i], p_dists[i], draft_probs[i]
+            acc_p = min(1.0, (p_i[tok] / q_i[tok].clamp(min=1e-12)).item())
+            if torch.rand(1, generator=gen).item() < acc_p:
+                seq.append(tok)
+                accepted += 1
+                if len(seq) - len(prompt_ids) >= max_new:
+                    all_accepted = False
+                    break
+            else:
+                residual = torch.clamp(p_i - q_i, min=0.0)
+                residual = residual / residual.sum()
+                seq.append(int(torch.multinomial(residual, 1, generator=gen).item()))
+                all_accepted = False
+                break
+
+        if all_accepted and len(seq) - len(prompt_ids) < max_new:
+            seq.append(int(torch.multinomial(p_dists[k], 1, generator=gen).item()))
+
+    return seq, target_calls, proposed, accepted
+```
+
+#### Step 2 — Compare a small draft model vs. an INT4 self-speculative draft model
+
+```python
+prompt_text = "the quality is "
+prompt_ids = [stoi[ch] for ch in prompt_text]
+
+# Draft A: smaller 1-layer draft_gpt (6.1x fewer parameters)
+out_a, calls_a, prop_a, acc_a = speculative_decode(
+    target_gpt, draft_gpt, prompt_ids, max_new=36, k=4, temperature=0.8, seed=42
+)
+
+# Draft B: INT4 group-wise (g=32) quantized copy of target_gpt (self-speculation!)
+draft_int4, _ = quantize_model_linears(target_gpt, bits=4, group_size=32)
+out_b, calls_b, prop_b, acc_b = speculative_decode(
+    target_gpt, draft_int4, prompt_ids, max_new=36, k=4, temperature=0.8, seed=42
+)
+
+print(
+    f"Small 1L draft | target_calls={calls_a:2d} (vs 36 baseline), "
+    f"accept={acc_a / prop_a:.1%}, tok/call={36 / calls_a:.2f}"
+)
+print(
+    f"INT4 g32 draft | target_calls={calls_b:2d} (vs 36 baseline), "
+    f"accept={acc_b / prop_b:.1%}, tok/call={36 / calls_b:.2f}"
+)
+```
+
+```text title="Output"
+Small 1L draft | target_calls=10 (vs 36 baseline), accept=67.5%, tok/call=3.60
+INT4 g32 draft | target_calls= 8 (vs 36 baseline), accept=90.6%, tok/call=4.50
+```
+
+Both draft models slash expensive target forward passes dramatically—from **36** calls down to **10** (small 1-layer draft, `3.60 tokens/call`) and **8** (INT4 self-speculative draft, `4.50 tokens/call` out of a theoretical max of $K + 1 = 5.0$)—while mathematically preserving the exact FP32 target distribution!
+
+**Common mistakes:**
+
+- Sampling from `p_i` directly on rejection instead of the residual distribution $\operatorname{norm}(\max(0, p_i - q_i))$, which silently biases the output distribution away from $p_i$!
+- Forgetting the bonus $(K+1)$-th token when all $K$ draft tokens are accepted (wasting the final logit vector the target model already computed for free).
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Training an LLM in `FP16` without loss scaling | Gradients vanish to `0.0` or activations overflow to `inf` / `NaN` | Use `BF16` (8-bit exponent) or wrap `FP16` training in dynamic `GradScaler` |
+| Using per-tensor INT4 on a layer with outlier weights | 90%+ of normal weights collapse to zero and perplexity explodes | Use group-wise INT4 (`g=32` or `g=64`) or NF4 so each small block gets its own scale |
+| Ignoring scale metadata when sizing INT4 memory | OOM on tight GPUs because `g=32` needs 4.50 bits/weight, not 4.00 | Always compute $b_{\text{eff}} = b + b_{\text{scale}} / g$ (or use double quantization) |
+| Applying naive W8A8 without smoothing activation outliers | Weight MSE looks tiny, yet end-to-end perplexity collapses | Migrate activation range onto weights with SmoothQuant ($\alpha \approx 0.5$) before W8A8 |
+| Treating decode latency as FLOP-limited | Buying faster compute cores gives almost no single-user speedup | Check arithmetic intensity on the roofline; speed up decode via weight quantization, higher memory bandwidth, continuous batching, or speculative decoding |
+| Replacing rejected speculative tokens from raw $p_i$ | Output distribution subtly shifts away from the target model | Sample rejected replacements strictly from $\operatorname{norm}(\max(0, p_i - q_i))$ |
+
+## Where this is used beyond data science
+
+- **Edge, mobile, and embedded audio/vision:** Voice assistants, smartphone cameras, and microcontroller wake-word detectors rely on symmetric/asymmetric INT8 and INT4 quantization to run within milliwatts of battery power and megabytes of RAM.
+- **Real-time graphics and signal processing:** GPU shaders and DSP chips use `FP16`/`FP8` packed vectors and roofline bandwidth analysis to keep 120 FPS rendering pipelines from stalling on texture memory fetches.
+- **Database engines and telemetry compression:** Time-series databases and vector search indexes (such as product quantization and scalar INT8 quantization in HNSW indexes) use block-wise quantization to shrink billion-vector stores into RAM.
+
+## Summary
+
+- **`BF16` vs. `FP16`:** Both occupy 16 bits, but `BF16` keeps `FP32`'s 8-bit exponent range (preventing overflow/underflow) at the cost of 3 fewer mantissa bits.
+- **Linear quantization:** Symmetric quantization ($q = \operatorname{clip}(\operatorname{round}(W/s), -q_{\max}, q_{\max})$) maps $0 \to 0$ cleanly for centered weights; asymmetric quantization adds a zero-point $z$ to double resolution on skewed or non-negative activations.
+- **Granularity defeats outliers:** Per-tensor INT4 fails catastrophically under a single outlier channel; group-wise INT4 ($g = 32\text{–}128$) isolates outliers to tiny blocks for only $0.125\text{–}0.50$ extra bits/weight, and NF4 aligns its 16 bins to Gaussian quantiles.
+- **SmoothQuant &amp; AWQ:** Exact diagonal rescaling $(X \operatorname{diag}(s)^{-1})(\operatorname{diag}(s) W)$ migrates activation outliers onto weights for accurate W8A8, while AWQ protects the ~1% salient weight channels during 4-bit rounding.
+- **Memory &amp; roofline:** Prefill is compute-bound; batch-1 decode sits at ~1–4 FLOPs/byte (memory-bandwidth-bound), so weight quantization accelerates decode almost linearly with bit reduction while PagedAttention and continuous batching tame KV-cache memory and lift GPU utilization.
+- **Speculative decoding:** Drafting $K$ tokens with a small or quantized model and verifying all $K + 1$ positions in one target pass via rejection sampling cuts target calls by $3\text{–}4.5\times$ with zero loss in output quality.
+
+## Self-check questions
+
+**Q1.** Why can `BF16` represent `100_000.0` and `1e-8` accurately while `FP16` overflows the first to `inf` and underflows the second to `0.0`?
+
+<details>
+<summary>Answer</summary>
+
+`BF16` allocates **8 bits** to the exponent (matching `FP32`'s range up to $\approx 3.39 \times 10^{38}$ and down to $\approx 1.18 \times 10^{-38}$), whereas `FP16` allocates only **5 exponent bits** (capping finite values at $65{,}504$ and flushing values below $\approx 6 \times 10^{-8}$ to zero).
+
+</details>
+
+**Q2.** When does asymmetric (affine) INT8 quantization noticeably outperform symmetric INT8 quantization, and what extra cost does it introduce?
+
+<details>
+<summary>Answer</summary>
+
+Asymmetric quantization shines on one-sided or strongly skewed tensors (such as post-ReLU activations in $[0, a]$), where symmetric quantization wastes half its integer bins on unused negative numbers. Its trade-off is storing a per-tensor/group zero-point $z$ and handling extra $z$ cross-terms during integer matrix multiplication.
+
+</details>
+
+**Q3.** A matrix has weights in $[-0.15, +0.15]$ except one outlier at $2.8$. Under per-tensor symmetric INT4 ($q_{\max} = 7$), what is the step size $s$, and why do all the normal weights become `0`?
+
+<details>
+<summary>Answer</summary>
+
+The step size is $s = 2.8 / 7 = 0.40$. Any weight with $|w| \lt s / 2 = 0.20$ divides to a value strictly inside $(-0.5, 0.5)$ and rounds to `0`—so every single normal weight in $[-0.15, +0.15]$ collapses to zero.
+
+</details>
+
+**Q4.** Calculate the effective bits per weight for symmetric INT4 with FP16 scales and group size $g = 32$, and compare it with $g = 128$.
+
+<details>
+<summary>Answer</summary>
+
+Using $b_{\text{eff}} = b + 16 / g$: for $g = 32$, $4 + 16/32 = 4.50$ bits/weight; for $g = 128$, $4 + 16/128 = 4.125$ bits/weight.
+
+</details>
+
+**Q5.** Write the exact algebraic identity behind SmoothQuant and explain why it adds zero extra matrix multiplications at inference time.
+
+<details>
+<summary>Answer</summary>
+
+$Y = XW = (X \operatorname{diag}(s)^{-1})(\operatorname{diag}(s) W)$. At inference time, $\operatorname{diag}(s)$ is pre-multiplied into the static weight matrix $W$ offline, and $\operatorname{diag}(s)^{-1}$ is folded directly into the preceding normalization layer's affine weight vector—leaving the runtime graph unchanged.
+
+</details>
+
+**Q6.** Why does NormalFloat4 (NF4) achieve lower quantization MSE than uniform INT4 at the exact same 4-bit budget?
+
+<details>
+<summary>Answer</summary>
+
+Trained neural network weights follow an approximately zero-centered bell curve (Gaussian). NF4 spaces its 16 discrete levels at equal-probability quantiles of $\mathcal{N}(0, 1)$, concentrating finer resolution near zero where most weights live instead of wasting levels in the sparse outer tails.
+
+</details>
+
+**Q7.** An 8B model has $L = 32$ layers, $H_{kv} = 8$ GQA KV heads, and $d_h = 128$. How many bytes of FP16 KV-cache does **one** token occupy across all layers?
+
+<details>
+<summary>Answer</summary>
+
+Each token stores both $K$ and $V$ across all layers: $2 \times 32 \times 8 \times 128 \times 2\text{ bytes} = 131{,}072\text{ bytes} = 128\text{ KiB}$ per token (so 8,192 tokens take exactly $1.0\text{ GiB}$).
+
+</details>
+
+**Q8.** Using the roofline model, explain why quantizing weights from FP16 to INT4 speeds up single-user decoding by ~3.5× while barely changing prefill latency for a 2,048-token prompt.
+
+<details>
+<summary>Answer</summary>
+
+Single-user decode has arithmetic intensity $\text{AI} \approx 1\text{ FLOP/byte}$ (deeply memory-bandwidth-bound), so shrinking weight traffic by ~3.8× directly speeds up every decode step. A 2,048-token prefill has $\text{AI} \approx 2{,}048\text{ FLOPs/byte}$ (far above the ~150–300 FLOPs/byte ridge point), so it is already capped by Tensor Core compute rather than memory bandwidth.
+
+</details>
+
+**Q9.** What memory problem does PagedAttention solve, and how does continuous batching complement it?
+
+<details>
+<summary>Answer</summary>
+
+PagedAttention breaks each request's KV-cache into small non-contiguous blocks allocated on demand via a block table, eliminating fragmentation from reserving contiguous worst-case `max_seq_len` buffers. Continuous batching fills the freed memory immediately at every decode step rather than waiting for the longest sequence in a static batch to finish, keeping effective batch size and GPU utilization high.
+
+</details>
+
+**Q10.** In speculative decoding, why must a rejected token be resampled from $\operatorname{norm}(\max(0, p_i - q_i))$ instead of sampling directly from $p_i$?
+
+<details>
+<summary>Answer</summary>
+
+Tokens where $q_i(x) \gt p_i(x)$ have already been accepted with exact total probability $q_i(x) \cdot (p_i(x)/q_i(x)) = p_i(x)$ during the accept step. Sampling from raw $p_i$ on rejection would give those tokens *extra* probability mass; subtracting $q_i$ and clipping at zero ensures only under-represented tokens ($p_i(x) \gt q_i(x)$) receive the remaining mass $p_i(x) - q_i(x)$, making the overall distribution equal $p_i$ identically.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m60" />
+
+## Next steps
+
+- Drill every concept with 25 graded coding, prediction, and debugging tasks in [60. Quantization and efficient inference — Exercises](/llms/60-quantization-and-inference/exercises/).
+- Build an end-to-end *LLM Quantization &amp; Inference Profiler* on `data/reviews.csv` in [60. Quantization and efficient inference — Mini-project](/llms/60-quantization-and-inference/project/).
+- Keep every formula, PyTorch helper, and hardware rule of thumb at hand in the [60. Quantization and efficient inference — Cheat sheet](/llms/60-quantization-and-inference/cheatsheet/).
+- Continue to [61. Retrieval-augmented generation (RAG)](/llms/61-retrieval-augmented-generation/) to ground your lean, fast LLM in external documents.

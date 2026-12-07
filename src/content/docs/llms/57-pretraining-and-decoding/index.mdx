@@ -1,0 +1,1528 @@
+---
+title: "57. Pre-training, KV-cache and decoding"
+description: Master self-supervised next-token prediction, perplexity vs. bits-per-byte, selective AdamW, cosine warmup, gradient accumulation, Chinchilla scaling laws, KV-cached inference with RoPE offsets, and modern decoding from greedy to min-p and beam search.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+In [module 56](/llms/56-transformer-and-gpt-architecture/) you assembled a modern decoder-only Transformer (`MiniGPT`) from scratch—complete with RMSNorm, SwiGLU, rotary positional embeddings (RoPE), grouped-query attention (GQA), and weight tying. Right now, though, that architecture is an empty shell of random matrices: feed it a product review and it emits pure noise. How do you turn random weights into a coherent language model without blowing up your gradients, how do you decide whether to spend your compute budget on more parameters or more tokens, and once the model is trained, how do you generate text fast without re-reading the entire prompt for every single new token? This module answers those three questions from first principles—laying the pre-trained foundation before you specialize models with supervised fine-tuning and LoRA in [module 58](/llms/58-sft-and-lora/).
+
+## What you will learn
+
+- Formulate **next-token prediction** with **teacher forcing**, compute cross-entropy loss and **perplexity**, and compare models across different tokenizers fairly using **bits-per-byte (BPB)**.
+- Build the modern LLM pre-training loop from scratch: **selective weight decay** in AdamW, **learning-rate warmup** with **cosine learning-rate decay**, **gradient clipping**, and mathematically exact **gradient accumulation**.
+- Apply the **Chinchilla scaling law** ($L(N, D)$ under compute $C \approx 6ND$) to distinguish **compute-optimal training** from inference-optimized over-training.
+- Implement a two-phase **KV-cache** (**prefill phase** and **decode phase**) with exact RoPE position offsets, verify bit-level logit equivalence against uncached forward passes, and quantify the drop from $O(T^3)$ to $O(T^2)$ attention work.
+- Implement and compare **temperature scaling**, **top-k sampling**, **top-p (nucleus) sampling** (including the critical shift-right rule), **min-p sampling**, sign-aware **repetition penalty**, and length-normalized **beam search**.
+- Train and decode a compact review `MiniGPT` on `data/reviews.csv` in seconds on CPU.
+
+## Prerequisites
+
+- Decoder-only Transformer blocks, RMSNorm, SwiGLU, and weight tying: [56. The Transformer and GPT architecture](/llms/56-transformer-and-gpt-architecture/).
+- Causal self-attention and grouped-query attention (GQA): [55. Attention mechanisms from scratch](/llms/55-attention-mechanisms/).
+- Token embeddings and RoPE: [54. Embeddings and positional encodings](/llms/54-embeddings-and-positions/) and [53. Tokenization from scratch](/llms/53-tokenization/).
+- Cross-entropy, bits vs. nats, and perplexity fundamentals: [50. Information theory for machine learning](/foundations-deep-dive/50-information-theory/).
+- AdamW, gradients, and learning-rate schedules: [48. Optimization and automatic differentiation](/foundations-deep-dive/48-optimization-and-autograd/).
+- The course dataset `data/reviews.csv`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one clean setup block for the entire lesson. It pins PyTorch to a single CPU thread for deterministic speed, sets random seeds, and loads a normalized corpus of customer reviews from `data/reviews.csv`.
+
+```python
+import math
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.set_printoptions(precision=4, suppress=True)
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 4)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+clean_texts = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"]]
+corpus = "\n".join(clean_texts[:900]) + "\n"
+
+chars = sorted(set(corpus))
+stoi = {ch: i for i, ch in enumerate(chars)}
+itos = {i: ch for i, ch in enumerate(chars)}
+vocab_size = len(chars)
+data_ids = torch.tensor([stoi[ch] for ch in corpus], dtype=torch.long)
+
+split_idx = int(0.85 * len(data_ids))
+train_ids = data_ids[:split_idx]
+val_ids = data_ids[split_idx:]
+print(
+    f"reviews={len(clean_texts[:900])}, vocab={vocab_size}, "
+    f"train_tokens={len(train_ids)}, val_tokens={len(val_ids)}"
+)
+```
+
+```text title="Output"
+reviews=900, vocab=46, train_tokens=71090, val_tokens=12546
+```
+
+### Self-supervised next-token prediction, perplexity and bits-per-byte
+
+Before writing a single line of loss code, ask yourself: *if we want a Transformer to learn grammar, product vocabulary, and sentiment from raw reviews without a single human label, where do the training targets come from?*
+
+The answer is already sitting inside the text. Take any contiguous window of $T + 1$ token IDs `x` of shape `(B, T + 1)`. Slice off the last token to form the model's inputs, and slice off the first token to form the targets:
+
+```text
+sequence x : [t0, t1, t2, t3, t4]
+inputs     : [t0, t1, t2, t3]      (x[:, :-1])
+targets    : [t1, t2, t3, t4]      (x[:, 1:])
+```
+
+Because causal attention masks out every future key ($j \gt i$), position $i$ sees only `[t0, ..., t_i]` and outputs a logit vector over all $V$ vocabulary items predicting `t_{i+1}`. That single parallel forward pass gives us $T$ separate training examples per sequence! This objective is **next-token prediction**, and feeding the true ground-truth prefix tokens at every step (instead of the model's own noisy guesses) is called **teacher forcing**.
+
+Given logits $z \in \mathbb{R}^{B \times T \times V}$ and ground-truth next tokens $y \in \{0, \dots, V - 1\}^{B \times T}$, we flatten the batch and sequence dimensions and minimize average negative log-likelihood (cross-entropy in nats):
+
+$$
+\mathcal{L} = -\frac{1}{BT}\sum_{b=1}^{B}\sum_{t=1}^{T} \log p_\theta\!\left(y_{b,t} \mid x_{b,\le t}\right)
+$$
+
+Loss in nats is great for calculus, but hard for humans to read intuitively. Exponentiate it to get **perplexity**:
+
+$$
+\text{PPL} = \exp(\mathcal{L})
+$$
+
+Think of perplexity as a **weighted die the model is rolling for the next token**: a perplexity of $6.0$ means the model is, on average, just as uncertain as choosing uniformly among $6$ equally likely next tokens. A freshly initialized model with uniform logits ($p = 1/V$) has loss $\ln(V)$ and perplexity $V$.
+
+Now pause for a trickier question. *Suppose Model A uses a 50-character tokenizer and gets perplexity 4.0 on `data/reviews.csv`, while Model B uses a 4,000-word tokenizer and gets perplexity 40.0 on the exact same reviews. Which model actually predicts the reviews better?*
+
+You **cannot tell from perplexity alone!** Every word token covers ~5 characters of text, so predicting one word in one step is a much harder single-step bet than predicting one character. Comparing perplexity across different tokenizers is like comparing fuel consumption in "liters per trip" when one car drives 1 km trips and the other drives 5 km trips.
+
+To get a **tokenizer-fair fuel gauge** ("liters per 100 km"), convert total cross-entropy into **bits** and divide by the exact UTF-8 **byte** length of the raw text. That metric is **bits-per-byte (BPB)**:
+
+$$
+\text{BPB} = \frac{\mathcal{L}_{\text{nats}}}{\ln 2} \cdot \frac{N_{\text{tokens}}}{N_{\text{bytes}}}
+$$
+
+Notice how clean that is: if a word tokenizer takes $5\times$ fewer tokens per byte than a character tokenizer ($N_{\text{tokens}}/N_{\text{bytes}} \approx 0.2$), its per-token cross-entropy in bits can be $5\times$ larger and still represent the exact same underlying compression rate in bits per UTF-8 byte!
+
+<Aside type="tip" title="Pause and predict">
+A character-level model over $V = 46$ ASCII characters is initialized with all logits near zero. What should its initial cross-entropy loss (in nats), perplexity, and bits-per-byte be before step 1? Now suppose a word-level model over $V = 1{,}000$ words compresses the same text using $0.20$ tokens per byte and achieves $\text{PPL} = 32$. Is its BPB lower (better) or higher (worse) than a character model with $\text{PPL} = 3.0$ ($1.0$ token per byte)?
+</Aside>
+
+Let's verify both next-token shifting and the PPL-versus-BPB comparison directly on a slice of `data/reviews.csv`.
+
+```python
+sample_chunk = train_ids[:9].unsqueeze(0)  # shape (1, 9)
+inputs = sample_chunk[:, :-1]
+targets = sample_chunk[:, 1:]
+
+# Uniform logits -> exact theoretical baseline ln(V)
+uniform_logits = torch.zeros(1, inputs.shape[1], vocab_size)
+uniform_loss = F.cross_entropy(
+    uniform_logits.reshape(-1, vocab_size),
+    targets.reshape(-1),
+).item()
+uniform_ppl = math.exp(uniform_loss)
+uniform_bpb = (uniform_loss / math.log(2)) * (1.0)  # 1 ASCII char = 1 byte
+
+# Compare a char model (PPL=3.0, 1.0 tok/byte) vs word model (PPL=32.0, 0.2 tok/byte)
+char_bpb = (math.log(3.0) / math.log(2)) * 1.0
+word_bpb = (math.log(32.0) / math.log(2)) * 0.20
+
+print("inputs :", "".join(itos[i] for i in inputs[0].tolist()))
+print("targets:", "".join(itos[i] for i in targets[0].tolist()))
+print(
+    f"uniform baseline: loss={uniform_loss:.4f} (ln V={math.log(vocab_size):.4f}), "
+    f"ppl={uniform_ppl:.1f}, bpb={uniform_bpb:.3f}"
+)
+print(
+    f"char (PPL=3.0, 1.0 tok/B) BPB={char_bpb:.3f} vs "
+    f"word (PPL=32.0, 0.2 tok/B) BPB={word_bpb:.3f}"
+)
+```
+
+```text title="Output"
+inputs : the qual
+targets: he quali
+uniform baseline: loss=3.8286 (ln V=3.8286), ppl=46.0, bpb=5.524
+char (PPL=3.0, 1.0 tok/B) BPB=1.585 vs word (PPL=32.0, 0.2 tok/B) BPB=1.000
+```
+
+Look at that surprise: the word model's perplexity ($32.0$) looks ten times worse than the character model's ($3.0$), yet its BPB ($1.000$ bits/byte) beats the character model ($1.585$ bits/byte) by more than half a bit per byte! Always report BPB whenever you compare models with different vocabularies.
+
+### The LLM pre-training recipe: selective AdamW, cosine warmup, clipping and gradient accumulation
+
+You might think pre-training a Transformer is just `Adam(model.parameters(), lr=1e-3)` in a `for` loop. Try that on a deep Transformer and watch the loss spike to `NaN` or plateau early. Production LLM pre-training relies on four interlocking safeguards—each solving a specific failure mode.
+
+First, ask yourself: **why shouldn't weight decay shrink every parameter in the network?**
+
+In **selective weight decay** with AdamW, decoupled $L_2$ decay multiplies weights by $(1 - \eta \lambda)$ on every step to keep large matrix projections well-conditioned. That helps 2D+ weight matrices (`wq`, `wk`, `wv`, `wo`, SwiGLU projections, embeddings). But what happens if you decay a 1D `RMSNorm.weight` vector (initialized to `1.0`) toward `0.0`, or decay a 1D bias term? Shrinking a normalization gain toward zero crushes the residual stream's signal scale! Therefore every modern LLM splits parameters into two optimizer groups:
+
+- **Decay group (`weight_decay > 0`):** all unique trainable parameters with `p.ndim >= 2`.
+- **No-decay group (`weight_decay = 0.0`):** all unique trainable parameters with `p.ndim < 2` (RMSNorm scales, LayerNorm gains, biases).
+
+Second, ask: **why can't we start at full learning rate on step 1, and why do we slow down at the end?**
+
+At step 0, weights are random and AdamW's second-moment estimate $v_t$ has seen almost no data, so early gradient directions are noisy and oversized. Picture **easing onto a highway on-ramp before coasting gently into a parking spot**:
+
+1. **Learning-rate warmup:** over the first $T_{\text{warm}}$ steps (typically $2\%$–$10\%$ of training), ramp $\eta(t)$ linearly from near $0$ to $\eta_{\max}$ so AdamW's moving averages settle before taking full-sized steps.
+2. **Cosine learning-rate decay:** across the remaining steps from $T_{\text{warm}}$ to $T_{\text{total}}$, smoothly anneal $\eta(t)$ along a half-cosine curve down to $\eta_{\min}$ (typically $0.1\,\eta_{\max}$):
+
+$$
+\eta(t) = \begin{cases}
+\eta_{\max} \cdot \dfrac{t}{T_{\text{warm}}} & t \le T_{\text{warm}} \\[6pt]
+\eta_{\min} + \dfrac{1}{2}(\eta_{\max} - \eta_{\min})\!\left(1 + \cos\!\left(\pi \dfrac{t - T_{\text{warm}}}{T_{\text{total}} - T_{\text{warm}}}\right)\right) & t \gt T_{\text{warm}}
+\end{cases}
+$$
+
+Third, **gradient clipping** (`torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)`) computes the global $L_2$ norm $\|g\|_2 = \sqrt{\sum_i \|g_i\|_2^2}$ across all parameter gradients and rescales the entire gradient vector by $\text{max\_norm} / \|g\|_2$ whenever $\|g\|_2 \gt \text{max\_norm}$. One corrupted or weird review batch can no longer launch your weights off a cliff.
+
+Fourth, ask: **how do you train with a stable global batch size of 64 sequences when your device only has memory for 16?**
+
+The answer is **gradient accumulation**. Because the gradient of a mean over $K \cdot b$ examples equals the mean of the gradients over $K$ disjoint micro-batches of size $b$:
+
+$$
+\nabla_\theta \left(\frac{1}{K}\sum_{k=1}^{K} \mathcal{L}_k\right) = \sum_{k=1}^{K} \nabla_\theta \left(\frac{\mathcal{L}_k}{K}\right)
+$$
+
+PyTorch's `.backward()` *adds* into `.grad` by default. So you zero gradients once, loop over $K$ micro-batches calling `(loss / K).backward()`, and only then clip gradients and call `optimizer.step()`. You pay $1/K$ the activation memory and get the **exact same mathematical gradient**!
+
+<Aside type="tip" title="Pause and predict">
+Suppose you set `accum_steps = 4` to simulate a batch of 64 using four micro-batches of 16, but you forget to divide `loss` by `4` before calling `loss.backward()`. What happens to the accumulated gradient vector compared to a true batch of 64—and how will `clip_grad_norm_(params, 1.0)` react?
+</Aside>
+
+```mermaid
+flowchart LR
+    Z["optimizer.zero_grad()"] --> MB["Micro-batch k = 1..K\nForward + CE Loss"]
+    MB --> SC["Scale loss / K\n.backward() adds to .grad"]
+    SC -->|"k < K"| MB
+    SC -->|"k == K"| CL["clip_grad_norm_(1.0)\nCap global L2 norm"]
+    CL --> LR["Warmup + Cosine LR\nSet group['lr']"]
+    LR --> ST["Selective AdamW step()\nDecay 2D+, skip 1D"]
+    ST -->|"Next global step"| Z
+```
+
+Let's assemble our compact `MiniGPT` (Pre-LN `RMSNorm`, `SwiGLU`, `RoPE` with position offset, `GQA` with optional `kv_cache`, weight tying, and GPT-2 $\mathcal{N}(0, 0.02)$ weight initialization) and train it right now on `data/reviews.csv` using all four safeguards. We will plot both the warmup+cosine LR curve and the live training/validation loss and perplexity trajectories.
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * rms * self.weight
+
+
+def precompute_rope(
+    head_dim: int, max_len: int, theta: float = 10000.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
+    angles = torch.outer(torch.arange(max_len).float(), freqs)
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_rope(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    x0, x1 = x[..., 0::2], x[..., 1::2]
+    c = cos.unsqueeze(0).unsqueeze(0)
+    s = sin.unsqueeze(0).unsqueeze(0)
+    return torch.stack([x0 * c - x1 * s, x0 * s + x1 * c], dim=-1).flatten(-2)
+
+
+class CausalGQAAttention(nn.Module):
+    def __init__(self, d_model: int, n_q: int, n_kv: int) -> None:
+        super().__init__()
+        self.n_q = n_q
+        self.n_kv = n_kv
+        self.head_dim = d_model // n_q
+        self.wq = nn.Linear(d_model, n_q * self.head_dim, bias=False)
+        self.wk = nn.Linear(d_model, n_kv * self.head_dim, bias=False)
+        self.wv = nn.Linear(d_model, n_kv * self.head_dim, bias=False)
+        self.wo = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        bsz, seq_len, _ = x.shape
+        q = self.wq(x).view(bsz, seq_len, self.n_q, self.head_dim).transpose(1, 2)
+        k = self.wk(x).view(bsz, seq_len, self.n_kv, self.head_dim).transpose(1, 2)
+        v = self.wv(x).view(bsz, seq_len, self.n_kv, self.head_dim).transpose(1, 2)
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+        if kv_cache is not None:
+            k = torch.cat([kv_cache[0], k], dim=2)
+            v = torch.cat([kv_cache[1], v], dim=2)
+        new_cache = (k, v)
+        rep = self.n_q // self.n_kv
+        k_exp = k.repeat_interleave(rep, dim=1)
+        v_exp = v.repeat_interleave(rep, dim=1)
+        scores = (q @ k_exp.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        total_len = k.shape[2]
+        if seq_len > 1:
+            q_pos = torch.arange(total_len - seq_len, total_len).unsqueeze(1)
+            k_pos = torch.arange(total_len).unsqueeze(0)
+            scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+        attn = F.softmax(scores, dim=-1)
+        out = (attn @ v_exp).transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        return self.wo(out), new_cache
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, d_model: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(d_model, hidden_dim, bias=False)
+        self.w_up = nn.Linear(d_model, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class TransformerBlock(nn.Module):
+    def __init__(
+        self, d_model: int, n_q: int, n_kv: int, hidden_dim: int
+    ) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(d_model)
+        self.attn = CausalGQAAttention(d_model, n_q, n_kv)
+        self.norm2 = RMSNorm(d_model)
+        self.ffn = SwiGLU(d_model, hidden_dim)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        attn_out, new_cache = self.attn(self.norm1(x), cos, sin, kv_cache)
+        x = x + attn_out
+        x = x + self.ffn(self.norm2(x))
+        return x, new_cache
+
+
+class MiniGPT(nn.Module):
+    def __init__(
+        self,
+        vocab_size: int,
+        d_model: int = 48,
+        n_layers: int = 2,
+        n_q: int = 4,
+        n_kv: int = 2,
+        max_len: int = 128,
+    ) -> None:
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.d_model = d_model
+        self.n_layers = n_layers
+        self.n_q = n_q
+        self.n_kv = n_kv
+        self.head_dim = d_model // n_q
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(d_model, n_q, n_kv, d_model * 2) for _ in range(n_layers)]
+        )
+        self.norm_f = RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.apply(self._init_weights)
+        self.lm_head.weight = self.tok_emb.weight  # weight tying
+        cos, sin = precompute_rope(self.head_dim, max_len)
+        self.register_buffer("rope_cos", cos)
+        self.register_buffer("rope_sin", sin)
+
+    @staticmethod
+    def _init_weights(module: nn.Module) -> None:
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+    def forward(
+        self,
+        idx: torch.Tensor,
+        kv_caches: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        start_pos: int = 0,
+    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+        _, seq_len = idx.shape
+        x = self.tok_emb(idx)
+        cos = self.rope_cos[start_pos : start_pos + seq_len]
+        sin = self.rope_sin[start_pos : start_pos + seq_len]
+        new_caches: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for i, block in enumerate(self.blocks):
+            cache_i = None if kv_caches is None else kv_caches[i]
+            x, c_i = block(x, cos, sin, cache_i)
+            new_caches.append(c_i)
+        return self.lm_head(self.norm_f(x)), new_caches
+
+
+def build_selective_adamw(
+    model: nn.Module, lr: float, weight_decay: float = 0.05
+) -> torch.optim.AdamW:
+    decay, no_decay = [], []
+    for _, param in model.named_parameters():  # deduplicates tied weights
+        if not param.requires_grad:
+            continue
+        if param.ndim >= 2:
+            decay.append(param)
+        else:
+            no_decay.append(param)
+    groups = [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+    return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95))
+
+
+def cosine_warmup_lr(
+    step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr: float
+) -> float:
+    if step <= warmup_steps:
+        return max_lr * (step / max(1, warmup_steps))
+    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    progress = min(1.0, max(0.0, progress))
+    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def sample_batch(
+    ids: torch.Tensor, batch_size: int, seq_len: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    starts = torch.randint(0, len(ids) - seq_len - 1, (batch_size,))
+    chunk = torch.stack([ids[s : s + seq_len + 1] for s in starts])
+    return chunk[:, :-1], chunk[:, 1:]
+
+
+@torch.no_grad()
+def eval_loss(
+    model: MiniGPT, ids: torch.Tensor, seq_len: int = 48, n_batches: int = 6
+) -> float:
+    model.eval()
+    losses = []
+    stride = (len(ids) - seq_len - 1) // n_batches
+    for i in range(n_batches):
+        s = i * stride
+        x = ids[s : s + seq_len].unsqueeze(0)
+        y = ids[s + 1 : s + seq_len + 1].unsqueeze(0)
+        logits, _ = model(x)
+        loss_i = F.cross_entropy(
+            logits.reshape(-1, model.vocab_size), y.reshape(-1)
+        )
+        losses.append(loss_i.item())
+    model.train()
+    return float(np.mean(losses))
+
+
+torch.manual_seed(42)
+model = MiniGPT(vocab_size=vocab_size, d_model=48, n_layers=2, n_q=4, n_kv=2)
+optimizer = build_selective_adamw(model, lr=1.2e-2, weight_decay=0.05)
+
+total_steps, warmup_steps = 150, 15
+accum_steps, micro_bs, seq_len = 2, 12, 48
+max_lr, min_lr = 1.2e-2, 1.2e-3
+
+steps_log, lr_log, tr_loss_log, va_loss_log = [], [], [], []
+eval_points = (1, 15, 30, 50, 75, 100, 125, 150)
+for step in range(1, total_steps + 1):
+    lr = cosine_warmup_lr(step, warmup_steps, total_steps, max_lr, min_lr)
+    for grp in optimizer.param_groups:
+        grp["lr"] = lr
+    optimizer.zero_grad()
+    step_loss = 0.0
+    for _ in range(accum_steps):
+        xb, yb = sample_batch(train_ids, micro_bs, seq_len)
+        logits, _ = model(xb)
+        loss = F.cross_entropy(logits.reshape(-1, vocab_size), yb.reshape(-1))
+        (loss / accum_steps).backward()
+        step_loss += loss.item() / accum_steps
+    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    optimizer.step()
+    lr_log.append(lr)
+    if step in eval_points:
+        va_l = eval_loss(model, val_ids, seq_len=seq_len)
+        steps_log.append(step)
+        tr_loss_log.append(step_loss)
+        va_loss_log.append(va_l)
+
+print(
+    f"step 1: train_loss={tr_loss_log[0]:.3f} (ppl={math.exp(tr_loss_log[0]):.1f}), "
+    f"val_loss={va_loss_log[0]:.3f} (ppl={math.exp(va_loss_log[0]):.1f})"
+)
+print(
+    f"step {total_steps}: train_loss={tr_loss_log[-1]:.3f} "
+    f"(ppl={math.exp(tr_loss_log[-1]):.2f}), "
+    f"val_loss={va_loss_log[-1]:.3f} (ppl={math.exp(va_loss_log[-1]):.2f})"
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.6))
+axes[0].plot(range(1, total_steps + 1), lr_log, color="tab:blue", lw=2)
+axes[0].axvline(warmup_steps, color="tab:gray", ls="--", lw=1, label="End of warmup")
+axes[0].set_title("Linear warmup + cosine decay schedule")
+axes[0].set_xlabel("Optimizer step")
+axes[0].set_ylabel("Learning rate")
+axes[0].legend(frameon=False, fontsize=8)
+axes[0].grid(alpha=0.25)
+
+ax_l = axes[1]
+ax_l.plot(steps_log, tr_loss_log, "o-", color="tab:blue", lw=2, label="Train loss")
+ax_l.plot(steps_log, va_loss_log, "s-", color="tab:orange", lw=2, label="Val loss")
+ax_l.set_title("MiniGPT pre-training on data/reviews.csv")
+ax_l.set_xlabel("Optimizer step")
+ax_l.set_ylabel("Cross-entropy loss (nats)")
+ax_l.grid(alpha=0.25)
+ax_p = ax_l.twinx()
+ax_p.plot(
+    steps_log,
+    [math.exp(v) for v in va_loss_log],
+    "^:",
+    color="tab:green",
+    alpha=0.8,
+    label="Val perplexity",
+)
+ax_p.set_ylabel("Validation perplexity", color="tab:green")
+h1, l1 = ax_l.get_legend_handles_labels()
+h2, l2 = ax_p.get_legend_handles_labels()
+ax_l.legend(h1 + h2, l1 + l2, frameon=False, fontsize=8, loc="upper right")
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+step 1: train_loss=3.858 (ppl=47.4), val_loss=3.795 (ppl=44.5)
+step 150: train_loss=2.179 (ppl=8.84), val_loss=2.173 (ppl=8.78)
+```
+
+<Figure src="generated/llms/57-pretraining-and-decoding/index/fig-01.png" alt="Left panel shows learning rate ramping linearly from near zero to 0.012 over 15 warmup steps then decaying smoothly along a cosine curve to 0.0012 by step 150. Right panel shows MiniGPT training loss, validation loss, and validation perplexity dropping rapidly from random initialization near 3.83 nats to about 2.17 nats (perplexity under 9)." caption="Warmup + cosine LR schedule and real MiniGPT train/validation loss and perplexity curves on data/reviews.csv." />
+
+Notice how cleanly every safeguard worked together: GPT-2 initialization kept step 1 right at theoretical random guessing ($\ln 46 \approx 3.83$), linear warmup let AdamW's moments stabilize before peak LR, selective weight decay left RMSNorm scales untouched, and cosine annealing eased the model smoothly into a low-loss basin.
+
+### Scaling laws and Chinchilla compute-optimal intuition
+
+Suppose your engineering team has a fixed pre-training compute budget of $C$ floating-point operations (say $10^{21}$ FLOPs on a GPU cluster). You have a stark strategic choice: do you train a **huge model** ($N$ parameters) on **few tokens** ($D$), or a **smaller model** on **many more tokens**?
+
+Empirical **Chinchilla scaling laws** (Hoffmann et al., 2022) model the achievable pre-training cross-entropy loss as an irreducible floor $E$ (the entropy of natural text itself) plus two power-law error terms—one for finite model capacity $N$, one for finite training tokens $D$:
+
+$$
+L(N, D) = E + \frac{A}{N^\alpha} + \frac{B}{D^\beta}
+$$
+
+with fitted constants $E = 1.8172$, $A = 482.01$, $B = 2085.43$, $\alpha = 0.3478$, and $\beta = 0.3658$ (Besiroglu et al., 2024 re-fit of Hoffmann et al., 2022). Meanwhile, a dense Transformer performs roughly $2N$ FLOPs per token during the forward pass (one multiply and one add per weight) and $4N$ FLOPs during the backward pass (gradients with respect to both activations and weights), giving the landmark compute approximation:
+
+$$
+C \approx 6 N D
+$$
+
+Minimize $L(N, D)$ subject to $6 N D = C$ using Lagrange multipliers, and a striking rule of thumb falls right out: **compute-optimal training** scales model size $N$ and token count $D$ almost equally with compute ($N^* \propto C^{0.46}$, $D^* \propto C^{0.54}$), landing around **$D^* \approx 20 N$ tokens per parameter** across realistic LLM budgets! A 7-billion-parameter model is pre-training compute-optimal at roughly $140\text{B}$ tokens—whereas earlier models like GPT-3 (175B parameters on 300B tokens, only $1.7\times$) were dramatically under-trained.
+
+<Aside type="tip" title="Pause and predict">
+If Chinchilla says a 7B–8B model is compute-optimal for pre-training at ~150B tokens, why did Meta train Llama 3 8B on 15 **trillion** tokens—nearly $2{,}000$ tokens per parameter? Think about which cost Chinchilla minimizes versus which cost dominates when millions of users query a deployed model every day.
+</Aside>
+
+That distinction is essential in practice: Chinchilla minimizes **training FLOPs** for a target loss, ignoring **inference cost**. If a model will serve billions of tokens in production, paying extra one-time pre-training FLOPs to **over-train** a smaller 8B model ($D \gg 20N$) produces a faster, cheaper-to-serve model with much smaller KV-caches than a Chinchilla-optimal 70B model of the same loss.
+
+```python
+E_FLOOR, A_COEF, B_COEF, ALPHA, BETA = 1.8172, 482.01, 2085.43, 0.3478, 0.3658
+
+
+def chinchilla_loss(n_params: np.ndarray, d_tokens: np.ndarray) -> np.ndarray:
+    return E_FLOOR + A_COEF / (n_params**ALPHA) + B_COEF / (d_tokens**BETA)
+
+
+def optimal_n_d(compute_flops: float) -> tuple[float, float, float]:
+    # Minimize A/N^alpha + B/(C/(6N))^beta -> derivative w.r.t. N = 0
+    # alpha * A / N^(alpha+1) = beta * B * (6/C)^beta * N^(beta-1)
+    n_opt = (
+        (ALPHA * A_COEF) / (BETA * B_COEF * (6.0 / compute_flops) ** BETA)
+    ) ** (1.0 / (ALPHA + BETA))
+    d_opt = compute_flops / (6.0 * n_opt)
+    loss_opt = float(chinchilla_loss(n_opt, d_opt))
+    return float(n_opt), float(d_opt), loss_opt
+
+
+for exp in (19, 21, 23):
+    c = 10.0**exp
+    n_star, d_star, l_star = optimal_n_d(c)
+    print(
+        f"C=1e{exp}: N*={n_star / 1e9:6.2f}B, D*={d_star / 1e9:7.1f}B, "
+        f"D*/N*={d_star / n_star:4.1f}, L*={l_star:.3f}"
+    )
+
+n_grid = np.logspace(7.5, 11.5, 200)
+d_grid = np.logspace(9.0, 13.0, 200)
+NN, DD = np.meshgrid(n_grid, d_grid)
+LL = chinchilla_loss(NN, DD)
+
+fig, ax = plt.subplots(figsize=(7.6, 4.4))
+levels = np.linspace(1.85, 2.85, 11)
+cs = ax.contour(NN, DD, LL, levels=levels, cmap="viridis", linewidths=1.4)
+ax.clabel(cs, inline=True, fontsize=7.5, fmt="%.2f")
+
+for exp in (19, 20, 21, 22, 23):
+    c = 10.0**exp
+    d_iso = c / (6.0 * n_grid)
+    mask = (d_iso >= d_grid[0]) & (d_iso <= d_grid[-1])
+    ax.plot(n_grid[mask], d_iso[mask], "--", color="tab:gray", alpha=0.65, lw=1.0)
+    n_star, d_star, _ = optimal_n_d(c)
+    ax.scatter([n_star], [d_star], color="tab:red", s=36, zorder=5)
+
+c_vals = np.logspace(18.5, 23.5, 40)
+ridge = [optimal_n_d(float(c))[:2] for c in c_vals]
+ax.plot(
+    [r[0] for r in ridge],
+    [r[1] for r in ridge],
+    color="tab:red",
+    lw=2.0,
+    label="Compute-optimal ridge (D* ~ 20 N*)",
+)
+ax.plot(
+    n_grid,
+    20.0 * n_grid,
+    ":",
+    color="tab:orange",
+    lw=1.5,
+    label="Rule of thumb: D = 20 N",
+)
+ax.set_xscale("log")
+ax.set_yscale("log")
+ax.set_xlim(n_grid[0], n_grid[-1])
+ax.set_ylim(d_grid[0], d_grid[-1])
+ax.set_xlabel("Model parameters N (log scale)")
+ax.set_ylabel("Training tokens D (log scale)")
+ax.set_title("Chinchilla loss contours with iso-FLOP lines (C = 6ND)")
+ax.legend(frameon=False, fontsize=8.5, loc="upper left")
+ax.grid(alpha=0.25, which="both")
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+C=1e19: N*=  0.26B, D*=    6.4B, D*/N*=24.2, L*=2.927
+C=1e21: N*=  2.78B, D*=   60.0B, D*/N*=21.6, L*=2.306
+C=1e23: N*= 29.45B, D*=  566.0B, D*/N*=19.2, L*=2.032
+```
+
+<Figure src="generated/llms/57-pretraining-and-decoding/index/fig-02.png" alt="Log-log contour plot of Chinchilla loss L(N, D) against parameters N and training tokens D, overlaid with dashed iso-FLOP diagonals C = 6ND and a red optimal frontier tracking close to the dotted D = 20N line." caption="Chinchilla compute-optimal scaling contour: tangent points between iso-FLOP lines (C = 6ND) and loss contours trace the ~20 tokens-per-parameter ridge." />
+
+### Autoregressive inference and the KV-cache
+
+Now your `MiniGPT` is pre-trained, and a user submits a 200-token prompt asking for a 200-token continuation. Pause and ask: **when the model predicts token #201, #202, #203, ..., #400, how many of the earlier tokens' keys ($K$) and values ($V$) actually change?**
+
+**Not a single one!** Because causal attention is strictly left-to-right, token $t$'s hidden state depends only on tokens $0, \dots, t$—never on tokens generated later. If you naively re-run `model(all_tokens_so_far)` at every step, you re-compute the keys and values for every past token from scratch over and over again. That is like **re-reading an entire novel from page 1 just to write the next word on page 300**.
+
+A **KV-cache** replaces that waste with **open index cards on your desk**: every time a token passes through layer $\ell$, we jot down its rotated key vector $k_t^{(\ell)}$ and value vector $v_t^{(\ell)}$ on a card and append them to the cache. When the next token arrives, we run projections and RoPE for *only that one new token*, compare its single query $q_t$ against all cached index cards $K_{0:t}$, and append its new card to the desk.
+
+Inference splits cleanly into two phases with opposite hardware bottlenecks:
+
+1. **Prefill phase:** process all $P$ prompt tokens in parallel in one matrix-heavy pass (`start_pos=0`), populating the KV-cache of length $P$ and producing the logits for token $P$. This phase is **compute-bound** (high arithmetic intensity).
+2. **Decode phase:** generate one token at a time (`seq_len=1`), passing `start_pos = current_length` so RoPE rotates the new token's query and key by its true sequence position—not position `0`! This phase is **memory-bandwidth-bound**, because reading the entire model's weights and the growing KV-cache from RAM dominates the tiny single-token multiply.
+
+How much work does caching save? Generating $T$ tokens uncached performs attention work proportional to $\sum_{t=1}^{T} t^2 \approx \frac{1}{3} T^3$ ($O(T^3)$). With a KV-cache, step $t$ performs only $t$ query-key dot products, totaling $\sum_{t=1}^{T} t \approx \frac{1}{2} T^2$ ($O(T^2)$)—a massive $O(T)$ speedup!
+
+And what does the cache cost in RAM? For batch size $B$, $L$ layers, $n_{kv}$ key/value heads, head dimension $d_h$, sequence length $T$, and $b$ bytes per scalar (2 for FP16/BF16, 4 for FP32):
+
+$$
+\text{KV bytes} = 2 \cdot B \cdot L \cdot n_{kv} \cdot d_h \cdot T \cdot b
+$$
+
+Here is why **Grouped-Query Attention (GQA)** from [module 55](/llms/55-attention-mechanisms/) is indispensable in production: cutting $n_{kv}$ from $32$ down to $8$ shrinks KV-cache memory—and therefore decode memory traffic—by $4\times$!
+
+<Aside type="tip" title="Pause and predict">
+Suppose you implement a KV-cache for `MiniGPT`, concatenate `k` and `v` correctly at every layer, and forget one argument: you keep `start_pos=0` during the decode phase instead of `start_pos=t`. Will PyTorch raise a shape error, or will the code run silently and produce wrong logits? Why?
+</Aside>
+
+```mermaid
+flowchart TB
+    subgraph PF["Phase 1: Prefill (parallel, compute-bound)"]
+        P1["Prompt tokens [t0 .. t_{P-1}]\nstart_pos = 0"] --> P2["Project Q, K, V + RoPE(0..P-1)\nCausal self-attention"]
+        P2 --> P3["Store K_0:P, V_0:P in KV-Cache\nEmit logits for t_P"]
+    end
+    subgraph DC["Phase 2: Cached Decode (sequential, memory-bound)"]
+        D1["Single token [t_s]\nstart_pos = s"] --> D2["Project q_s, k_s, v_s + RoPE(s)"]
+        D2 --> D3["Append (k_s, v_s) to KV-Cache\nAttend q_s to all K_0:s, V_0:s"]
+        D3 --> D4["Sample t_{s+1}\nIncrement s <- s + 1"]
+        D4 -->|"Not EOS & s < max"| D1
+    end
+    P3 -->|"Sample first new token"| D1
+```
+
+Let's visualize the $O(T^3)$ vs. $O(T^2)$ attention-operation gap alongside KV-cache memory growth under MHA vs. GQA.
+
+```python
+t_lengths = np.arange(32, 1025, 32)
+# Cumulative attention dot-product operations per head (proportional to d_h)
+uncached_ops = np.array([t * (t + 1) * (2 * t + 1) / 6 for t in t_lengths])
+cached_ops = np.array([t * (t + 1) / 2 for t in t_lengths])
+
+# 7B-class Transformer: L=32, d_h=128, FP16 (2 bytes), batch=1
+layers_7b, head_dim_7b, bytes_fp16 = 32, 128, 2
+kv_mha_mb = (2 * layers_7b * 32 * head_dim_7b * t_lengths * bytes_fp16) / (1024**2)
+kv_gqa_mb = (2 * layers_7b * 8 * head_dim_7b * t_lengths * bytes_fp16) / (1024**2)
+
+print(
+    f"At T=1024: uncached/cached attention ratio = "
+    f"{uncached_ops[-1] / cached_ops[-1]:.1f}x"
+)
+print(
+    f"At T=1024 (7B FP16): MHA KV-cache={kv_mha_mb[-1]:.1f} MB, "
+    f"GQA (n_kv=8) KV-cache={kv_gqa_mb[-1]:.1f} MB"
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.6))
+axes[0].plot(
+    t_lengths, uncached_ops / 1e6, color="tab:red", lw=2, label="Uncached O(T^3)"
+)
+axes[0].plot(
+    t_lengths, cached_ops / 1e6, color="tab:blue", lw=2, label="KV-cached O(T^2)"
+)
+axes[0].set_yscale("log")
+axes[0].set_title("Cumulative attention score ops vs. length T")
+axes[0].set_xlabel("Generated sequence length T")
+axes[0].set_ylabel("Millions of QK dot products (log)")
+axes[0].legend(frameon=False, fontsize=8.5)
+axes[0].grid(alpha=0.25, which="both")
+
+axes[1].plot(t_lengths, kv_mha_mb, color="tab:orange", lw=2, label="MHA (n_kv=32)")
+axes[1].plot(t_lengths, kv_gqa_mb, color="tab:green", lw=2, label="GQA (n_kv=8)")
+axes[1].set_title("KV-cache RAM per sequence (7B-class, FP16)")
+axes[1].set_xlabel("Context length T")
+axes[1].set_ylabel("KV-cache size (MB)")
+axes[1].legend(frameon=False, fontsize=8.5)
+axes[1].grid(alpha=0.25)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+At T=1024: uncached/cached attention ratio = 683.0x
+At T=1024 (7B FP16): MHA KV-cache=512.0 MB, GQA (n_kv=8) KV-cache=128.0 MB
+```
+
+<Figure src="generated/llms/57-pretraining-and-decoding/index/fig-03.png" alt="Left log-scale panel shows uncached O(T^3) attention operations climbing to over 350 million at T=1024 while KV-cached O(T^2) stays near 0.5 million—a 683x reduction. Right panel shows 7B FP16 KV-cache memory growing linearly to 512 MB under MHA versus 128 MB under 4:1 GQA." caption="KV-caching collapses cumulative attention work from O(T^3) to O(T^2), while GQA quarters the linear RAM footprint." />
+
+### Decoding and sampling strategies: from greedy to min-p and beam search
+
+At every decode step, `MiniGPT` hands you a vector of raw logits $z \in \mathbb{R}^V$. Now ask two sharp questions:
+
+1. *If we always pick $\arg\max_i z_i$ (greedy decoding), why does generated text often collapse into dull repetition loops?*
+2. *If we sample randomly from $\text{softmax}(z)$ instead, why does an occasional 0.01% junk token derail an entire sentence—and why does a fixed top-$k$ cutoff struggle when the model is either razor-confident or genuinely uncertain?*
+
+Think of decoding knobs as **tuning a creative chef between a strict recipe and wild improvisation**:
+
+- **Greedy decoding** ($y_t = \arg\max_i z_i$): follows the exact recipe word for word. Fast and deterministic, but myopic—it can miss higher-scoring multi-word phrases and get stuck repeating high-probability n-grams.
+- **Temperature scaling:** divide logits by $T \gt 0$ before softmax:
+
+$$
+p_i(T) = \frac{\exp(z_i / T)}{\sum_j \exp(z_j / T)}
+$$
+
+As $T \to 0^+$, probability collapses onto the argmax (greedy). At $T = 1.0$, you sample the model's exact calibrated distribution. At $T \gt 1.0$, peaks flatten and rare tokens gain probability mass—risking incoherent nonsense if pushed too high.
+
+- **Top-k sampling:** keep only the $k$ highest-logit tokens, set all others to $-\infty$, and renormalize. Simple, but inflexible: if the prompt is `"the battery lasts for "`, maybe only 3 tokens make sense (so $k=20$ lets in 17 junk tokens); if the prompt is `"i bought this for my "`, 50 tokens make sense (so $k=5$ cuts off valid answers).
+- **Top-p (nucleus) sampling:** sort probabilities descending $p_{(1)} \ge p_{(2)} \ge \dots \ge p_{(V)}$ and keep the smallest prefix whose cumulative probability reaches at least $p$ (e.g., $p = 0.90$). **Critical implementation rule (the shift-right rule):** compute `cumprobs = probs.cumsum(-1)` and mask tokens where `cumprobs > p`, then **shift the mask right by one position** and force index 0 to `False`. Why? Without shifting right, if the top token alone has probability $0.95$ and $p = 0.90$, `cumprobs > 0.90` would mask out *even the #1 token*, leaving an all-`-\infty` vector and `NaN` softmax! Shifting right guarantees you always include the first token that crosses threshold $p$.
+- **Min-p sampling:** keep every token whose probability is at least $p_{\min} \cdot p_{\max}$, where $p_{\max} = \max_j p_j$:
+
+$$
+\text{keep } i \iff p_i \ge p_{\min} \cdot p_{\max}
+$$
+
+Notice the elegance: when the model is 95% confident ($p_{\max} = 0.95$) with $p_{\min} = 0.1$, the cutoff rises to $0.095$ (tight, laser-focused); when the model is uncertain ($p_{\max} = 0.15$), the cutoff drops automatically to $0.015$ (allowing diverse valid continuations without admitting 0.001% garbage).
+
+- **Repetition penalty** ($\theta \gt 1$): penalize any token $i$ already present in the context—**respecting the sign of the logit!**
+
+$$
+z'_i = \begin{cases}
+z_i / \theta & \text{if } z_i \gt 0 \\
+z_i \cdot \theta & \text{if } z_i \le 0
+\end{cases}
+$$
+
+- **Beam search:** instead of sampling randomly, deterministically track the top $B$ highest-probability partial sequences (`beams`) at each step, expanding each beam by its top-$B$ next tokens and keeping the best $B$ candidates overall—typically dividing total log-probability by $L^\alpha$ (length normalization, $\alpha \in [0.6, 1.0]$) so beam search does not prefer prematurely short outputs. Beam search excels at constrained tasks (translation, SQL, structured summaries) where there is a narrow "correct" target, whereas top-p / min-p sampling dominates open-ended generation where diversity matters.
+
+<Aside type="tip" title="Pause and predict">
+Suppose the sorted next-token probabilities are `[0.92, 0.05, 0.02, 0.01]` and you apply top-$p$ with $p = 0.85$. What happens if you drop every token with `cumsum > 0.85` *without* the shift-right rule? What does the shift-right rule keep instead?
+</Aside>
+
+<Aside type="tip" title="Pause and predict">
+Suppose a previously seen token has a *negative* raw logit $z_i = -2.0$, and you apply a repetition penalty of $\theta = 1.5$. If you naively divide by $\theta$, you get $-2.0 / 1.5 = -1.33$—which actually makes the repeated token **more** likely! What sign-aware operation makes it strictly less likely?
+</Aside>
+
+Let's implement every logit warper cleanly and visualize how each transforms the exact next-token probability distribution of our trained `MiniGPT` on the prompt `"great "`!
+
+```python
+def apply_temperature(logits: torch.Tensor, temperature: float) -> torch.Tensor:
+    if temperature <= 0:
+        raise ValueError("temperature must be positive")
+    return logits / temperature
+
+
+def apply_top_k(logits: torch.Tensor, k: int) -> torch.Tensor:
+    if k <= 0 or k >= logits.shape[-1]:
+        return logits.clone()
+    out = logits.clone()
+    kth_val = torch.topk(out, k).values[..., -1, None]
+    return out.masked_fill(out < kth_val, float("-inf"))
+
+
+def apply_top_p(logits: torch.Tensor, p: float) -> torch.Tensor:
+    sorted_logits, sorted_idx = torch.sort(logits, descending=True)
+    cumprobs = F.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
+    # Shift right so the first token pushing cumulative mass over p is KEPT
+    remove_sorted = cumprobs > p
+    remove_sorted[..., 1:] = remove_sorted[..., :-1].clone()
+    remove_sorted[..., 0] = False
+    out = logits.clone()
+    remove_mask = torch.zeros_like(remove_sorted).scatter(
+        -1, sorted_idx, remove_sorted
+    )
+    return out.masked_fill(remove_mask, float("-inf"))
+
+
+def apply_min_p(logits: torch.Tensor, min_p: float) -> torch.Tensor:
+    probs = F.softmax(logits, dim=-1)
+    threshold = min_p * probs.max(dim=-1, keepdim=True).values
+    return logits.masked_fill(probs < threshold, float("-inf"))
+
+
+def apply_repetition_penalty(
+    logits: torch.Tensor, seen_ids: list[int], theta: float = 1.2
+) -> torch.Tensor:
+    out = logits.clone()
+    for tid in set(seen_ids):
+        if out[tid] > 0:
+            out[tid] = out[tid] / theta
+        else:
+            out[tid] = out[tid] * theta
+    return out
+
+
+model.eval()
+prompt_text = "great "
+prompt_ids = torch.tensor([[stoi[c] for c in prompt_text]], dtype=torch.long)
+with torch.no_grad():
+    raw_logits = model(prompt_ids)[0][0, -1]
+
+top_vals, top_idx = torch.topk(raw_logits, 8)
+top_labels = [repr(itos[i])[1:-1] for i in top_idx.tolist()]
+
+strategies = {
+    "Greedy": F.one_hot(raw_logits.argmax(), vocab_size).float(),
+    "Temp T=0.4": F.softmax(apply_temperature(raw_logits, 0.4), dim=-1),
+    "Temp T=1.0": F.softmax(apply_temperature(raw_logits, 1.0), dim=-1),
+    "Temp T=1.8": F.softmax(apply_temperature(raw_logits, 1.8), dim=-1),
+    "Top-k (k=4)": F.softmax(apply_top_k(raw_logits, 4), dim=-1),
+    "Top-p (p=0.75)": F.softmax(apply_top_p(raw_logits, 0.75), dim=-1),
+    "Min-p (0.15)": F.softmax(apply_min_p(raw_logits, 0.15), dim=-1),
+}
+
+for name, probs in strategies.items():
+    active = int((probs > 1e-6).sum().item())
+    nz = probs[probs > 0]
+    ent_bits = max(0.0, float(-(nz * torch.log2(nz)).sum().item()))
+    print(
+        f"{name:15s} | active={active:2d} | "
+        f"H={ent_bits:.2f} bits | top1={probs.max():.3f}"
+    )
+
+fig, axes = plt.subplots(2, 4, figsize=(11.2, 5.2), sharey=True)
+flat_axes = axes.flatten()
+colors = [
+    "tab:gray",
+    "tab:blue",
+    "tab:cyan",
+    "tab:purple",
+    "tab:orange",
+    "tab:green",
+    "tab:red",
+]
+for ax, (name, probs), col in zip(flat_axes, strategies.items(), colors):
+    bar_vals = probs[top_idx].numpy()
+    ax.bar(range(len(top_labels)), bar_vals, color=col, alpha=0.88)
+    ax.set_xticks(range(len(top_labels)))
+    ax.set_xticklabels(top_labels, fontsize=8.5)
+    ax.set_title(name, fontsize=9.5)
+    ax.set_ylim(0, 1.05)
+    ax.grid(axis="y", alpha=0.25)
+flat_axes[0].set_ylabel("Probability")
+flat_axes[4].set_ylabel("Probability")
+flat_axes[-1].axis("off")
+note_text = (
+    "Top-8 next chars\nafter 'great '\n\n"
+    "Greedy collapses\nto 1 token;\n"
+    "Top-p & Min-p\nprune the tail\nadaptively."
+)
+flat_axes[-1].text(0.05, 0.5, note_text, fontsize=9, va="center")
+fig.suptitle("Next-token distributions from MiniGPT on prompt 'great '", fontsize=11)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Greedy          | active= 1 | H=0.00 bits | top1=1.000
+Temp T=0.4      | active=28 | H=2.48 bits | top1=0.498
+Temp T=1.0      | active=46 | H=4.12 bits | top1=0.175
+Temp T=1.8      | active=46 | H=4.75 bits | top1=0.096
+Top-k (k=4)     | active= 4 | H=1.93 bits | top1=0.376
+Top-p (p=0.75)  | active=11 | H=3.24 bits | top1=0.226
+Min-p (0.15)    | active=13 | H=3.47 bits | top1=0.208
+```
+
+<Figure src="generated/llms/57-pretraining-and-decoding/index/fig-04.png" alt="Seven bar charts comparing probability mass across the top-8 candidate next characters after 'great ' under Greedy, Temperature 0.4, 1.0, and 1.8, Top-k (k=4), Top-p (p=0.75), and Min-p (0.15)." caption="How Greedy, Temperature, Top-k, Top-p, and Min-p reshape the exact same MiniGPT next-token logits." />
+
+## Worked examples
+
+### Example 1 — Compare tokenizers fairly with perplexity and bits-per-byte
+
+**Goal:** Show on `data/reviews.csv` why perplexity misleads when comparing a character-level bigram model against a word-level bigram model, while bits-per-byte (BPB) puts both on one honest scale.
+
+#### Step 1 — Build character and word bigram models on the same review split
+
+Split the first 1,200 reviews into 85% train and 15% test, and fit Laplace-smoothed ($\alpha = 0.5$) bigram conditional probabilities for both a character tokenizer and a whitespace-word tokenizer.
+
+```python
+from collections import Counter
+
+rev_slice = clean_texts[:1200]
+tr_text = "\n".join(rev_slice[:1020]) + "\n"
+te_text = "\n".join(rev_slice[1020:]) + "\n"
+te_bytes = len(te_text.encode("utf-8"))
+
+
+def eval_bigram_lm(
+    train_toks: list[str], test_toks: list[str], alpha: float = 0.5
+) -> tuple[float, float, float, int]:
+    vocab = sorted(set(train_toks) | {"<UNK>"})
+    v_size = len(vocab)
+    vocab_set = set(vocab)
+    tr = [t if t in vocab_set else "<UNK>" for t in train_toks]
+    te = [t if t in vocab_set else "<UNK>" for t in test_toks]
+    uni = Counter(tr[:-1])
+    bi = Counter(zip(tr[:-1], tr[1:]))
+    nll = 0.0
+    for a, b in zip(te[:-1], te[1:]):
+        prob = (bi[(a, b)] + alpha) / (uni[a] + alpha * v_size)
+        nll -= math.log(prob)
+    avg_nats = nll / (len(te) - 1)
+    ppl = math.exp(avg_nats)
+    bpb = (nll / math.log(2)) / te_bytes
+    return avg_nats, ppl, bpb, v_size
+
+
+char_nats, char_ppl, char_bpb_ex, char_v = eval_bigram_lm(list(tr_text), list(te_text))
+word_nats, word_ppl, word_bpb_ex, word_v = eval_bigram_lm(
+    tr_text.split(), te_text.split()
+)
+print(
+    f"Char bigram | V={char_v:4d} | loss={char_nats:.3f} nats | "
+    f"PPL={char_ppl:6.2f} | BPB={char_bpb_ex:.3f}"
+)
+print(
+    f"Word bigram | V={word_v:4d} | loss={word_nats:.3f} nats | "
+    f"PPL={word_ppl:6.2f} | BPB={word_bpb_ex:.3f}"
+)
+```
+
+```text title="Output"
+Char bigram | V=  47 | loss=2.231 nats | PPL=  9.31 | BPB=3.219
+Word bigram | V= 448 | loss=3.185 nats | PPL= 24.17 | BPB=0.816
+```
+
+#### Step 2 — Check the token-to-byte ratio that bridges perplexity and BPB
+
+Verify the exact identity $\text{BPB} = (\mathcal{L}_{\text{nats}} / \ln 2) \cdot (N_{\text{test\_tokens}} / N_{\text{test\_bytes}})$.
+
+```python
+char_ratio = (len(te_text) - 1) / te_bytes
+word_ratio = (len(te_text.split()) - 1) / te_bytes
+print(
+    f"char tok/byte={char_ratio:.4f}, check={char_nats / math.log(2) * char_ratio:.3f}"
+)
+print(
+    f"word tok/byte={word_ratio:.4f}, check={word_nats / math.log(2) * word_ratio:.3f}"
+)
+```
+
+```text title="Output"
+char tok/byte=0.9999, check=3.219
+word tok/byte=0.1776, check=0.816
+```
+
+Even though the word bigram model's perplexity is more than $2.5\times$ higher (`24.17` vs. `9.31`) than the character bigram model's, its BPB (`0.816` vs. `3.219`) is nearly $4\times$ lower—meaning it compresses the exact same held-out reviews far better per byte!
+
+**Common mistakes:**
+
+- Reporting `exp(loss)` as "the winner" when comparing two models trained with different BPE vocabulary sizes (e.g., 32k vs. 128k).
+- Counting Python characters `len(text)` instead of `len(text.encode("utf-8"))` when text contains accented letters or emoji.
+
+---
+
+### Example 2 — Verify selective AdamW groups and exact gradient accumulation
+
+**Goal:** Audit which `MiniGPT` tensors receive weight decay and prove numerically that accumulating $K = 4$ micro-batches of size 4 scaled by `loss / 4` matches a single full batch of size 16 to floating-point precision.
+
+#### Step 1 — Audit decay vs. no-decay parameter counts
+
+Inspect the two parameter groups created by `build_selective_adamw` and confirm no tied weights are double-counted.
+
+```python
+torch.manual_seed(42)
+m_full = MiniGPT(vocab_size=vocab_size, d_model=32, n_layers=2, n_q=4, n_kv=2)
+opt_audit = build_selective_adamw(m_full, lr=1e-3, weight_decay=0.1)
+decay_n = sum(p.numel() for p in opt_audit.param_groups[0]["params"])
+nodecay_n = sum(p.numel() for p in opt_audit.param_groups[1]["params"])
+total_n = sum(p.numel() for p in m_full.parameters())
+print(
+    f"decay={decay_n} ({len(opt_audit.param_groups[0]['params'])} tensors), "
+    f"no_decay={nodecay_n} ({len(opt_audit.param_groups[1]['params'])} tensors), "
+    f"total={total_n}"
+)
+```
+
+```text title="Output"
+decay=19904 (15 tensors), no_decay=160 (5 tensors), total=20064
+```
+
+#### Step 2 — Prove gradient accumulation matches a single large batch
+
+Clone `m_full` into `m_acc`, draw one fixed batch of 16 sequences, compute gradients in one pass on `m_full`, and compute accumulated gradients across four micro-batches of 4 on `m_acc`.
+
+```python
+import copy
+
+m_acc = copy.deepcopy(m_full)
+torch.manual_seed(99)
+x_big, y_big = sample_batch(train_ids, batch_size=16, seq_len=32)
+
+# Single full batch of 16
+m_full.zero_grad()
+logits_big, _ = m_full(x_big)
+loss_big = F.cross_entropy(logits_big.reshape(-1, vocab_size), y_big.reshape(-1))
+loss_big.backward()
+
+# Four micro-batches of 4 with loss / 4
+m_acc.zero_grad()
+k_accum = 4
+acc_loss_val = 0.0
+for i in range(k_accum):
+    xm = x_big[i * 4 : (i + 1) * 4]
+    ym = y_big[i * 4 : (i + 1) * 4]
+    lm, _ = m_acc(xm)
+    micro_loss = F.cross_entropy(lm.reshape(-1, vocab_size), ym.reshape(-1))
+    (micro_loss / k_accum).backward()
+    acc_loss_val += micro_loss.item() / k_accum
+
+max_grad_diff = max(
+    (p1.grad - p2.grad).abs().max().item()
+    for p1, p2 in zip(m_full.parameters(), m_acc.parameters())
+)
+print(
+    f"full_loss={loss_big.item():.6f}, accum_loss={acc_loss_val:.6f}, "
+    f"max_grad_diff={max_grad_diff:.2e}"
+)
+```
+
+```text title="Output"
+full_loss=3.836067, accum_loss=3.836067, max_grad_diff=2.98e-08
+```
+
+The losses and every single parameter gradient match down to $\sim 10^{-6}$ (pure IEEE-754 summation rounding), proving you can scale effective batch size arbitrarily without changing the optimization trajectory.
+
+**Common mistakes:**
+
+- Using `model.modules()` to collect decay/no-decay parameters without deduplicating weight-tied tensors, causing `ValueError: some parameters appear in more than one parameter group` or double-updating the embedding matrix.
+- Forgetting to divide `micro_loss` by `k_accum`, which inflates gradients $K\times$ and triggers premature gradient clipping.
+
+---
+
+### Example 3 — Monitor warmup, cosine decay, and gradient clipping on MiniGPT
+
+**Goal:** Measure pre-clip vs. post-clip global gradient norms during pre-training and verify that clipping caps an injected spike without changing the gradient direction.
+
+#### Step 1 — Inspect cosine warmup checkpoints and real gradient norms
+
+Run 20 steps on a fresh tiny `MiniGPT` while logging the pre-clip global norm returned by `clip_grad_norm_` and checking how often the 1.0 ceiling engages.
+
+```python
+torch.manual_seed(42)
+m_clip = MiniGPT(vocab_size=vocab_size, d_model=32, n_layers=2, n_q=4, n_kv=2)
+opt_clip = build_selective_adamw(m_clip, lr=6e-3, weight_decay=0.05)
+
+pre_norms = []
+clipped_count = 0
+for step in range(1, 21):
+    lr = cosine_warmup_lr(
+        step, warmup_steps=5, total_steps=20, max_lr=6e-3, min_lr=6e-4
+    )
+    for g in opt_clip.param_groups:
+        g["lr"] = lr
+    opt_clip.zero_grad()
+    xb, yb = sample_batch(train_ids, batch_size=12, seq_len=32)
+    logits, _ = m_clip(xb)
+    loss = F.cross_entropy(logits.reshape(-1, vocab_size), yb.reshape(-1))
+    loss.backward()
+    raw_norm = float(nn.utils.clip_grad_norm_(m_clip.parameters(), max_norm=1.0))
+    pre_norms.append(raw_norm)
+    if raw_norm > 1.0:
+        clipped_count += 1
+    opt_clip.step()
+
+print(
+    f"min_norm={min(pre_norms):.3f}, max_norm={max(pre_norms):.3f}, "
+    f"clipped_steps={clipped_count}/20"
+)
+```
+
+```text title="Output"
+min_norm=0.290, max_norm=1.292, clipped_steps=4/20
+```
+
+#### Step 2 — Prove clipping preserves gradient direction while capping magnitude
+
+Inject a synthetic $20\times$ spike into the gradients, clip to `max_norm=1.0`, and verify cosine similarity stays $1.000000$ while the post-clip norm is exactly `1.0000`.
+
+```python
+for p in m_clip.parameters():
+    if p.grad is not None:
+        p.grad.mul_(20.0)
+
+before_vec = torch.cat([p.grad.reshape(-1) for p in m_clip.parameters()])
+before_norm = float(nn.utils.clip_grad_norm_(m_clip.parameters(), max_norm=1.0))
+after_vec = torch.cat([p.grad.reshape(-1) for p in m_clip.parameters()])
+cos_sim = float(F.cosine_similarity(before_vec.unsqueeze(0), after_vec.unsqueeze(0)))
+print(
+    f"before_norm={before_norm:.3f}, after_norm={after_vec.norm().item():.4f}, "
+    f"cosine_sim={cos_sim:.6f}"
+)
+```
+
+```text title="Output"
+before_norm=7.301, after_norm=1.0000, cosine_sim=1.000007
+```
+
+Because `clip_grad_norm_` multiplies every parameter's gradient by the same scalar $\min(1, \text{max\_norm}/\|g\|_2)$, it shrinks step length without rotating the descent direction.
+
+**Common mistakes:**
+
+- Calling `clip_grad_norm_` *after* `optimizer.step()` instead of between `.backward()` and `.step()`.
+- Clipping per-tensor (`clip_grad_value_`) instead of global $L_2$ norm, which distorts the relative update direction across layers.
+
+---
+
+### Example 4 — Compute Chinchilla token budgets and over-training trade-offs
+
+**Goal:** Compare a Chinchilla compute-optimal model against an inference-optimized over-trained model that targets the exact same validation loss.
+
+#### Step 1 — Compute optimal allocation for a $C = 10^{22}$ FLOP run
+
+Find the Chinchilla-optimal parameter count $N^*$, token count $D^*$, and predicted loss $L^*$ at $10^{22}$ FLOPs.
+
+```python
+c_budget = 1e22
+n_opt_22, d_opt_22, l_opt_22 = optimal_n_d(c_budget)
+print(
+    f"Chinchilla optimal @ 1e22 FLOPs: N*={n_opt_22 / 1e9:.2f}B, "
+    f"D*={d_opt_22 / 1e9:.1f}B, ratio={d_opt_22 / n_opt_22:.1f}, L*={l_opt_22:.4f}"
+)
+```
+
+```text title="Output"
+Chinchilla optimal @ 1e22 FLOPs: N*=9.05B, D*=184.3B, ratio=20.4, L*=2.1411
+```
+
+#### Step 2 — Solve for the token budget needed if we shrink the model $4\times$ for faster serving
+
+Suppose serving latency forces us to deploy a model with $N_{\text{small}} = N^* / 4$. Solve $L(N_{\text{small}}, D_{\text{over}}) = L^*$ for $D_{\text{over}}$ and see how many extra training FLOPs that costs.
+
+```python
+n_small = n_opt_22 / 4.0
+rem = l_opt_22 - E_FLOOR - A_COEF / (n_small**ALPHA)
+if rem > 0:
+    d_over = (B_COEF / rem) ** (1.0 / BETA)
+    c_over = 6.0 * n_small * d_over
+    print(
+        f"4x smaller N={n_small / 1e9:.2f}B needs D={d_over / 1e9:.1f}B "
+        f"({d_over / n_small:.0f} tok/param), training compute={c_over / c_budget:.2f}x"
+    )
+```
+
+```text title="Output"
+4x smaller N=2.26B needs D=3291.1B (1455 tok/param), training compute=4.47x
+```
+
+You pay about $4.5\times$ more one-time training compute to reach the same loss with a $4\times$ smaller model—a bargain whenever inference volume is large!
+
+**Common mistakes:**
+
+- Treating $D = 20N$ as a hard ceiling; modern serving-first models routinely train at $100N$–$2{,}000N$ tokens because loss keeps decreasing smoothly past $20N$.
+- Using $2ND$ instead of $6ND$ for training FLOPs (forgetting the backward pass takes $\sim 2\times$ the forward pass).
+
+---
+
+### Example 5 — Prove bit-level KV-cache equivalence and measure cache memory
+
+**Goal:** Verify that prefill + step-by-step KV-cached decoding on `MiniGPT` produces bit-equivalent logits (`torch.allclose`) to an uncached full-sequence pass, expose the silent RoPE `start_pos=0` bug, and compute exact KV-cache memory.
+
+#### Step 1 — Assert exact equivalence between uncached pass and prefill + cached decode
+
+Take a 24-character review slice from `val_ids`, prefill the first 12 tokens, then decode tokens 12 through 23 one by one with `start_pos=t`.
+
+```python
+model.eval()
+seq_test = val_ids[:24].unsqueeze(0)
+
+with torch.no_grad():
+    full_logits, _ = model(seq_test, start_pos=0)
+
+    # Phase 1: Prefill first 12 tokens
+    prefill_logits, caches = model(seq_test[:, :12], start_pos=0)
+    pieces = [prefill_logits]
+
+    # Phase 2: Cached decode one token at a time with correct RoPE offset
+    for pos in range(12, 24):
+        step_logits, caches = model(
+            seq_test[:, pos : pos + 1], kv_caches=caches, start_pos=pos
+        )
+        pieces.append(step_logits)
+    cached_logits = torch.cat(pieces, dim=1)
+
+max_diff = (full_logits - cached_logits).abs().max().item()
+print(
+    f"max_abs_diff={max_diff:.2e}, "
+    f"allclose(atol=1e-4)={torch.allclose(full_logits, cached_logits, atol=1e-4)}"
+)
+k_shape = tuple(caches[0][0].shape)
+v_shape = tuple(caches[0][1].shape)
+print(f"cache shape per layer: K={k_shape}, V={v_shape}")
+```
+
+```text title="Output"
+max_abs_diff=2.62e-06, allclose(atol=1e-4)=True
+cache shape per layer: K=(1, 2, 24, 12), V=(1, 2, 24, 12)
+```
+
+#### Step 2 — Expose the silent RoPE offset bug and calculate cache bytes
+
+Re-run the exact same cached loop with `start_pos=0` on every decode step to see how silently it corrupts logits, then compute exact byte usage of our `MiniGPT` KV-cache.
+
+```python
+with torch.no_grad():
+    _, bad_caches = model(seq_test[:, :12], start_pos=0)
+    bad_pieces = [prefill_logits]
+    for pos in range(12, 24):
+        bad_step, bad_caches = model(
+            seq_test[:, pos : pos + 1], kv_caches=bad_caches, start_pos=0
+        )
+        bad_pieces.append(bad_step)
+    bad_logits = torch.cat(bad_pieces, dim=1)
+
+bad_diff = (full_logits - bad_logits).abs().max().item()
+actual_bytes = sum(
+    k.numel() * k.element_size() + v.numel() * v.element_size() for k, v in caches
+)
+formula_bytes = 2 * 1 * model.n_layers * model.n_kv * model.head_dim * 24 * 4
+print(f"with start_pos=0 bug: max_abs_diff={bad_diff:.3f} (no error raised!)")
+print(f"actual KV bytes={actual_bytes}, formula={formula_bytes}")
+```
+
+```text title="Output"
+with start_pos=0 bug: max_abs_diff=3.610 (no error raised!)
+actual KV bytes=9216, formula=9216
+```
+
+Notice why that RoPE bug is so dangerous in real codebases: PyTorch raises **no exception**, shapes match perfectly, and yet every decode logit drifts by a huge margin because every new token is rotated as if it stood at position `0`!
+
+**Common mistakes:**
+
+- Forgetting `start_pos` when slicing `rope_cos` and `rope_sin` during cached decoding.
+- Applying an upper-triangular causal mask to a `seq_len=1` decode query against `total_len` keys (a single new token at the end must attend to **all** cached keys, so no future keys exist to mask!).
+
+---
+
+### Example 6 — Compare decoding strategies and beam search on MiniGPT
+
+**Goal:** Generate review continuations from `MiniGPT` using KV-cached decoding across Greedy, Temperature, Top-k, Top-p, Min-p, Repetition Penalty, and length-normalized Beam Search, and compare distinct-2 diversity against mean per-token log-probability.
+
+#### Step 1 — Implement KV-cached stochastic decoding and beam search
+
+Write two compact decoders (`generate_cached` and `beam_search_cached`) using our verified logit warpers and KV-cache.
+
+```python
+@torch.no_grad()
+def generate_cached(
+    model: MiniGPT,
+    prompt_str: str,
+    max_new: int = 42,
+    temperature: float = 1.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+    rep_penalty: float = 1.0,
+    greedy: bool = False,
+    seed: int = 42,
+) -> tuple[str, float]:
+    model.eval()
+    gen = torch.Generator().manual_seed(seed)
+    ids = [stoi[c] for c in prompt_str]
+    x = torch.tensor([ids], dtype=torch.long)
+    logits, caches = model(x, start_pos=0)
+    log_probs_sum = 0.0
+    for _ in range(max_new):
+        nxt_logits = logits[0, -1].clone()
+        base_logp = F.log_softmax(nxt_logits, dim=-1)
+        if rep_penalty != 1.0:
+            nxt_logits = apply_repetition_penalty(nxt_logits, ids, rep_penalty)
+        if greedy:
+            nxt = int(nxt_logits.argmax().item())
+        else:
+            nxt_logits = apply_temperature(nxt_logits, temperature)
+            if top_k > 0:
+                nxt_logits = apply_top_k(nxt_logits, top_k)
+            if top_p < 1.0:
+                nxt_logits = apply_top_p(nxt_logits, top_p)
+            if min_p > 0.0:
+                nxt_logits = apply_min_p(nxt_logits, min_p)
+            probs = F.softmax(nxt_logits, dim=-1)
+            nxt = int(torch.multinomial(probs, num_samples=1, generator=gen).item())
+        log_probs_sum += float(base_logp[nxt].item())
+        ids.append(nxt)
+        logits, caches = model(
+            torch.tensor([[nxt]], dtype=torch.long),
+            kv_caches=caches,
+            start_pos=len(ids) - 1,
+        )
+    text = "".join(itos[i] for i in ids)
+    return text, log_probs_sum / max_new
+
+
+@torch.no_grad()
+def beam_search_cached(
+    model: MiniGPT,
+    prompt_str: str,
+    max_new: int = 42,
+    beam_width: int = 4,
+    len_penalty: float = 0.7,
+) -> tuple[str, float]:
+    model.eval()
+    init_ids = [stoi[c] for c in prompt_str]
+    logits, init_caches = model(torch.tensor([init_ids], dtype=torch.long), start_pos=0)
+    # Each beam: (raw_logp, ids, next_logits, caches)
+    beams = [(0.0, init_ids, logits[0, -1], init_caches)]
+    for _ in range(max_new):
+        candidates = []
+        for score, seq, nxt_logits, caches in beams:
+            logp = F.log_softmax(nxt_logits, dim=-1)
+            top_lp, top_ids = torch.topk(logp, beam_width)
+            for lp, tid in zip(top_lp.tolist(), top_ids.tolist()):
+                new_seq = seq + [tid]
+                gen_len = len(new_seq) - len(init_ids)
+                norm_score = (score + lp) / (gen_len**len_penalty)
+                candidates.append((norm_score, score + lp, new_seq, tid, caches))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        next_beams = []
+        for _, raw_lp, new_seq, tid, prev_caches in candidates[:beam_width]:
+            out_logits, new_caches = model(
+                torch.tensor([[tid]], dtype=torch.long),
+                kv_caches=prev_caches,
+                start_pos=len(new_seq) - 1,
+            )
+            next_beams.append((raw_lp, new_seq, out_logits[0, -1], new_caches))
+        beams = next_beams
+    best_raw, best_seq, _, _ = beams[0]
+    return "".join(itos[i] for i in best_seq), best_raw / max_new
+
+
+def distinct_2(text: str) -> float:
+    bigrams = [text[i : i + 2] for i in range(len(text) - 1)]
+    return len(set(bigrams)) / max(1, len(bigrams))
+```
+
+#### Step 2 — Benchmark all decoding modes on `"great "`
+
+Compare mean model log-probability (fluency/confidence) against distinct-2 ratio (diversity) across seven decoders.
+
+```python
+configs = [
+    ("Greedy", dict(greedy=True)),
+    ("Temp 0.6", dict(temperature=0.6)),
+    ("Temp 1.3", dict(temperature=1.3)),
+    ("Top-k (k=5)", dict(temperature=0.9, top_k=5)),
+    ("Top-p (0.85)", dict(temperature=0.9, top_p=0.85)),
+    ("Min-p (0.10)", dict(temperature=0.9, min_p=0.10)),
+    ("Top-p+RepPen", dict(temperature=0.9, top_p=0.85, rep_penalty=1.18)),
+]
+
+for label, kwargs in configs:
+    txt, avg_lp = generate_cached(model, "great ", max_new=36, **kwargs)
+    snippet = txt.replace("\n", " ")[:36]
+    print(
+        f"{label:13s} | lp={avg_lp:6.2f} | d2={distinct_2(txt):.2f} | '{snippet}'"
+    )
+
+beam_txt, beam_lp = beam_search_cached(model, "great ", max_new=36, beam_width=4)
+print(
+    f"{'Beam (B=4)':13s} | lp={beam_lp:6.2f} | d2={distinct_2(beam_txt):.2f} | "
+    f"'{beam_txt.replace(chr(10), ' ')[:36]}'"
+)
+```
+
+```text title="Output"
+Greedy        | lp= -0.83 | d2=0.22 | 'great the the the the the the the th'
+Temp 0.6      | lp= -1.45 | d2=0.71 | 'great ad thas. the weld. the dele it'
+Temp 1.3      | lp= -2.29 | d2=0.83 | 'great e athabk pagey, turs tove ov. '
+Top-k (k=5)   | lp= -1.58 | d2=0.76 | 'great ad thas. the wely. wome whe it'
+Top-p (0.85)  | lp= -1.81 | d2=0.76 | 'great fhathas. pat at turery in o it'
+Min-p (0.10)  | lp= -1.65 | d2=0.80 | 'great fhathas. the weld for ave omit'
+Top-p+RepPen  | lp= -1.97 | d2=0.93 | 'great fhas. bor at we turs meved mum'
+Beam (B=4)    | lp= -0.83 | d2=0.22 | 'great the the the the the the the th'
+```
+
+Look at the classic trade-off in black and white: **Greedy** and **Beam search** chase the highest mean log-probability (`-0.83`) and fall straight into a `'the the the'` repetition loop (`d2=0.22`), while **Min-p (0.10)** (`d2=0.80`, `lp=-1.65`) and **Top-p + Repetition Penalty** (`d2=0.93`) break the loop cleanly without letting high-temperature tail noise (`Temp 1.3`, `lp=-2.29`) overwhelm the distribution.
+
+**Common mistakes:**
+
+- Applying `temperature` *after* `top_p` or `min_p` when you intended to reshape the candidate pool first—order matters: apply repetition penalty, then temperature, then truncation (`top_k` / `top_p` / `min_p`), then `softmax`.
+- Comparing raw cumulative log-probabilities in beam search without length normalization when sequences can terminate early on an end-of-sequence token.
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Comparing perplexity across different tokenizers | Larger-vocabulary model looks worse even when it compresses text better | Convert total NLL to **bits-per-byte (BPB)** using `len(text.encode("utf-8"))` |
+| Applying weight decay to 1D RMSNorm weights or biases | Under-fitting or shrunken activation scales during pre-training | Split AdamW into `ndim >= 2` (`weight_decay > 0`) and `ndim < 2` (`weight_decay = 0.0`) |
+| Forgetting `/ K` in gradient accumulation | Effective gradient is $K\times$ too large; clipping fires constantly | Scale each micro-batch by `(loss / accum_steps).backward()` |
+| Missing `start_pos` in RoPE during cached decode | No error raised, but cached decode logits silently diverge from full pass | Slice `rope_cos[start_pos : start_pos + T]` and test with `torch.allclose` |
+| Masking `cumprobs > p` in top-p without shift-right | Top-1 token gets masked to `-inf` when $p_{\max} \gt p$, causing `NaN` | Shift the boolean removal mask right by 1 and set index 0 to `False` |
+| Dividing negative logits by $\theta \gt 1$ in repetition penalty | Repeated negative-logit tokens become *more* likely instead of less | Divide when $z_i \gt 0$, **multiply** when $z_i \le 0$ |
+| Applying causal upper-triangle mask during `T = 1` cached decode | New token masks out past keys or crashes on rectangular shape | Apply causal masking only when `seq_len > 1` using offset positions |
+| Double-counting tied `tok_emb` / `lm_head` weights in AdamW | `ValueError` in optimizer init or duplicated decay | Iterate `model.named_parameters()` (which deduplicates shared tensors automatically) |
+
+## Where this is used beyond data science
+
+- **IDE code completion engines:** Low-latency inline autocomplete depends on KV-caching the open file prefix during prefill so every keystroke only decodes a tiny suffix at low temperature ($T \approx 0.1$–$0.2$) or greedy/beam decoding.
+- **Real-time speech transcription and captioning:** Autoregressive audio-to-text decoders (such as Whisper) pair encoder-decoder KV-caches with length-normalized beam search and repetition suppression to prevent hallucinated loops during silence.
+- **Structured API and JSON generation:** Production LLM servers combine KV-cached decode with logit-masking warpers (constrained decoding) right beside top-p/min-p sampling so outputs strictly obey JSON schemas or regex grammars.
+- **Edge and mobile inference runtimes:** On laptops and phones, GQA KV-cache sizing determines the maximum context window that fits in unified RAM, driving teams to deploy over-trained smaller models ($D \gg 20N$) rather than Chinchilla-optimal giants.
+
+## Summary
+
+- **Next-token prediction** shifts every sequence by one position (`x[:, :-1]` $\to$ `x[:, 1:]`) under **teacher forcing** and minimizes average cross-entropy $\mathcal{L}$.
+- **Perplexity** ($\exp\mathcal{L}$) measures effective branching factor for one fixed tokenizer; **bits-per-byte (BPB)** normalizes by UTF-8 byte count so any two tokenizers can be compared fairly.
+- Stable LLM pre-training combines **selective AdamW weight decay** (2D+ matrices only), **linear warmup + cosine LR decay**, **global $L_2$ gradient clipping**, and **gradient accumulation** (`loss / K`).
+- **Chinchilla scaling laws** predict compute-optimal pre-training at $D^* \approx 20 N$ under $C \approx 6ND$, while inference-heavy deployments intentionally **over-train** smaller models far past $20N$.
+- **KV-caching** splits inference into parallel **prefill** and sequential **decode**, cutting cumulative attention work from $O(T^3)$ to $O(T^2)$—provided RoPE receives the exact `start_pos` offset and `torch.allclose` verifies equivalence.
+- Decoding controls the fluency-versus-diversity trade-off: **greedy** and **beam search** maximize sequence probability, while **temperature**, **top-k**, **top-p** (with the shift-right rule), **min-p**, and sign-aware **repetition penalty** shape stochastic sampling.
+
+## Self-check questions
+
+**Q1.** Why does shifting a sequence of length $T + 1$ into `x[:, :-1]` and `x[:, 1:]` produce $T$ training targets in a single forward pass without leaking future tokens?
+
+<details>
+<summary>Answer</summary>
+
+Because the causal attention mask sets attention weights for every key position $j \gt i$ to $-\infty$ (probability $0$). Thus position $i$'s output representation depends strictly on tokens $0, \dots, i$ and is legitimately supervised to predict token $i + 1$, giving $T$ parallel next-token predictions per sequence via teacher forcing.
+
+</details>
+
+**Q2.** Model X uses a byte tokenizer ($1.0$ token/byte) and scores $\text{PPL} = 2.0$. Model Y uses a subword tokenizer ($0.25$ tokens/byte) and scores $\text{PPL} = 16.0$. Which model compresses the text better?
+
+<details>
+<summary>Answer</summary>
+
+They are tied! For Model X, $\text{BPB} = \log_2(2.0) \times 1.0 = 1.0$ bit/byte. For Model Y, $\text{BPB} = \log_2(16.0) \times 0.25 = 4.0 \times 0.25 = 1.0$ bit/byte. Perplexity depends on token granularity, whereas BPB measures true compression per UTF-8 byte.
+
+</details>
+
+**Q3.** Why should AdamW exclude 1D `RMSNorm.weight` scales and biases from decoupled weight decay?
+
+<details>
+<summary>Answer</summary>
+
+`RMSNorm` scale vectors are initialized near $1.0$ to control activation magnitude, and biases simply shift centers. Decaying 1D gains toward $0.0$ suppresses the residual stream's signal strength and hurts optimization rather than regularizing matrix complexity.
+
+</details>
+
+**Q4.** How do you verify that your gradient accumulation loop ($K$ micro-batches of size $b$) is mathematically identical to a single batch of size $K \cdot b$?
+
+<details>
+<summary>Answer</summary>
+
+Clone the model weights, run one forward/backward pass on the full $K \cdot b$ batch, and on the clone zero gradients once, run $K$ micro-batches calling `(loss / K).backward()`, and assert that every parameter's `.grad` matches within floating-point tolerance (`~1e-6`). (Note: this exact equivalence assumes no batch-dependent layers like BatchNorm; Transformers use per-token RMSNorm/LayerNorm.)
+
+</details>
+
+**Q5.** Why is dense Transformer training compute approximated as $C \approx 6 N D$ instead of $2 N D$?
+
+<details>
+<summary>Answer</summary>
+
+Each matrix multiply requires about 2 FLOPs per parameter per token (one multiply, one add) during the forward pass ($2ND$). The backward pass computes gradients with respect to both activations ($2ND$) and weights ($2ND$), adding $4ND$ for a total of $6ND$ FLOPs.
+
+</details>
+
+**Q6.** Under what business condition is it rational to violate Chinchilla's $D \approx 20N$ rule and train a smaller model on $200N$ tokens?
+
+<details>
+<summary>Answer</summary>
+
+When inference demand is high. Over-training a smaller model costs more one-time training FLOPs to reach the same loss, but yields lower latency, smaller KV-caches, and much lower serving cost across millions or billions of production queries.
+
+</details>
+
+**Q7.** Why is the prefill phase compute-bound while the KV-cached decode phase is memory-bandwidth-bound?
+
+<details>
+<summary>Answer</summary>
+
+Prefill multiplies large matrices (`P` prompt tokens at once), reusing every loaded weight across `P` tokens (high arithmetic intensity). Decode processes only 1 token per step, so the GPU or CPU spends most of its time streaming every model weight and the entire KV-cache from memory for a tiny vector-matrix product.
+
+</details>
+
+**Q8.** What goes wrong if you omit `start_pos` in RoPE during KV-cached decoding, and how do you catch it in automated tests?
+
+<details>
+<summary>Answer</summary>
+
+Every newly decoded token gets rotated by angle `0` instead of its true position `t`, silently breaking relative-position dot products without raising any runtime error. Always write an automated test asserting `torch.allclose` between an uncached full-sequence forward pass and a prefill + cached decode pass.
+
+</details>
+
+**Q9.** Explain the shift-right rule in top-$p$ (nucleus) sampling.
+
+<details>
+<summary>Answer</summary>
+
+After sorting tokens by descending probability and computing `cumprobs`, marking `cumprobs > p` would wrongly exclude the first token that pushes the cumulative mass past `p` (and would exclude *all* tokens whenever $p_{(1)} \gt p$). Shifting the boolean removal mask right by 1 and setting position `0` to `False` guarantees the nucleus always contains at least the top token and always reaches cumulative probability $\ge p$.
+
+</details>
+
+**Q10.** How does min-$p$ sampling adapt to model confidence differently from top-$k$?
+
+<details>
+<summary>Answer</summary>
+
+Top-$k$ always keeps a rigid count of $k$ tokens regardless of how peaked or flat the distribution is. Min-$p$ sets a dynamic floor $p_{\min} \cdot p_{\max}$ proportional to the top token's probability—keeping only 1–2 tokens when the model is highly confident ($p_{\max}$ near 1) and automatically widening the candidate set when probability is spread across many plausible continuations.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m57" />
+
+## Next steps
+
+- Practice every concept from scratch with 25 graded problems in [57. Pre-training, KV-cache and decoding — Exercises](/llms/57-pretraining-and-decoding/exercises/).
+- Build and benchmark a complete end-to-end review language model in [57. Pre-training, KV-cache and decoding — Mini-project](/llms/57-pretraining-and-decoding/project/).
+- Keep formulas, logit warpers, and KV-cache sizing equations handy on the [57. Pre-training, KV-cache and decoding — Cheat sheet](/llms/57-pretraining-and-decoding/cheatsheet/).
+- Continue to [58. Supervised fine-tuning and LoRA](/llms/58-sft-and-lora/) to adapt your pre-trained model to follow instructions efficiently.

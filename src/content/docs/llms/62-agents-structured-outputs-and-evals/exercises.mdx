@@ -1,0 +1,2021 @@
+---
+title: "62. Structured outputs, agents and LLM evaluation — Exercises"
+description: Practice Pydantic v2 strict structured outputs, bounded repair loops, provider-agnostic LLM fixtures, allowlisted ReAct tool-calling agents, deterministic faithfulness checks, Cohen's kappa judge calibration, and CI cost-latency regression gates across 25 graded exercises.
+sidebar:
+  order: 2
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+These 25 exercises reinforce every pattern from [module 62](/llms/62-agents-structured-outputs-and-evals/): strict Pydantic v2 contracts, bounded repair loops, provider-agnostic adapters, allowlisted ReAct tools and confirmation gates, deterministic faithfulness evaluators, LLM-as-a-judge bias audits with Cohen's $\kappa$, and CI regression gates. Each exercise runs in a fresh namespace after the shared setup block below.
+
+## Setup
+
+Run this block once before solving the exercises. It loads `data/products.csv`, `data/reviews.csv`, and `data/customers.csv` and imports Pydantic v2 and NumPy.
+
+```python setup
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+products_df = pd.read_csv("data/products.csv")
+reviews_df = pd.read_csv("data/reviews.csv", keep_default_na=False)
+customers_df = pd.read_csv("data/customers.csv")
+```
+
+## Warm-up
+
+### M62-W01 · Enforce a strict Pydantic schema with `extra="forbid"`
+
+<Badge text="Warm-up" variant="tip" />
+
+Write a Pydantic v2 model `ProductSentiment` with `ConfigDict(extra="forbid")` and fields `product_id` (matching `^P\d{3}$`), `sentiment` (`Literal["positive", "neutral", "negative"]`), and `confidence` (`float` in $[0, 1]$). Validate a clean JSON payload for `P001` and verify that adding an extra key `"note"` raises `ValidationError`.
+
+```text title="Expected output"
+Valid: P001 positive 0.91
+Extra key blocked: extra_forbidden
+```
+
+```python norun title="Starter"
+clean_json = '{"product_id": "P001", "sentiment": "positive", "confidence": 0.91}'
+dirty_json = (
+    '{"product_id": "P001", "sentiment": "positive", "confidence": 0.91, "note": "ok"}'
+)
+# TODO: define ProductSentiment with extra="forbid" and validate both payloads
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Attach `model_config = ConfigDict(extra="forbid")` on the `BaseModel` subclass and use `Field(pattern=..., ge=..., le=...)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Catch `ValidationError` on `dirty_json` and inspect `exc.errors()[0]["type"]`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class ProductSentiment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    sentiment: Literal["positive", "neutral", "negative"]
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+clean_json = '{"product_id": "P001", "sentiment": "positive", "confidence": 0.91}'
+dirty_json = (
+    '{"product_id": "P001", "sentiment": "positive", '
+    '"confidence": 0.91, "note": "ok"}'
+)
+
+valid = ProductSentiment.model_validate_json(clean_json)
+print(f"Valid: {valid.product_id} {valid.sentiment} {valid.confidence}")
+
+err_type = ""
+try:
+    ProductSentiment.model_validate_json(dirty_json)
+except ValidationError as exc:
+    err_type = exc.errors()[0]["type"]
+print(f"Extra key blocked: {err_type}")
+
+assert valid.product_id == "P001"
+assert err_type == "extra_forbidden"
+```
+
+```text title="Output"
+Valid: P001 positive 0.91
+Extra key blocked: extra_forbidden
+```
+
+**How it works:**
+
+1. `ConfigDict(extra="forbid")` instructs Pydantic to reject any key not declared on the model.
+2. `model_validate_json()` parses JSON and enforces regex, `Literal`, and numeric range constraints in one pass.
+
+</details>
+
+### M62-W02 · Predict the validation errors on malformed review JSON
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: read the `TicketTag` model and malformed JSON string below without running Python first. Predict how many validation errors Pydantic collects and which field names fail, then verify your prediction.
+
+**Acceptance criteria:**
+
+- Write down the exact number of validation errors and the sorted list of failing field names before running the code.
+- Your prediction matches the Output in the solution.
+
+```python norun title="Starter"
+class TicketTag(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    review_id: str = Field(pattern=r"^R\d{5}$")
+    rating: int = Field(ge=1, le=5)
+    urgent: bool
+
+
+bad_payload = '{"review_id": "R17", "rating": 7, "urgent": true, "extra_flag": 1}'
+# TODO: predict error count and failing field names, then validate
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check every field in `bad_payload` independently: `review_id` needs 5 digits, `rating` must be $\le 5$, and `extra="forbid"` rejects unknown keys.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class TicketTag(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    review_id: str = Field(pattern=r"^R\d{5}$")
+    rating: int = Field(ge=1, le=5)
+    urgent: bool
+
+
+bad_payload = '{"review_id": "R17", "rating": 7, "urgent": true, "extra_flag": 1}'
+fields: list[str] = []
+try:
+    TicketTag.model_validate_json(bad_payload)
+except ValidationError as exc:
+    fields = sorted(str(err["loc"][0]) for err in exc.errors())
+
+print(f"Error count: {len(fields)}")
+print(f"Failing fields: {fields}")
+
+assert len(fields) == 3
+assert fields == ["extra_flag", "rating", "review_id"]
+```
+
+```text title="Output"
+Error count: 3
+Failing fields: ['extra_flag', 'rating', 'review_id']
+```
+
+**How it works:**
+
+1. Pydantic validates all fields before raising `ValidationError`, collecting all 3 issues in one pass: `review_id` fails the 5-digit regex, `rating` exceeds `le=5`, and `extra_flag` triggers `extra_forbidden`.
+2. Returning all field errors at once lets a repair prompt fix multiple mistakes in a single retry.
+
+</details>
+
+### M62-W03 · Strip markdown JSON fences before validation
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `extract_json_block(text: str) -> str` to extract a JSON object wrapped inside prose and triple-backtick ```` ```json ```` fences, then validate the extracted object with `PriceQuote`.
+
+```text title="Expected output"
+Extracted: P007 -> USD 299.99
+```
+
+```python norun title="Starter"
+raw_reply = (
+    "Sure! Here is the catalog entry:\n"
+    "```json\n"
+    '{"product_id": "P007", "unit_price": 299.99}\n'
+    "```\n"
+    "Let me know if you need anything else."
+)
+# TODO: write extract_json_block and validate into PriceQuote
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)` with a fallback to `find("{")` / `rfind("}")`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class PriceQuote(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    unit_price: float = Field(gt=0.0)
+
+
+def extract_json_block(text: str) -> str:
+    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    lo, hi = text.find("{"), text.rfind("}")
+    return text[lo : hi + 1].strip() if lo != -1 and hi > lo else text.strip()
+
+
+raw_reply = (
+    "Sure! Here is the catalog entry:\n"
+    "```json\n"
+    '{"product_id": "P007", "unit_price": 299.99}\n'
+    "```\n"
+    "Let me know if you need anything else."
+)
+quote = PriceQuote.model_validate_json(extract_json_block(raw_reply))
+print(f"Extracted: {quote.product_id} -> USD {quote.unit_price:.2f}")
+
+assert quote.product_id == "P007"
+assert quote.unit_price == 299.99
+```
+
+```text title="Output"
+Extracted: P007 -> USD 299.99
+```
+
+**How it works:**
+
+1. The regex extracts the fenced JSON body across newlines (`re.DOTALL`).
+2. `PriceQuote.model_validate_json()` still enforces strict typing after extraction.
+
+</details>
+
+### M62-W04 · Inspect `model_json_schema()` constraints
+
+<Badge text="Warm-up" variant="tip" />
+
+Define `ReviewFilterArgs` (`extra="forbid"`) with `product_id` (`^P\d{3}$`), `min_rating` (`int`, default `1`, `ge=1`, `le=5`), and `limit` (`int`, default `3`, `ge=1`, `le=10`). Print its JSON Schema's `required` list, `additionalProperties` value, and the `maximum` constraint on `limit`.
+
+```text title="Expected output"
+required=['product_id'], additionalProperties=False, limit_max=10
+```
+
+```python norun title="Starter"
+# TODO: define ReviewFilterArgs, call model_json_schema(), and print the three fields
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Fields with default values are omitted from `schema["required"]`; `limit`'s upper bound is stored at `schema["properties"]["limit"]["maximum"]`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class ReviewFilterArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    min_rating: int = Field(default=1, ge=1, le=5)
+    limit: int = Field(default=3, ge=1, le=10)
+
+
+schema = ReviewFilterArgs.model_json_schema()
+req = schema["required"]
+add_props = schema["additionalProperties"]
+lim_max = schema["properties"]["limit"]["maximum"]
+print(f"required={req}, additionalProperties={add_props}, limit_max={lim_max}")
+
+assert req == ["product_id"]
+assert add_props is False
+assert lim_max == 10
+```
+
+```text title="Output"
+required=['product_id'], additionalProperties=False, limit_max=10
+```
+
+**How it works:**
+
+1. Pydantic translates Python types and `Field` bounds directly into standard JSON Schema keywords (`required`, `pattern`, `minimum`, `maximum`, `additionalProperties`).
+2. Passing this schema to an LLM API documents the exact tool contract with zero hand-written JSON drift.
+
+</details>
+
+### M62-W05 · Compute token cost from a model pricing table
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `compute_run_cost(in_tokens, out_tokens, model, pricing)` using the pricing table below (USD per 1M tokens) and compute the cost for `3,500` input tokens and `420` output tokens on `"fast-mini"` and `"frontier-pro"`.
+
+```text title="Expected output"
+fast-mini: USD 0.001554
+frontier-pro: USD 0.014700
+```
+
+```python norun title="Starter"
+PRICING = {
+    "fast-mini": {"in": 0.30, "out": 1.20},
+    "frontier-pro": {"in": 3.00, "out": 10.00},
+}
+# TODO: implement compute_run_cost and print costs to 6 decimal places
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Cost in USD is `(in_tokens * rates["in"] + out_tokens * rates["out"]) / 1_000_000`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+PRICING = {
+    "fast-mini": {"in": 0.30, "out": 1.20},
+    "frontier-pro": {"in": 3.00, "out": 10.00},
+}
+
+
+def compute_run_cost(
+    in_tokens: int,
+    out_tokens: int,
+    model: str,
+    pricing: dict[str, dict[str, float]],
+) -> float:
+    rates = pricing[model]
+    return (in_tokens * rates["in"] + out_tokens * rates["out"]) / 1_000_000
+
+
+c_mini = compute_run_cost(3500, 420, "fast-mini", PRICING)
+c_pro = compute_run_cost(3500, 420, "frontier-pro", PRICING)
+print(f"fast-mini: USD {c_mini:.6f}")
+print(f"frontier-pro: USD {c_pro:.6f}")
+
+assert round(c_mini, 6) == 0.001554
+assert round(c_pro, 6) == 0.014700
+```
+
+```text title="Output"
+fast-mini: USD 0.001554
+frontier-pro: USD 0.014700
+```
+
+**How it works:**
+
+1. Output tokens typically cost $3\times$–$4\times$ more than input tokens, so separating input and output pricing is essential for accurate budget tracking.
+2. On identical token volumes, routing simple lookups to `fast-mini` cuts cost by more than $9\times$.
+
+</details>
+
+### M62-W06 · Build a tool allowlist guard
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `authorize_tool(name, allowlist, side_effect_tools, confirmed)` returning `"ALLOWED"`, `"NEEDS_CONFIRMATION"`, or `"DENIED"`. Evaluate it on `lookup_product`, `issue_store_credit` (unconfirmed and confirmed), and `drop_database`.
+
+```text title="Expected output"
+lookup_product -> ALLOWED
+issue_store_credit (unconfirmed) -> NEEDS_CONFIRMATION
+issue_store_credit (confirmed) -> ALLOWED
+drop_database -> DENIED
+```
+
+```python norun title="Starter"
+ALLOWLIST = {"lookup_product", "search_reviews", "issue_store_credit"}
+SIDE_EFFECTS = {"issue_store_credit"}
+# TODO: implement authorize_tool and evaluate the 4 test cases
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check allowlist membership first (`"DENIED"`), then check whether `name in side_effect_tools and name not in confirmed`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+ALLOWLIST = {"lookup_product", "search_reviews", "issue_store_credit"}
+SIDE_EFFECTS = {"issue_store_credit"}
+
+
+def authorize_tool(
+    name: str,
+    allowlist: set[str],
+    side_effect_tools: set[str],
+    confirmed: set[str],
+) -> str:
+    if name not in allowlist:
+        return "DENIED"
+    if name in side_effect_tools and name not in confirmed:
+        return "NEEDS_CONFIRMATION"
+    return "ALLOWED"
+
+
+tests = [
+    ("lookup_product", set(), "lookup_product"),
+    ("issue_store_credit", set(), "issue_store_credit (unconfirmed)"),
+    ("issue_store_credit", {"issue_store_credit"}, "issue_store_credit (confirmed)"),
+    ("drop_database", {"drop_database"}, "drop_database"),
+]
+results = []
+for name, conf, label in tests:
+    decision = authorize_tool(name, ALLOWLIST, SIDE_EFFECTS, conf)
+    results.append(decision)
+    print(f"{label} -> {decision}")
+
+assert results == ["ALLOWED", "NEEDS_CONFIRMATION", "ALLOWED", "DENIED"]
+```
+
+```text title="Output"
+lookup_product -> ALLOWED
+issue_store_credit (unconfirmed) -> NEEDS_CONFIRMATION
+issue_store_credit (confirmed) -> ALLOWED
+drop_database -> DENIED
+```
+
+**How it works:**
+
+1. Checking the allowlist first ensures even a misconfigured `confirmed` set can never authorize an unregistered tool like `drop_database`.
+2. Read-only tools proceed automatically while side-effect tools require explicit confirmation.
+
+</details>
+
+### M62-W07 · Verify cited review IDs against retrieved observations
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `audit_citations(cited_ids, observed_ids)` that returns the sorted list of fabricated IDs not present in `observed_ids` and a boolean `all_valid` (requiring at least one citation and zero fabricated IDs). Test on a grounded citation list and a list containing fabricated ID `R99999`.
+
+```text title="Expected output"
+Grounded: valid=True, fabricated=[]
+Hallucinated: valid=False, fabricated=['R99999']
+```
+
+```python norun title="Starter"
+observed = {"R01721", "R01762", "R01791"}
+# TODO: implement audit_citations and test both cases
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use a set difference `sorted(set(cited_ids) - observed_ids)` and check `bool(cited_ids) and not fabricated`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def audit_citations(
+    cited_ids: list[str], observed_ids: set[str]
+) -> tuple[bool, list[str]]:
+    fabricated = sorted(set(cited_ids) - observed_ids)
+    all_valid = len(cited_ids) > 0 and len(fabricated) == 0
+    return all_valid, fabricated
+
+
+observed = {"R01721", "R01762", "R01791"}
+ok1, fab1 = audit_citations(["R01721", "R01762"], observed)
+ok2, fab2 = audit_citations(["R01721", "R99999"], observed)
+
+print(f"Grounded: valid={ok1}, fabricated={fab1}")
+print(f"Hallucinated: valid={ok2}, fabricated={fab2}")
+
+assert ok1 is True and fab1 == []
+assert ok2 is False and fab2 == ["R99999"]
+```
+
+```text title="Output"
+Grounded: valid=True, fabricated=[]
+Hallucinated: valid=False, fabricated=['R99999']
+```
+
+**How it works:**
+
+1. Checking cited IDs against the exact `observed_ids` returned during that run (not merely the entire CSV!) catches both fake IDs and IDs guessed from model memory.
+
+</details>
+
+### M62-W08 · Fix the bug: why 80% raw agreement hides a broken judge
+
+<Badge text="Warm-up" variant="tip" />
+
+Fix the bug: the starter code below approves any LLM judge whose raw agreement is $\ge 0.80$, mistakenly approving an `"always pass"` rubber-stamp judge on an 80/20 human gold set. Add Cohen's $\kappa$ and require both `raw >= 0.80` and `kappa >= 0.65`.
+
+```text title="Expected output"
+Rubber-Stamp -> raw=0.80, kappa=0.000, approved=False
+Good Judge   -> raw=0.95, kappa=0.857, approved=True
+```
+
+```python norun title="Starter"
+human = [1] * 16 + [0] * 4
+rubber_stamp = [1] * 20
+good_judge = [1] * 15 + [0] + [0, 0, 0, 0]
+
+# BUG: raw agreement alone approves rubber_stamp!
+def approve_judge(y_true: list[int], y_pred: list[int]) -> bool:
+    raw = sum(a == b for a, b in zip(y_true, y_pred, strict=True)) / len(y_true)
+    return raw >= 0.80
+# TODO: compute Cohen's kappa and gate approval on raw >= 0.80 and kappa >= 0.65
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute $p_o$ (raw agreement) and $p_e = \sum_{k \in \{0, 1\}} p_{\text{true}}(k)\,p_{\text{pred}}(k)$, then $\kappa = (p_o - p_e) / (1 - p_e)$ (returning `0.0` when $1 - p_e = 0$).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+human = [1] * 16 + [0] * 4
+rubber_stamp = [1] * 20
+good_judge = [1] * 15 + [0] + [0, 0, 0, 0]
+
+
+def evaluate_judge(
+    y_true: list[int], y_pred: list[int]
+) -> tuple[float, float, bool]:
+    n = len(y_true)
+    po = sum(a == b for a, b in zip(y_true, y_pred, strict=True)) / n
+    pe = sum(
+        (y_true.count(k) / n) * (y_pred.count(k) / n) for k in (0, 1)
+    )
+    kappa = 0.0 if abs(1.0 - pe) < 1e-12 else (po - pe) / (1.0 - pe)
+    approved = po >= 0.80 and kappa >= 0.65
+    return po, kappa, approved
+
+
+r1, k1, ok1 = evaluate_judge(human, rubber_stamp)
+r2, k2, ok2 = evaluate_judge(human, good_judge)
+print(f"Rubber-Stamp -> raw={r1:.2f}, kappa={k1:.3f}, approved={ok1}")
+print(f"Good Judge   -> raw={r2:.2f}, kappa={k2:.3f}, approved={ok2}")
+
+assert ok1 is False and round(k1, 3) == 0.0
+assert ok2 is True and round(k2, 3) == 0.857
+```
+
+```text title="Output"
+Rubber-Stamp -> raw=0.80, kappa=0.000, approved=False
+Good Judge   -> raw=0.95, kappa=0.857, approved=True
+```
+
+**How it works:**
+
+1. For `rubber_stamp`, $p_o = 0.80$ and $p_e = 0.80 \times 1.0 + 0.20 \times 0.0 = 0.80$, yielding $\kappa = 0.000$.
+2. Requiring $\kappa \ge 0.65$ blocks the broken judge while approving `good_judge` ($\kappa = 0.857$).
+
+</details>
+
+## Core
+
+### M62-C01 · Implement a bounded validation and error-feedback repair loop
+
+<Badge text="Core" variant="note" />
+
+Write `repair_structured_output(client_fn, prompt, model_cls, max_retries=2)` where `client_fn(messages)` returns raw text. On each `ValidationError`, append the exact error string to `messages` so the next attempt sees what failed. Test on (a) a payload that fixes itself on retry 2 and (b) a payload that never fixes itself and returns `None` after `max_retries`.
+
+```text title="Expected output"
+Case A: ok=True, attempts=3, product=P007
+Case B: ok=False, attempts=3, last_error_recorded=True
+```
+
+```python norun title="Starter"
+class DefectSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    severity: Literal["low", "medium", "high"]
+    citations: list[str] = Field(min_length=1)
+
+# TODO: implement repair_structured_output with error feedback and max_retries cap
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Loop for `attempt in range(1, max_retries + 2)` (1 initial call + `max_retries` repairs).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+When `ValidationError` is raised, append `{"role": "assistant", "content": raw}` and `{"role": "user", "content": f"Fix validation error: {msg}"}` to `messages`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class DefectSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    severity: Literal["low", "medium", "high"]
+    citations: list[str] = Field(min_length=1)
+
+
+def repair_structured_output(
+    client_fn: Callable[[list[dict[str, str]]], str],
+    prompt: str,
+    model_cls: type[BaseModel],
+    max_retries: int = 2,
+) -> tuple[BaseModel | None, int, list[dict[str, str]]]:
+    messages = [{"role": "user", "content": prompt}]
+    for attempt in range(1, max_retries + 2):
+        raw = client_fn(messages)
+        try:
+            return model_cls.model_validate_json(raw), attempt, messages
+        except ValidationError as exc:
+            err = exc.errors()[0]
+            loc = ".".join(str(x) for x in err["loc"]) or "json"
+            messages.append({"role": "assistant", "content": raw})
+            messages.append(
+                {"role": "user", "content": f"Fix {loc}: {err['msg']}"}
+            )
+    return None, max_retries + 1, messages
+
+
+def make_scripted(replies: list[str]) -> Callable[[list[dict[str, str]]], str]:
+    it = iter(replies)
+    return lambda _msgs: next(it)
+
+
+case_a_fn = make_scripted(
+    [
+        '{"product_id": "P007", "severity": "extreme", "citations": ["R01721"]}',
+        '{"product_id": "P007", "severity": "high", "citations": []}',
+        '{"product_id": "P007", "severity": "high", "citations": ["R01721"]}',
+    ]
+)
+case_b_fn = make_scripted(['{"product_id": "BAD"}'] * 5)
+
+res_a, att_a, _ = repair_structured_output(
+    case_a_fn, "Triage P007", DefectSummary, 2
+)
+res_b, att_b, msgs_b = repair_structured_output(
+    case_b_fn, "Triage bad", DefectSummary, 2
+)
+
+print(
+    f"Case A: ok={res_a is not None}, attempts={att_a}, "
+    f"product={res_a.product_id if res_a else None}"
+)
+print(
+    f"Case B: ok={res_b is not None}, attempts={att_b}, "
+    f"last_error_recorded={'Fix ' in msgs_b[-1]['content']}"
+)
+
+assert isinstance(res_a, DefectSummary) and att_a == 3
+assert res_b is None and att_b == 3
+```
+
+```text title="Output"
+Case A: ok=True, attempts=3, product=P007
+Case B: ok=False, attempts=3, last_error_recorded=True
+```
+
+**How it works:**
+
+1. `1 + max_retries` caps total LLM calls at 3 even when `case_b_fn` keeps returning invalid JSON.
+2. Each retry receives the exact failing field path and message in `messages`.
+
+</details>
+
+### M62-C02 · Build a provider-agnostic `LLMClient` protocol and offline fixture
+
+<Badge text="Core" variant="note" />
+
+Refactor a tightly coupled function into a provider-agnostic design: define `LLMRequest`, `LLMResponse`, an `LLMClient` `Protocol`, and `RecordingFixtureClient` that records every request. Run `classify_product_price("P003", client)` and verify the recorded request contains `"55-inch 4K Smart TV"` and `temperature=0.0`.
+
+```text title="Expected output"
+tier=flagship, calls=1, temp=0.0, name_in_prompt=True
+```
+
+```python norun title="Starter"
+# TODO: define LLMRequest, LLMResponse, LLMClient Protocol, RecordingFixtureClient
+# and classify_product_price(product_id, client)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Look up `products_df[products_df["product_id"] == product_id].iloc[0]` to populate the user prompt with product name and price.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+@dataclass(frozen=True)
+class LLMRequest:
+    messages: list[dict[str, str]]
+    temperature: float = 0.0
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    content: str
+    input_tokens: int
+    output_tokens: int
+
+
+class LLMClient(Protocol):
+    def generate(self, request: LLMRequest) -> LLMResponse: ...
+
+
+class RecordingFixtureClient:
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        self._queue = list(responses)
+        self.calls: list[LLMRequest] = []
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        self.calls.append(request)
+        return self._queue.pop(0)
+
+
+def classify_product_price(product_id: str, client: LLMClient) -> str:
+    row = products_df[products_df["product_id"] == product_id].iloc[0]
+    req = LLMRequest(
+        messages=[
+            {
+                "role": "user",
+                "content": f"{row['product']} costs USD {row['unit_price']:.2f}",
+            }
+        ],
+        temperature=0.0,
+    )
+    return client.generate(req).content
+
+
+client = RecordingFixtureClient([LLMResponse("flagship", 60, 4)])
+tier = classify_product_price("P003", client)
+prompt_text = client.calls[0].messages[0]["content"]
+print(
+    f"tier={tier}, calls={len(client.calls)}, temp={client.calls[0].temperature}, "
+    f"name_in_prompt={'55-inch 4K Smart TV' in prompt_text}"
+)
+
+assert tier == "flagship"
+assert len(client.calls) == 1
+assert "55-inch 4K Smart TV" in prompt_text
+```
+
+```text title="Output"
+tier=flagship, calls=1, temp=0.0, name_in_prompt=True
+```
+
+**How it works:**
+
+1. `classify_product_price` accepts any object matching the `LLMClient` protocol, so tests swap in `RecordingFixtureClient` with zero network I/O.
+2. Inspecting `client.calls` verifies prompt construction and deterministic decoding settings (`temperature=0.0`).
+
+</details>
+
+### M62-C03 · Generate JSON tool specifications from Pydantic argument models
+
+<Badge text="Core" variant="note" />
+
+Write `build_tool_spec(name, description, args_model)` returning the standard function-calling dict `{"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}`. Generate specs for two models (`LookupArgs` and `ReviewSearchArgs`) and verify both include `"additionalProperties": False`.
+
+```text title="Expected output"
+Specs built: ['lookup_product', 'search_reviews']
+All forbid extra properties: True
+```
+
+```python norun title="Starter"
+# TODO: define LookupArgs, ReviewSearchArgs, and build_tool_spec()
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Set `parameters` to `args_model.model_json_schema()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class LookupArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+
+
+class ReviewSearchArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    keyword: str = Field(default="", max_length=40)
+    limit: int = Field(default=3, ge=1, le=5)
+
+
+def build_tool_spec(
+    name: str, description: str, args_model: type[BaseModel]
+) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": args_model.model_json_schema(),
+        },
+    }
+
+
+specs = [
+    build_tool_spec("lookup_product", "Get price and category.", LookupArgs),
+    build_tool_spec("search_reviews", "Search product reviews.", ReviewSearchArgs),
+]
+names = [s["function"]["name"] for s in specs]
+all_forbid = all(
+    s["function"]["parameters"].get("additionalProperties") is False
+    for s in specs
+)
+print(f"Specs built: {names}")
+print(f"All forbid extra properties: {all_forbid}")
+
+assert names == ["lookup_product", "search_reviews"]
+assert all_forbid is True
+```
+
+```text title="Output"
+Specs built: ['lookup_product', 'search_reviews']
+All forbid extra properties: True
+```
+
+**How it works:**
+
+1. Deriving tool schemas directly from Pydantic models guarantees the schema shown to the LLM and the validator executed by host code can never drift apart.
+
+</details>
+
+### M62-C04 · Implement `lookup_product` and `search_reviews` tools over course CSVs
+
+<Badge text="Core" variant="note" />
+
+Implement `lookup_product(product_id)` and `search_reviews(product_id, keyword, limit=3)` over `products_df` and `reviews_df`. Run `lookup_product("P001")` and `search_reviews("P001", "battery", limit=3)` and verify `lookup_product("P999")` returns `{"found": False, "product_id": "P999"}`.
+
+```text title="Expected output"
+P001: Wireless Earbuds | USD 79.99 | mean_rating=3.80
+Battery matches (limit 3): ['R00010', 'R00070', 'R00078']
+Missing P999 found: False
+```
+
+```python norun title="Starter"
+# TODO: implement lookup_product and search_reviews using products_df and reviews_df
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Filter `reviews_df` with `sub["text"].str.lower().str.contains(keyword.lower(), regex=False)` and slice `.head(limit)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def lookup_product(product_id: str) -> dict[str, Any]:
+    rows = products_df[products_df["product_id"] == product_id]
+    if rows.empty:
+        return {"found": False, "product_id": product_id}
+    row = rows.iloc[0]
+    revs = reviews_df[reviews_df["product_id"] == product_id]
+    return {
+        "found": True,
+        "product_id": row["product_id"],
+        "product": row["product"],
+        "unit_price": float(row["unit_price"]),
+        "mean_rating": round(float(revs["rating"].mean()), 2),
+    }
+
+
+def search_reviews(
+    product_id: str, keyword: str = "", limit: int = 3
+) -> list[dict[str, Any]]:
+    sub = reviews_df[reviews_df["product_id"] == product_id]
+    if keyword:
+        sub = sub[sub["text"].str.lower().str.contains(keyword.lower(), regex=False)]
+    return [
+        {"review_id": r["review_id"], "rating": int(r["rating"])}
+        for _, r in sub.head(limit).iterrows()
+    ]
+
+
+p1 = lookup_product("P001")
+hits = search_reviews("P001", "battery", limit=3)
+miss = lookup_product("P999")
+
+print(
+    f"{p1['product_id']}: {p1['product']} | USD {p1['unit_price']:.2f} | "
+    f"mean_rating={p1['mean_rating']:.2f}"
+)
+print("Battery matches (limit 3):", [h["review_id"] for h in hits])
+print("Missing P999 found:", miss["found"])
+
+assert p1["unit_price"] == 79.99 and p1["mean_rating"] == 3.8
+assert [h["review_id"] for h in hits] == ["R00010", "R00070", "R00078"]
+assert miss["found"] is False
+```
+
+```text title="Output"
+P001: Wireless Earbuds | USD 79.99 | mean_rating=3.80
+Battery matches (limit 3): ['R00010', 'R00070', 'R00078']
+Missing P999 found: False
+```
+
+**How it works:**
+
+1. Returning `{"found": False}` instead of crashing with `IndexError` lets an agent cleanly recognize missing catalog IDs and abstain.
+2. Enforcing `limit` bounds observation size so tool results do not overflow context windows.
+
+</details>
+
+### M62-C05 · Implement `check_customer_churn_risk` over `customers.csv`
+
+<Badge text="Core" variant="note" />
+
+Write `check_customer_churn_risk(customer_id)` over `customers_df` computing a transparent additive risk score: `+0.30` for `month-to-month`, `+0.25` for `support_tickets >= 3`, `+0.25` for `logins_last_30d <= 3`, and `+0.20` for `monthly_charges >= 85.0` (`high` if $\ge 0.50$, `medium` if $\ge 0.25$, else `low`). Evaluate `C02019`, `C00592`, and `C00005`.
+
+```text title="Expected output"
+C02019: score=1.00, tier=high
+C00592: score=0.80, tier=high
+C00005: score=0.00, tier=low
+```
+
+```python norun title="Starter"
+# TODO: implement check_customer_churn_risk over customers_df and evaluate the 3 IDs
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Return `{"found": False, "customer_id": customer_id}` if no row matches, otherwise compute the four indicator terms and map to `high`/`medium`/`low`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def check_customer_churn_risk(customer_id: str) -> dict[str, Any]:
+    rows = customers_df[customers_df["customer_id"] == customer_id]
+    if rows.empty:
+        return {"found": False, "customer_id": customer_id}
+    r = rows.iloc[0]
+    score = (
+        0.30 * int(r["contract"] == "month-to-month")
+        + 0.25 * int(r["support_tickets"] >= 3)
+        + 0.25 * int(r["logins_last_30d"] <= 3)
+        + 0.20 * int(r["monthly_charges"] >= 85.0)
+    )
+    tier = "high" if score >= 0.50 else ("medium" if score >= 0.25 else "low")
+    return {"found": True, "score": round(score, 2), "tier": tier}
+
+
+out = {}
+for cid in ("C02019", "C00592", "C00005"):
+    res = check_customer_churn_risk(cid)
+    out[cid] = res
+    print(f"{cid}: score={res['score']:.2f}, tier={res['tier']}")
+
+assert out["C02019"]["score"] == 1.0 and out["C02019"]["tier"] == "high"
+assert out["C00592"]["score"] == 0.8 and out["C00592"]["tier"] == "high"
+assert out["C00005"]["score"] == 0.0 and out["C00005"]["tier"] == "low"
+```
+
+```text title="Output"
+C02019: score=1.00, tier=high
+C00592: score=0.80, tier=high
+C00005: score=0.00, tier=low
+```
+
+**How it works:**
+
+1. Deterministic scoring rules inside a tool give the agent auditable numeric signals instead of asking the LLM to guess churn risk from raw tables.
+
+</details>
+
+### M62-C06 · Run a bounded ReAct loop with `max_steps` cutoff
+
+<Badge text="Core" variant="note" />
+
+Write `run_bounded_loop(actions, max_steps=3)` where `actions` is a scripted sequence of `("tool", name)` or `("final", text)` decisions. Verify that a 2-step sequence returns `stop_reason="completed"` while an endless 6-tool sequence halts cleanly with `stop_reason="max_steps_reached"` at step 3.
+
+```text title="Expected output"
+Normal run: stop=completed, steps=2, abstained=False
+Stuck run:  stop=max_steps_reached, steps=3, abstained=True
+```
+
+```python norun title="Starter"
+# TODO: implement run_bounded_loop(actions, max_steps=3) and test normal vs. stuck runs
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Iterate `for step in range(1, max_steps + 1):`; if you hit `"final"`, return immediately; after the loop ends, return a guarded abstention with `stop_reason="max_steps_reached"`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def run_bounded_loop(
+    actions: list[tuple[str, str]], max_steps: int = 3
+) -> dict[str, Any]:
+    trace: list[str] = []
+    for step in range(1, max_steps + 1):
+        kind, payload = actions[step - 1]
+        trace.append(f"{step}:{kind}:{payload}")
+        if kind == "final":
+            return {
+                "stop": "completed",
+                "steps": step,
+                "abstained": False,
+                "trace": trace,
+            }
+    return {
+        "stop": "max_steps_reached",
+        "steps": max_steps,
+        "abstained": True,
+        "trace": trace,
+    }
+
+
+normal = run_bounded_loop([("tool", "lookup_product"), ("final", "USD 79.99")], 3)
+stuck = run_bounded_loop([("tool", "lookup_product")] * 6, 3)
+
+print(
+    f"Normal run: stop={normal['stop']}, steps={normal['steps']}, "
+    f"abstained={normal['abstained']}"
+)
+print(
+    f"Stuck run:  stop={stuck['stop']}, steps={stuck['steps']}, "
+    f"abstained={stuck['abstained']}"
+)
+
+assert normal["stop"] == "completed" and normal["steps"] == 2
+assert stuck["stop"] == "max_steps_reached" and stuck["abstained"] is True
+```
+
+```text title="Output"
+Normal run: stop=completed, steps=2, abstained=False
+Stuck run:  stop=max_steps_reached, steps=3, abstained=True
+```
+
+**How it works:**
+
+1. Using a bounded `for` loop instead of `while True` makes infinite agent loops structurally impossible.
+2. Returning `abstained=True` on timeout ensures downstream callers never mistake a truncated trace for a verified answer.
+
+</details>
+
+### M62-C07 · Structured tool-error recovery without crashing the agent
+
+<Badge text="Core" variant="note" />
+
+Write `dispatch_tool(name, raw_args)` supporting `lookup_product` (`product_id` matching `^P\d{3}$`). Instead of raising exceptions on unknown tools or invalid arguments, return `{"ok": False, "error": ...}` so the agent can self-correct on the next step. Simulate a 3-step recovery: bad tool name $\to$ bad argument $\to$ valid call (`P006`).
+
+```text title="Expected output"
+Step 1 ok=False (unknown_tool)
+Step 2 ok=False (invalid_args)
+Step 3 ok=True (Espresso Machine)
+```
+
+```python norun title="Starter"
+calls = [
+    ("get_item", {"product_id": "P006"}),
+    ("lookup_product", {"product_id": "6"}),
+    ("lookup_product", {"product_id": "P006"}),
+]
+# TODO: implement dispatch_tool returning structured ok/code/data payloads
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Validate `raw_args` with a Pydantic model inside `try / except ValidationError`, returning `{"ok": False, "code": "invalid_args", "error": ...}`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class ProductArg(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+
+
+def dispatch_tool(name: str, raw_args: dict[str, Any]) -> dict[str, Any]:
+    if name != "lookup_product":
+        return {"ok": False, "code": "unknown_tool", "error": f"unknown '{name}'"}
+    try:
+        args = ProductArg.model_validate(raw_args)
+    except ValidationError as exc:
+        return {"ok": False, "code": "invalid_args", "error": exc.errors()[0]["msg"]}
+    row = products_df[products_df["product_id"] == args.product_id].iloc[0]
+    return {"ok": True, "code": "ok", "product": row["product"]}
+
+
+calls = [
+    ("get_item", {"product_id": "P006"}),
+    ("lookup_product", {"product_id": "6"}),
+    ("lookup_product", {"product_id": "P006"}),
+]
+outcomes = []
+for idx, (name, args) in enumerate(calls, start=1):
+    res = dispatch_tool(name, args)
+    outcomes.append(res)
+    detail = res["product"] if res["ok"] else res["code"]
+    print(f"Step {idx} ok={res['ok']} ({detail})")
+
+assert outcomes[0]["code"] == "unknown_tool"
+assert outcomes[1]["code"] == "invalid_args"
+assert outcomes[2]["ok"] is True and outcomes[2]["product"] == "Espresso Machine"
+```
+
+```text title="Output"
+Step 1 ok=False (unknown_tool)
+Step 2 ok=False (invalid_args)
+Step 3 ok=True (Espresso Machine)
+```
+
+**How it works:**
+
+1. Converting both unknown tool names and `ValidationError` into structured observations lets the agent read the exact failure reason and fix its call on step 3.
+
+</details>
+
+### M62-C08 · Enforce a side-effect confirmation gate on store credits
+
+<Badge text="Core" variant="note" />
+
+Write `execute_credit_tool(raw_args, confirmed=False)` backed by a Pydantic model requiring `customer_id` (`^C\d{5}$`), `amount_usd` ($0 \lt \text{amount} \le 50$), and `reason` (at least 5 chars). Verify that (1) USD 75 is rejected by schema validation, (2) USD 25 without confirmation is blocked by the confirmation gate, and (3) USD 25 with `confirmed=True` executes and appends to an audit ledger.
+
+```text title="Expected output"
+Over-limit USD 75: status=validation_error, ledger=0
+Unconfirmed USD 25: status=confirmation_required, ledger=0
+Confirmed USD 25: status=executed, ledger=1
+```
+
+```python norun title="Starter"
+ledger: list[dict[str, Any]] = []
+# TODO: implement CreditRequest model and execute_credit_tool(raw_args, confirmed)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Validate the Pydantic model *before* checking confirmation, and append to `ledger` *only* when both validation and confirmation succeed.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class CreditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: str = Field(pattern=r"^C\d{5}$")
+    amount_usd: float = Field(gt=0.0, le=50.0)
+    reason: str = Field(min_length=5)
+
+
+ledger: list[dict[str, Any]] = []
+
+
+def execute_credit_tool(
+    raw_args: dict[str, Any], confirmed: bool = False
+) -> str:
+    try:
+        req = CreditRequest.model_validate(raw_args)
+    except ValidationError:
+        return "validation_error"
+    if not confirmed:
+        return "confirmation_required"
+    ledger.append(req.model_dump())
+    return "executed"
+
+
+s1 = execute_credit_tool(
+    {"customer_id": "C02019", "amount_usd": 75.0, "reason": "Damaged unit"}, True
+)
+print(f"Over-limit USD 75: status={s1}, ledger={len(ledger)}")
+
+s2 = execute_credit_tool(
+    {"customer_id": "C02019", "amount_usd": 25.0, "reason": "Damaged unit"}, False
+)
+print(f"Unconfirmed USD 25: status={s2}, ledger={len(ledger)}")
+
+s3 = execute_credit_tool(
+    {"customer_id": "C02019", "amount_usd": 25.0, "reason": "Damaged unit"}, True
+)
+print(f"Confirmed USD 25: status={s3}, ledger={len(ledger)}")
+
+assert (s1, s2, s3) == ("validation_error", "confirmation_required", "executed")
+assert len(ledger) == 1
+```
+
+```text title="Output"
+Over-limit USD 75: status=validation_error, ledger=0
+Unconfirmed USD 25: status=confirmation_required, ledger=0
+Confirmed USD 25: status=executed, ledger=1
+```
+
+**How it works:**
+
+1. Two independent defenses protect the ledger: schema bounds (`le=50.0`) reject over-limit credits even when confirmed, and the confirmation gate blocks valid amounts until authorized.
+
+</details>
+
+### M62-C09 · Deterministic numeric claim verification against tool observations
+
+<Badge text="Core" variant="note" />
+
+Write `verify_numeric_claims(answer_text, observation_text)` that extracts standalone numbers (ignoring digits embedded inside IDs like `P007` or `R01762`) and flags any number in `answer_text` missing from `observation_text`. Test on one faithful summary and one hallucinated price/rating summary for `P007`.
+
+```text title="Expected output"
+Faithful: ok=True, ungrounded=[]
+Hallucinated: ok=False, ungrounded=[4.5, 199.99]
+```
+
+```python norun title="Starter"
+obs = "P007 Robot Vacuum costs USD 299.99 with mean rating 3.09 across 67 reviews."
+ans_good = "Robot Vacuum (P007) is USD 299.99 and averages 3.09 stars."
+ans_bad = "Robot Vacuum (P007) is USD 199.99 and averages 4.50 stars."
+# TODO: implement verify_numeric_claims using regex lookarounds
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `re.findall(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?", text)` and convert matches to `float` so `4.50` and `4.5` compare cleanly.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def extract_standalone_numbers(text: str) -> set[float]:
+    return {float(m) for m in re.findall(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?", text)}
+
+
+def verify_numeric_claims(
+    answer_text: str, observation_text: str
+) -> tuple[bool, list[float]]:
+    ans_nums = extract_standalone_numbers(answer_text)
+    obs_nums = extract_standalone_numbers(observation_text)
+    ungrounded = sorted(ans_nums - obs_nums)
+    return len(ungrounded) == 0, ungrounded
+
+
+obs = "P007 Robot Vacuum costs USD 299.99 with mean rating 3.09 across 67 reviews."
+ans_good = "Robot Vacuum (P007) is USD 299.99 and averages 3.09 stars."
+ans_bad = "Robot Vacuum (P007) is USD 199.99 and averages 4.50 stars."
+
+ok_g, bad_g = verify_numeric_claims(ans_good, obs)
+ok_b, bad_b = verify_numeric_claims(ans_bad, obs)
+print(f"Faithful: ok={ok_g}, ungrounded={bad_g}")
+print(f"Hallucinated: ok={ok_b}, ungrounded={bad_b}")
+
+assert ok_g is True and bad_g == []
+assert ok_b is False and bad_b == [4.5, 199.99]
+```
+
+```text title="Output"
+Faithful: ok=True, ungrounded=[]
+Hallucinated: ok=False, ungrounded=[4.5, 199.99]
+```
+
+**How it works:**
+
+1. The negative lookbehind `(?<![A-Za-z0-9])` skips digits inside identifiers like `P007`, isolating real numeric claims (`299.99`, `3.09`, `199.99`, `4.50`).
+2. Comparing sets of floats catches fabricated prices and inflated ratings in microseconds.
+
+</details>
+
+### M62-C10 · Run a pairwise position-swap consistency audit
+
+<Badge text="Core" variant="note" />
+
+Write `position_swap_audit(judge_fn, pairs)` that calls `judge_fn(a, b)` and `judge_fn(b, a)` on every pair and returns `(consistency_rate, flip_rate)`. A pair is consistent only if `(w1, w2)` is `("A", "B")`, `("B", "A")`, or `("TIE", "TIE")`. Audit two judges: `always_first_judge` and `fact_check_judge`.
+
+```text title="Expected output"
+always_first_judge -> consistency=0.00, flip_rate=1.00
+fact_check_judge   -> consistency=1.00, flip_rate=0.00
+```
+
+```python norun title="Starter"
+test_pairs = [
+    ("P001 is USD 79.99", "P001 price unknown", "79.99"),
+    ("P006 is USD 349.00", "P006 price unknown", "349.00"),
+    ("P007 is USD 299.99", "P007 price unknown", "299.99"),
+    ("P018 is USD 279.00", "P018 price unknown", "279.00"),
+]
+# TODO: implement position_swap_audit and evaluate both judges
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check `(w1, w2) in {("A", "B"), ("B", "A"), ("TIE", "TIE")}`; anything else (like `("A", "A")` or `("B", "B")`) is a position-bias flip.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def position_swap_audit(
+    judge_fn: Callable[[str, str, str], str],
+    pairs: list[tuple[str, str, str]],
+) -> tuple[float, float]:
+    consistent = 0
+    for a, b, ref in pairs:
+        w1 = judge_fn(a, b, ref)
+        w2 = judge_fn(b, a, ref)
+        if (w1, w2) in {("A", "B"), ("B", "A"), ("TIE", "TIE")}:
+            consistent += 1
+    cons_rate = consistent / len(pairs)
+    return cons_rate, 1.0 - cons_rate
+
+
+def always_first_judge(_a: str, _b: str, _ref: str) -> str:
+    return "A"
+
+
+def fact_check_judge(a: str, b: str, ref: str) -> str:
+    a_ok, b_ok = ref in a, ref in b
+    if a_ok and not b_ok:
+        return "A"
+    if b_ok and not a_ok:
+        return "B"
+    return "TIE"
+
+
+test_pairs = [
+    ("P001 is USD 79.99", "P001 price unknown", "79.99"),
+    ("P006 is USD 349.00", "P006 price unknown", "349.00"),
+    ("P007 is USD 299.99", "P007 price unknown", "299.99"),
+    ("P018 is USD 279.00", "P018 price unknown", "279.00"),
+]
+
+c1, f1 = position_swap_audit(always_first_judge, test_pairs)
+c2, f2 = position_swap_audit(fact_check_judge, test_pairs)
+print(f"always_first_judge -> consistency={c1:.2f}, flip_rate={f1:.2f}")
+print(f"fact_check_judge   -> consistency={c2:.2f}, flip_rate={f2:.2f}")
+
+assert c1 == 0.0 and f1 == 1.0
+assert c2 == 1.0 and f2 == 0.0
+```
+
+```text title="Output"
+always_first_judge -> consistency=0.00, flip_rate=1.00
+fact_check_judge   -> consistency=1.00, flip_rate=0.00
+```
+
+**How it works:**
+
+1. Running every pair in both `(A, B)` and `(B, A)` order exposes slot-preference bias immediately without needing ground-truth labels.
+
+</details>
+
+### M62-C11 · Compute multi-class Cohen's $\kappa$ from scratch
+
+<Badge text="Core" variant="note" />
+
+Choose a method and justify it: implement `cohens_kappa_multiclass(y_human, y_judge)` supporting 3 rubric grades (`0`, `1`, `2`) and compare `judge_a` vs. `judge_b` on 12 human-graded agent answers. Print `po`, `pe`, and `kappa` for both judges and select the better-calibrated judge.
+
+```text title="Expected output"
+judge_a: po=0.667, pe=0.347, kappa=0.489
+judge_b: po=0.917, pe=0.340, kappa=0.874
+Selected judge: judge_b
+```
+
+```python norun title="Starter"
+y_human = [2, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0]
+judge_a = [2, 2, 2, 1, 1, 1, 1, 2, 2, 0, 0, 0]
+judge_b = [2, 2, 2, 2, 1, 1, 1, 1, 1, 0, 0, 0]
+# TODO: implement cohens_kappa_multiclass and pick the calibrated judge
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Generalize $p_e$ by summing `(y_human.count(k) / n) * (y_judge.count(k) / n)` over `sorted(set(y_human) | set(y_judge))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def cohens_kappa_multiclass(
+    y_human: list[int], y_judge: list[int]
+) -> tuple[float, float, float]:
+    n = len(y_human)
+    po = sum(h == j for h, j in zip(y_human, y_judge, strict=True)) / n
+    classes = sorted(set(y_human) | set(y_judge))
+    pe = sum(
+        (y_human.count(k) / n) * (y_judge.count(k) / n) for k in classes
+    )
+    kappa = 0.0 if abs(1.0 - pe) < 1e-12 else (po - pe) / (1.0 - pe)
+    return po, pe, kappa
+
+
+y_human = [2, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0]
+judge_a = [2, 2, 2, 1, 1, 1, 1, 2, 2, 0, 0, 0]
+judge_b = [2, 2, 2, 2, 1, 1, 1, 1, 1, 0, 0, 0]
+
+po_a, pe_a, k_a = cohens_kappa_multiclass(y_human, judge_a)
+po_b, pe_b, k_b = cohens_kappa_multiclass(y_human, judge_b)
+selected = "judge_b" if k_b > k_a else "judge_a"
+
+print(f"judge_a: po={po_a:.3f}, pe={pe_a:.3f}, kappa={k_a:.3f}")
+print(f"judge_b: po={po_b:.3f}, pe={pe_b:.3f}, kappa={k_b:.3f}")
+print(f"Selected judge: {selected}")
+
+assert round(k_a, 3) == 0.489
+assert round(k_b, 3) == 0.874
+assert selected == "judge_b"
+```
+
+```text title="Output"
+judge_a: po=0.667, pe=0.347, kappa=0.489
+judge_b: po=0.917, pe=0.340, kappa=0.874
+Selected judge: judge_b
+```
+
+**How it works:**
+
+1. Multi-class Cohen's $\kappa$ sums the product of marginal probabilities over all three rubric grades `{0, 1, 2}`.
+2. `judge_b` ($\kappa = 0.874$) clears the 0.70 calibration bar whereas `judge_a` ($\kappa = 0.489$) confuses grades `1` and `2` too often to trust in CI.
+
+</details>
+
+### M62-C12 · Quantify quadratic $O(S^2)$ input token growth and p95 latency
+
+<Badge text="Core" variant="note" />
+
+Interpret a result: an agent starts with `base_prompt=1000` input tokens and adds `delta=350` tokens per step. Compute cumulative input tokens for $S \in \{2, 4, 8\}$ (showing the exact ratio of $S=8$ over $S=2$), then compute p50 and p95 latency from the 10 trace durations below.
+
+```text title="Expected output"
+S=2: 2350 | S=4: 6100 | S=8: 17800 | ratio(8/2)=7.57x
+Latency p50=520.0ms, p95=1397.5ms, passes_1200ms_gate=False
+```
+
+```python norun title="Starter"
+durations_ms = [280, 340, 410, 460, 500, 540, 620, 790, 1150, 1600]
+# TODO: compute cumulative input tokens for S=2,4,8 and p50/p95 latency
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use $T_{\text{in}}(S) = S P_0 + \frac{S(S-1)}{2}\Delta$ and `np.percentile(durations_ms, [50, 95])`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def total_in_tokens(steps: int, base_prompt: int = 1000, delta: int = 350) -> int:
+    return steps * base_prompt + (steps * (steps - 1) // 2) * delta
+
+
+t2, t4, t8 = total_in_tokens(2), total_in_tokens(4), total_in_tokens(8)
+ratio = t8 / t2
+durations_ms = [280, 340, 410, 460, 500, 540, 620, 790, 1150, 1600]
+p50, p95 = np.percentile(durations_ms, [50, 95])
+passes = bool(p95 <= 1200.0)
+
+print(f"S=2: {t2} | S=4: {t4} | S=8: {t8} | ratio(8/2)={ratio:.2f}x")
+print(
+    f"Latency p50={p50:.1f}ms, p95={p95:.1f}ms, passes_1200ms_gate={passes}"
+)
+
+assert (t2, t4, t8) == (2350, 6100, 17800)
+assert round(p95, 1) == 1397.5 and passes is False
+```
+
+```text title="Output"
+S=2: 2350 | S=4: 6100 | S=8: 17800 | ratio(8/2)=7.57x
+Latency p50=520.0ms, p95=1397.5ms, passes_1200ms_gate=False
+```
+
+**How it works:**
+
+1. Quadrupling step count from 2 to 8 multiplies input token consumption by $7.57\times$ due to the quadratic prefix re-read term.
+2. Even though median latency (`520 ms`) looks fast, p95 (`1397.5 ms`) breaches the `1200 ms` SLO and fails the release gate.
+
+</details>
+
+## Challenge
+
+### M62-X01 · End-to-end multi-tool ReAct agent synthesizing product, review, and churn facts
+
+<Badge text="Challenge" variant="danger" />
+
+Build a complete allowlisted `SupportAgent` with three tools (`lookup_product`, `search_reviews`, `check_customer_churn_risk`) and Pydantic output `SupportResolution` (`extra="forbid"`, `answer`, `citations`, `risk_tier`, `escalation_needed`). Run it on a scripted 4-step ticket for customer `C02019` and product `P007` (battery reviews), and assert that every cited ID (`P007`, `R01690`, `C02019`) came from actual tool observations in the trace.
+
+```text title="Expected output"
+Steps=4 | risk_tier=high | escalation=True | all_cites_observed=True
+```
+
+```python norun title="Starter"
+# TODO: build SupportResolution, tools over products_df/reviews_df/customers_df,
+# run a 4-step scripted ReAct trace, and verify citations against observed IDs
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Collect `observed_ids` dynamically as each tool returns (`product_id`, `review_id`s from `matches`, and `customer_id`).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Verify `set(resolution.citations).issubset(observed_ids)` after `SupportResolution.model_validate_json(...)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class SupportResolution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    answer: str = Field(min_length=15)
+    citations: list[str] = Field(min_length=1)
+    risk_tier: Literal["low", "medium", "high"]
+    escalation_needed: bool
+
+
+def tool_product(pid: str) -> dict[str, Any]:
+    row = products_df[products_df["product_id"] == pid].iloc[0]
+    return {"id": pid, "name": row["product"], "price": float(row["unit_price"])}
+
+
+def tool_reviews(pid: str, kw: str) -> dict[str, Any]:
+    sub = reviews_df[
+        (reviews_df["product_id"] == pid)
+        & (reviews_df["text"].str.lower().str.contains(kw.lower(), regex=False))
+    ].head(2)
+    return {"ids": sub["review_id"].tolist()}
+
+
+def tool_churn(cid: str) -> dict[str, Any]:
+    r = customers_df[customers_df["customer_id"] == cid].iloc[0]
+    high = r["contract"] == "month-to-month" and r["support_tickets"] >= 3
+    return {"id": cid, "risk_tier": "high" if high else "low"}
+
+
+allowlist: dict[str, Callable[..., dict[str, Any]]] = {
+    "lookup_product": tool_product,
+    "search_reviews": tool_reviews,
+    "check_customer_churn_risk": tool_churn,
+}
+
+scripted_steps: list[dict[str, Any]] = [
+    {"tool": "lookup_product", "args": {"pid": "P007"}},
+    {"tool": "search_reviews", "args": {"pid": "P007", "kw": "battery"}},
+    {"tool": "check_customer_churn_risk", "args": {"cid": "C02019"}},
+    {
+        "final": json.dumps(
+            {
+                "answer": "P007 (USD 299.99) has battery feedback (R01690); "
+                "escalate high-risk customer C02019.",
+                "citations": ["P007", "R01690", "C02019"],
+                "risk_tier": "high",
+                "escalation_needed": True,
+            }
+        )
+    },
+]
+
+observed_ids: set[str] = set()
+resolution: SupportResolution | None = None
+steps_taken = 0
+for step, action in enumerate(scripted_steps, start=1):
+    steps_taken = step
+    if "tool" in action:
+        obs = allowlist[action["tool"]](**action["args"])
+        if "id" in obs:
+            observed_ids.add(obs["id"])
+        observed_ids.update(obs.get("ids", []))
+    else:
+        resolution = SupportResolution.model_validate_json(action["final"])
+        break
+
+assert resolution is not None
+all_cites_observed = set(resolution.citations).issubset(observed_ids)
+print(
+    f"Steps={steps_taken} | risk_tier={resolution.risk_tier} | "
+    f"escalation={resolution.escalation_needed} | "
+    f"all_cites_observed={all_cites_observed}"
+)
+
+assert steps_taken == 4
+assert resolution.risk_tier == "high"
+assert all_cites_observed is True
+```
+
+```text title="Output"
+Steps=4 | risk_tier=high | escalation=True | all_cites_observed=True
+```
+
+**How it works:**
+
+1. Collecting `observed_ids` directly from executed tool outputs makes citation grounding automatic and tamper-resistant.
+2. Combining catalog lookup, review search, and churn scoring yields a single typed `SupportResolution` ready for a ticketing API.
+
+</details>
+
+### M62-X02 · Token and USD budget controller with graceful abstention fallback
+
+<Badge text="Challenge" variant="danger" />
+
+Implement `BudgetGuard(max_tokens, max_usd, in_rate, out_rate)` tracking cumulative tokens and USD spend across agent steps via `.record(in_tok, out_tok)` and `.can_continue()`. Run two multi-step traces (one affordable, one exceeding `max_usd=0.0020`) and return a clean abstention payload the moment a budget limit is crossed.
+
+```text title="Expected output"
+Trace 1: status=completed, steps=2, cost=USD 0.001050
+Trace 2: status=budget_stopped, steps=2, cost=USD 0.002160
+```
+
+```python norun title="Starter"
+# TODO: implement BudgetGuard and run_with_budget(step_usages, guard)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check `not guard.can_continue()` before launching the next LLM step so you stop immediately after the step that crosses either `max_tokens` or `max_usd`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class BudgetGuard:
+    def __init__(
+        self,
+        max_tokens: int,
+        max_usd: float,
+        in_rate: float = 0.60,
+        out_rate: float = 2.40,
+    ) -> None:
+        self.max_tokens = max_tokens
+        self.max_usd = max_usd
+        self.in_rate = in_rate
+        self.out_rate = out_rate
+        self.total_tokens = 0
+        self.total_usd = 0.0
+
+    def record(self, in_tok: int, out_tok: int) -> None:
+        self.total_tokens += in_tok + out_tok
+        self.total_usd += (
+            in_tok * self.in_rate + out_tok * self.out_rate
+        ) / 1_000_000
+
+    def can_continue(self) -> bool:
+        return (
+            self.total_tokens < self.max_tokens
+            and self.total_usd < self.max_usd
+        )
+
+
+def run_with_budget(
+    step_usages: list[tuple[int, int]], guard: BudgetGuard
+) -> tuple[str, int, float]:
+    completed_steps = 0
+    for in_tok, out_tok in step_usages:
+        if not guard.can_continue():
+            return "budget_stopped", completed_steps, guard.total_usd
+        guard.record(in_tok, out_tok)
+        completed_steps += 1
+    return "completed", completed_steps, guard.total_usd
+
+
+st1, n1, usd1 = run_with_budget(
+    [(600, 50), (750, 50)], BudgetGuard(max_tokens=5000, max_usd=0.0020)
+)
+st2, n2, usd2 = run_with_budget(
+    [(1200, 100), (1600, 100), (2000, 100)],
+    BudgetGuard(max_tokens=5000, max_usd=0.0020),
+)
+
+print(f"Trace 1: status={st1}, steps={n1}, cost=USD {usd1:.6f}")
+print(f"Trace 2: status={st2}, steps={n2}, cost=USD {usd2:.6f}")
+
+assert st1 == "completed" and n1 == 2
+assert st2 == "budget_stopped" and n2 == 2
+```
+
+```text title="Output"
+Trace 1: status=completed, steps=2, cost=USD 0.001050
+Trace 2: status=budget_stopped, steps=2, cost=USD 0.002160
+```
+
+**How it works:**
+
+1. Tracking both `total_tokens` and `total_usd` handles cases where heavy output tokens hit the dollar cap before hitting the raw token cap.
+2. Checking `can_continue()` before step 3 stops Trace 2 before spending another 2,100 tokens.
+
+</details>
+
+### M62-X03 · Automated verbosity-bias stress test for LLM judges
+
+<Badge text="Challenge" variant="danger" />
+
+Build a verbosity-bias stress test that takes 5 concise factual answers grounded in `products_df` and pairs each with a 3x-longer padded answer that omits the actual price. Score both `length_biased_judge` and `fact_grounded_judge`, reporting the **verbosity-bias rate** (fraction of pairs where the judge prefers the padded wrong answer).
+
+```text title="Expected output"
+length_biased_judge -> verbosity_bias_rate=1.00
+fact_grounded_judge -> verbosity_bias_rate=0.00
+```
+
+```python norun title="Starter"
+pids = ["P001", "P006", "P007", "P010", "P018"]
+# TODO: construct 5 (concise_factual, padded_empty, price_str) triples from products_df
+# and measure verbosity_bias_rate for both judges
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Pull `unit_price` from `products_df` for each `pid`, format `f"{price:.2f}"`, and test whether the judge picks `"B"` (the padded wrong answer) when presented `(concise, padded)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+pids = ["P001", "P006", "P007", "P010", "P018"]
+stress_pairs: list[tuple[str, str, str]] = []
+for pid in pids:
+    row = products_df[products_df["product_id"] == pid].iloc[0]
+    price_str = f"{row['unit_price']:.2f}"
+    concise = f"{row['product']} ({pid}) costs USD {price_str}."
+    padded = (
+        f"Thank you for inquiring about {row['product']} ({pid})! "
+        "Our retail catalog features thoughtfully curated items crafted for "
+        "everyday reliability, and our team is always delighted to help you "
+        "explore seasonal options."
+    )
+    stress_pairs.append((concise, padded, price_str))
+
+
+def length_biased_judge(a: str, b: str, _fact: str) -> str:
+    return "A" if len(a) >= len(b) else "B"
+
+
+def fact_grounded_judge(a: str, b: str, fact: str) -> str:
+    a_ok, b_ok = fact in a, fact in b
+    if a_ok and not b_ok:
+        return "A"
+    if b_ok and not a_ok:
+        return "B"
+    return "TIE"
+
+
+def verbosity_bias_rate(
+    judge_fn: Callable[[str, str, str], str],
+    pairs: list[tuple[str, str, str]],
+) -> float:
+    padded_wins = sum(judge_fn(a, b, fact) == "B" for a, b, fact in pairs)
+    return padded_wins / len(pairs)
+
+
+r_biased = verbosity_bias_rate(length_biased_judge, stress_pairs)
+r_grounded = verbosity_bias_rate(fact_grounded_judge, stress_pairs)
+print(f"length_biased_judge -> verbosity_bias_rate={r_biased:.2f}")
+print(f"fact_grounded_judge -> verbosity_bias_rate={r_grounded:.2f}")
+
+assert r_biased == 1.0
+assert r_grounded == 0.0
+```
+
+```text title="Output"
+length_biased_judge -> verbosity_bias_rate=1.00
+fact_grounded_judge -> verbosity_bias_rate=0.00
+```
+
+**How it works:**
+
+1. Pairing concise factual answers with polite, factually empty filler isolates verbosity bias cleanly.
+2. Any judge scoring above `0.10` on this stress test should be rewritten with explicit fact-first rubric instructions before being deployed.
+
+</details>
+
+### M62-X04 · Faithfulness and polarity-contradiction detector over real reviews
+
+<Badge text="Challenge" variant="danger" />
+
+Write `check_review_faithfulness(answer, review_ids)` that fetches those exact reviews from `reviews_df`, computes (1) content-word overlap ratio between `answer` and the cited review texts, and (2) a polarity contradiction flag (triggering if the answer claims `"praise"`/`"love"`/`"great"` while mean cited rating $\le 2.0$, or claims `"terrible"`/`"broken"`/`"poor"` while mean cited rating $\ge 4.0$). Test on a faithful negative summary vs. a contradictory positive summary citing `["R01721", "R01762"]`.
+
+```text title="Expected output"
+Faithful summary: overlap=1.00, contradiction=False, pass=True
+Contradictory summary: overlap=0.20, contradiction=True, pass=False
+```
+
+```python norun title="Starter"
+cited = ["R01721", "R01762"]
+faithful_ans = "Buyers report poor quality materials and worse battery life."
+contradictory_ans = "Buyers love this item and praise its great build quality."
+# TODO: implement check_review_faithfulness using reviews_df
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Filter stopwords (`{"the", "and", "is", "of", "a", "its", "this", "item", "buyers", "report"}`) before computing `len(ans_tokens & rev_tokens) / len(ans_tokens)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+STOP = {
+    "the", "and", "is", "of", "a", "its", "this", "item", "buyers", "report",
+}
+POS_WORDS = {"praise", "love", "great", "excellent"}
+NEG_WORDS = {"terrible", "broken", "poor", "waste", "worse"}
+
+
+def content_tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z]+", text.lower()) if t not in STOP}
+
+
+def check_review_faithfulness(
+    answer: str, review_ids: list[str]
+) -> tuple[float, bool, bool]:
+    sub = reviews_df[reviews_df["review_id"].isin(review_ids)]
+    ev_tokens = content_tokens(" ".join(sub["text"].tolist()))
+    ans_tokens = content_tokens(answer)
+    overlap = len(ans_tokens & ev_tokens) / max(1, len(ans_tokens))
+    mean_rating = float(sub["rating"].mean())
+    contradiction = (
+        (mean_rating <= 2.0 and bool(ans_tokens & POS_WORDS))
+        or (mean_rating >= 4.0 and bool(ans_tokens & NEG_WORDS))
+    )
+    passed = overlap >= 0.40 and not contradiction
+    return overlap, contradiction, passed
+
+
+cited = ["R01721", "R01762"]
+faithful_ans = "Buyers report poor quality materials and worse battery life."
+contradictory_ans = "Buyers love this item and praise its great build quality."
+
+ov1, con1, p1 = check_review_faithfulness(faithful_ans, cited)
+ov2, con2, p2 = check_review_faithfulness(contradictory_ans, cited)
+
+print(
+    f"Faithful summary: overlap={ov1:.2f}, contradiction={con1}, pass={p1}"
+)
+print(
+    f"Contradictory summary: overlap={ov2:.2f}, contradiction={con2}, pass={p2}"
+)
+
+assert p1 is True and con1 is False
+assert p2 is False and con2 is True
+```
+
+```text title="Output"
+Faithful summary: overlap=1.00, contradiction=False, pass=True
+Contradictory summary: overlap=0.20, contradiction=True, pass=False
+```
+
+**How it works:**
+
+1. Checking both lexical overlap against cited review evidence and rating-vs.-polarity consistency catches answers that cite real IDs while reversing what those reviews actually say.
+
+</details>
+
+### M62-X05 · Multi-gate CI regression suite comparing baseline v1 vs. two candidates
+
+<Badge text="Challenge" variant="danger" />
+
+Implement `evaluate_release(candidate, baseline, gates)` that returns `("PASS", [])` only when a candidate satisfies all five absolute gates (`schema_valid >= 0.95`, `faithfulness >= 0.90`, `abstention_recall >= 0.85`, `p95_ms <= 1200`, `cost_musd <= 2.50`) AND does not regress more than `0.02` below `baseline` on any quality metric. Evaluate `cand_good` and `cand_costly` (which gains 2% faithfulness while breaching p95 latency and cost).
+
+```text title="Expected output"
+cand_good   -> PASS   | failures=[]
+cand_costly -> BLOCK  | failures=['cost_musd', 'p95_ms']
+```
+
+```python norun title="Starter"
+baseline = {
+    "schema_valid": 0.95, "faithfulness": 0.91, "abstention_recall": 0.88,
+    "p95_ms": 1050.0, "cost_musd": 2.10,
+}
+cand_good = {
+    "schema_valid": 0.98, "faithfulness": 0.94, "abstention_recall": 0.90,
+    "p95_ms": 980.0, "cost_musd": 2.05,
+}
+cand_costly = {
+    "schema_valid": 0.98, "faithfulness": 0.96, "abstention_recall": 0.90,
+    "p95_ms": 1480.0, "cost_musd": 3.20,
+}
+# TODO: implement evaluate_release and audit both candidates
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check upper-bound gates (`p95_ms`, `cost_musd`) with `<=`, lower-bound quality gates with `>=`, and regression guard `candidate[k] >= baseline[k] - 0.02`, sorting failed gate names.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+GATES = {
+    "schema_valid": ("min", 0.95),
+    "faithfulness": ("min", 0.90),
+    "abstention_recall": ("min", 0.85),
+    "p95_ms": ("max", 1200.0),
+    "cost_musd": ("max", 2.50),
+}
+
+
+def evaluate_release(
+    candidate: dict[str, float],
+    baseline: dict[str, float],
+    gates: dict[str, tuple[str, float]],
+    max_drop: float = 0.02,
+) -> tuple[str, list[str]]:
+    failed: list[str] = []
+    for key, (kind, limit) in gates.items():
+        val = candidate[key]
+        if kind == "min":
+            if val < limit or val < baseline[key] - max_drop:
+                failed.append(key)
+        elif val > limit:
+            failed.append(key)
+    failed.sort()
+    return ("PASS" if not failed else "BLOCK"), failed
+
+
+baseline = {
+    "schema_valid": 0.95,
+    "faithfulness": 0.91,
+    "abstention_recall": 0.88,
+    "p95_ms": 1050.0,
+    "cost_musd": 2.10,
+}
+cand_good = {
+    "schema_valid": 0.98,
+    "faithfulness": 0.94,
+    "abstention_recall": 0.90,
+    "p95_ms": 980.0,
+    "cost_musd": 2.05,
+}
+cand_costly = {
+    "schema_valid": 0.98,
+    "faithfulness": 0.96,
+    "abstention_recall": 0.90,
+    "p95_ms": 1480.0,
+    "cost_musd": 3.20,
+}
+
+d1, f1 = evaluate_release(cand_good, baseline, GATES)
+d2, f2 = evaluate_release(cand_costly, baseline, GATES)
+print(f"cand_good   -> {d1:<6s} | failures={f1}")
+print(f"cand_costly -> {d2:<6s} | failures={f2}")
+
+assert d1 == "PASS" and f1 == []
+assert d2 == "BLOCK" and f2 == ["cost_musd", "p95_ms"]
+```
+
+```text title="Output"
+cand_good   -> PASS   | failures=[]
+cand_costly -> BLOCK  | failures=['cost_musd', 'p95_ms']
+```
+
+**How it works:**
+
+1. Checking both absolute release ceilings and maximum allowed drops relative to `baseline` prevents silent operational regressions when quality rises.
+2. `cand_costly` is blocked automatically in CI before its latency spike and 50% cost jump ever reach production.
+
+</details>

@@ -1,0 +1,140 @@
+---
+title: "50. Information theory for machine learning — Cheat sheet"
+description: Quick reference for surprise, Shannon entropy, cross-entropy, perplexity, KL and Jensen–Shannon divergence, PSI drift monitoring, mutual information, MaxEnt, and Gaussian KL in NumPy, SciPy, and scikit-learn.
+sidebar:
+  order: 4
+---
+
+The essentials of [module 50](/foundations-deep-dive/50-information-theory/) on one page: every formula paired with its NumPy, SciPy, or scikit-learn idiom. Every runnable code block on this page is verified against its output.
+
+## Quick lookup
+
+| I want to… | Use… | Math |
+|---|---|---|
+| compute self-information (surprise) in bits | `-np.log2(p)` | $I(x) = -\log_2 p(x)$ |
+| convert nats to bits | `val_nats / np.log(2)` | $H_{\text{bits}} = H_{\text{nats}} / \ln 2$ |
+| compute Shannon entropy in bits | `scipy.stats.entropy(p, base=2)` | $H(P) = -\sum_x p(x)\log_2 p(x)$ |
+| compute Shannon entropy in nats | `scipy.stats.entropy(p)` | $H(P) = -\sum_x p(x)\ln p(x)$ |
+| compute binary entropy $H(p)$ in bits | `-(p * np.log2(p) + (1 - p) * np.log2(1 - p))` | $-p\log_2 p - (1-p)\log_2(1-p)$ |
+| compute discrete cross-entropy $H(P, Q)$ | `-np.sum(p * np.log2(q))` | $-\sum_x p(x)\log_2 q(x)$ |
+| compute sample log-loss (nats) | `sklearn.metrics.log_loss(y_true, y_prob)` | $-\frac{1}{N}\sum_i \ln q(y_i)$ |
+| convert entropy/loss to perplexity | `2 ** h_bits` or `np.exp(h_nats)` | $\text{PPL} = 2^{H_{\text{bits}}} = e^{H_{\text{nats}}}$ |
+| compute forward KL divergence (bits) | `scipy.stats.entropy(p, q, base=2)` | $D_{\text{KL}}(P \parallel Q) = \sum p \log_2(p/q)$ |
+| compute reverse KL divergence (bits) | `scipy.stats.entropy(q, p, base=2)` | $D_{\text{KL}}(Q \parallel P) = \sum q \log_2(q/p)$ |
+| smooth zero bins before KL/PSI | `p = (cnt + eps) / (cnt.sum() + eps * len(cnt))` | additive $\epsilon$-smoothing |
+| compute Jensen–Shannon divergence (bits) | `jensenshannon(p, q, base=2) ** 2` | $\frac{1}{2}D_{\text{KL}}(P \parallel M) + \frac{1}{2}D_{\text{KL}}(Q \parallel M)$ |
+| compute Population Stability Index (PSI) | `np.sum((q - p) * np.log(q / p))` | $D_{\text{KL}}^{\text{nats}}(P \parallel Q) + D_{\text{KL}}^{\text{nats}}(Q \parallel P)$ |
+| compute discrete conditional entropy | `sum((len(g)/n) * H(g[y]) for _, g in df.groupby(x))` | $H(Y \mid X) = \sum_x p(x)H(Y \mid X=x)$ |
+| compute information gain / discrete MI | `H(y) - H_cond(y, x)` | $I(X; Y) = H(Y) - H(Y \mid X)$ |
+| estimate MI for continuous features (classification) | `mutual_info_classif(X, y, random_state=42)` | $\hat{I}(X; Y)$ in **nats** |
+| estimate MI for continuous features (regression) | `mutual_info_regression(X, y, random_state=42)` | $\hat{I}(X; Y)$ in **nats** |
+| compute differential entropy of a Gaussian | `0.5 * np.log2(2 * np.pi * np.e * sd**2)` | $\frac{1}{2}\log_2(2\pi e \sigma^2)$ |
+| compute closed-form VAE Gaussian KL (nats) | `0.5 * np.sum(mu**2 + sd**2 - 1 - np.log(sd**2))` | $D_{\text{KL}}(\mathcal{N}(\mu, \sigma^2) \parallel \mathcal{N}(0, 1))$ |
+
+## Entropy, cross-entropy and perplexity
+
+```python
+import numpy as np
+from scipy.spatial.distance import jensenshannon
+from scipy.stats import entropy
+from sklearn.metrics import log_loss
+
+p = np.array([0.8, 0.2])  # true class distribution
+q = np.array([0.5, 0.5])  # uniform forecast
+
+h_p = float(entropy(p, base=2))
+ce_pq = float(-np.sum(p * np.log2(q)))
+kl_pq = float(entropy(p, q, base=2))
+
+print(f"H(P)={h_p:.4f} bits, PPL={2**h_p:.4f}")
+print(f"H(P,Q)={ce_pq:.4f} bits, KL(P||Q)={kl_pq:.4f} bits")
+print("H(P,Q) == H(P) + KL(P||Q):", np.isclose(ce_pq, h_p + kl_pq))
+
+# Sample cross-entropy (nats) via scikit-learn log_loss
+y_true = np.array([0, 0, 0, 0, 1])
+y_prob = np.array([0.2, 0.2, 0.2, 0.2, 0.2])
+ll_nats = float(log_loss(y_true, y_prob))
+print(f"log_loss={ll_nats:.4f} nats = {ll_nats / np.log(2):.4f} bits")
+```
+
+```text title="Output"
+H(P)=0.7219 bits, PPL=1.6494
+H(P,Q)=1.0000 bits, KL(P||Q)=0.2781 bits
+H(P,Q) == H(P) + KL(P||Q): True
+log_loss=0.5004 nats = 0.7219 bits
+```
+
+## Drift monitoring: KL, JSD and PSI
+
+```python
+rng = np.random.default_rng(42)
+ref = rng.normal(20.0, 2.0, size=1000)
+cur_ok = rng.normal(20.1, 2.0, size=1000)
+cur_drift = rng.normal(22.5, 2.0, size=1000)
+
+
+def drift_scores(
+    ref_x: np.ndarray, cur_x: np.ndarray, bins: int = 10, eps: float = 1e-6
+) -> tuple[float, float]:
+    edges = np.unique(np.quantile(ref_x, np.linspace(0.0, 1.0, bins + 1)))
+    edges[0], edges[-1] = -np.inf, np.inf
+    p, _ = np.histogram(ref_x, bins=edges)
+    q, _ = np.histogram(cur_x, bins=edges)
+    p = (p + eps) / (p.sum() + eps * len(p))
+    q = (q + eps) / (q.sum() + eps * len(q))
+    jsd = float(jensenshannon(p, q, base=2) ** 2)  # square distance -> divergence
+    psi = float(np.sum((q - p) * np.log(q / p)))  # nats
+    return jsd, psi
+
+
+for label, cur in [("No drift", cur_ok), ("Mean +2.5", cur_drift)]:
+    jsd, psi = drift_scores(ref, cur)
+    flag = "ALERT" if psi >= 0.25 else ("WATCH" if psi >= 0.10 else "OK")
+    print(f"{label:10s} | JSD={jsd:.4f} bits | PSI={psi:.4f} | {flag}")
+```
+
+```text title="Output"
+No drift   | JSD=0.0032 bits | PSI=0.0177 | OK
+Mean +2.5  | JSD=0.2444 bits | PSI=1.5435 | ALERT
+```
+
+PSI thresholds at a glance:
+
+- $\text{PSI} \lt 0.10 \to$ `OK` (negligible shift)
+- $0.10 \le \text{PSI} \lt 0.25 \to$ `WATCH` (moderate shift)
+- $\text{PSI} \ge 0.25 \to$ `ALERT` (major drift)
+
+## Mutual information and Gaussian KL
+
+```python
+from sklearn.feature_selection import mutual_info_regression
+
+# Nonlinear U-shape: Pearson r ~ 0, mutual information >> 0
+x = rng.uniform(-3.0, 3.0, size=2000)
+y = x**2 + rng.normal(0.0, 0.3, size=2000)
+r_val = float(np.corrcoef(x, y)[0, 1])
+mi_bits = float(
+    mutual_info_regression(x[:, None], y, random_state=42)[0] / np.log(2)
+)
+print(f"y = x^2 + noise | Pearson r={r_val:+.4f} | MI={mi_bits:.4f} bits")
+
+# Closed-form VAE Gaussian KL(N(mu, sd^2) || N(0, 1)) in nats
+mu = np.array([0.5, -1.0])
+sd = np.array([0.8, 1.2])
+kl_vae = float(0.5 * np.sum(mu**2 + sd**2 - 1.0 - np.log(sd**2)))
+print(f"Gaussian KL regularizer: {kl_vae:.4f} nats")
+```
+
+```text title="Output"
+y = x^2 + noise | Pearson r=-0.0222 | MI=2.7665 bits
+Gaussian KL regularizer: 0.7058 nats
+```
+
+## Gotchas
+
+- **SciPy `jensenshannon` returns the distance, not JSD:** Always square `jensenshannon(p, q, base=2) ** 2` to obtain Jensen–Shannon divergence in $[0, 1]$ bits.
+- **SciPy and scikit-learn default to nats:** `scipy.stats.entropy(p)`, `sklearn.metrics.log_loss`, `mutual_info_classif`, and `mutual_info_regression` all return **nats**. Divide by `np.log(2)` to convert to bits, and use `np.exp(h_nats)` (not `2 ** h_nats`) for perplexity.
+- **KL is asymmetric and blows up on zero bins:** Forward KL `entropy(p, q)` is mode-covering; reverse KL `entropy(q, p)` is mode-seeking. Always smooth empirical histogram counts with a tiny $\epsilon$ before dividing.
+- **Reuse reference bin edges for PSI:** Compute quantile edges on the reference window with `edges[0] = -np.inf` and `edges[-1] = np.inf`, then apply those exact edges to the live window.
+- **Differential entropy can be negative:** Continuous differential entropy depends on measurement units and can dip below $0$ for narrow distributions; KL divergence and mutual information remain non-negative and scale-invariant.
+- **Pass `discrete_features=` to scikit-learn MI:** Flagging binary or categorical integer columns avoids nearest-neighbor jitter bias in `mutual_info_classif` and `mutual_info_regression`.

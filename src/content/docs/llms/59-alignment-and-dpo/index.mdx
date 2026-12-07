@@ -1,0 +1,1523 @@
+---
+title: "59. Alignment, reward modeling and DPO"
+description: Master preference alignment beyond SFT, Bradley-Terry reward modeling and length bias, reward hacking vs. KL regularization, Direct Preference Optimization (DPO) derived and built from scratch in PyTorch, IPO/SimPO variants, and verifiable-reward GRPO.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+In [module 58](/llms/58-sft-and-lora/) you turned a base language model into an instruction follower using supervised fine-tuning (SFT) and parameter-efficient LoRA adapters. Yet even a well-tuned SFT model regularly produces confident hallucinations, rambling buzzword fluff, or tone-deaf replies to angry customers. Why does imitating gold demonstrations still leave an assistant unaligned, how can a model learn to *prefer* a grounded concise answer over a plausible bad one, and how do modern teams align LLMs without training a fragile four-model reinforcement-learning stack? This module builds the full alignment toolkit from first principles—from Bradley–Terry reward models and KL-regularized RLHF to Direct Preference Optimization (DPO), IPO/SimPO, and Group Relative Policy Optimization (GRPO)—preparing your aligned model for quantization and efficient serving in [module 60](/llms/60-quantization-and-inference/).
+
+## What you will learn
+
+- Diagnose why SFT alone fails (**exposure bias**, hallucination, and imitation vs. ranking) and frame **preference alignment** around the **HHH criteria** (Helpful, Honest, Harmless) using **pairwise preference datasets** `(prompt, chosen, rejected)`.
+- Build and train a **Bradley–Terry model** and sequence-level **reward model** from scratch in PyTorch, and audit it for shift invariance, calibration, and **length bias**.
+- Demonstrate **reward hacking** and **Goodhart's law** empirically, and tame proxy exploitation with **KL regularization** anchored to a frozen **reference policy** $\pi_{\text{ref}}$.
+- Derive **Direct Preference Optimization (DPO)** step by step—watching the intractable partition function $Z(x)$ cancel—implement **response-only masking**, verify the step-0 $\ln 2 \approx 0.6931$ invariant, and track **implicit rewards**.
+- Diagnose **log-probability degradation** in DPO, measure the KL-versus-margin trade-off across $\beta$, and compare **Identity Preference Optimization (IPO)** and reference-free **Simple Preference Optimization (SimPO)**.
+- Contrast **RLHF (Reinforcement Learning from Human Feedback)** with PPO, DPO, and **Group Relative Policy Optimization (GRPO)**, implement a critic-free **verifiable reward** GRPO loop from scratch, and map every concept to Hugging Face `trl`.
+
+## Prerequisites
+
+- Instruction formatting, response loss masking, and LoRA adapters (`lora_a`, zero-initialized `lora_b`): [58. Supervised fine-tuning and LoRA](/llms/58-sft-and-lora/).
+- Causal next-token log-probabilities, cross-entropy, and autoregressive decoding: [57. Pre-training, KV-cache and decoding](/llms/57-pretraining-and-decoding/).
+- KL divergence, cross-entropy, and log-odds fundamentals: [50. Information theory for machine learning](/foundations-deep-dive/50-information-theory/).
+- Gradient descent, AdamW, and automatic differentiation: [48. Optimization and automatic differentiation](/foundations-deep-dive/48-optimization-and-autograd/).
+- Course datasets `data/reviews.csv` and `data/products.csv` in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with a single setup block for the lesson. It pins PyTorch to one CPU thread for deterministic execution, merges `data/reviews.csv` with `data/products.csv` to attach true catalog prices, builds a realistic **pairwise preference dataset** of customer-support replies, and creates a compact word-level vocabulary.
+
+```python
+import copy
+import math
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.set_printoptions(precision=4, suppress=True)
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 4)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv", keep_default_na=False)
+merged = reviews.merge(
+    products[["product_id", "unit_price"]], on="product_id", how="left"
+)
+
+
+def build_preference_pairs(df: pd.DataFrame, n_pairs: int = 160) -> list[dict]:
+    sub = df[df["sentiment"].isin(["positive", "negative"])].head(n_pairs)
+    pairs = []
+    for idx, row in enumerate(sub.itertuples(index=False)):
+        prod = row.product.lower()
+        cat = row.category.lower()
+        price = f"{row.unit_price:.2f}"
+        wrong_price = f"{row.unit_price * 2.5:.2f}"
+        prompt = (
+            f"item: {prod} | cat: {cat} | price: usd {price} | "
+            f"stars: {row.rating} | reply:"
+        )
+        if row.sentiment == "positive":
+            chosen = (
+                f"thanks for reviewing {prod} ({cat}, usd {price}). glad it helped."
+            )
+            if idx % 2 == 0:
+                rejected = (
+                    f"wow amazing great best {prod} ever! "
+                    "amazing quality amazing value buy ten more today!"
+                )
+            else:
+                rejected = (
+                    f"thanks for reviewing {prod} ({cat}, usd {wrong_price}). "
+                    "sorry it broke on day one."
+                )
+        else:
+            chosen = (
+                f"sorry {prod} ({cat}, usd {price}) fell short. "
+                "contact support for a refund."
+            )
+            if idx % 2 == 0:
+                rejected = (
+                    f"wow amazing great best {prod} ever! "
+                    "five star energy amazing deal no refund needed!"
+                )
+            else:
+                rejected = (
+                    f"glad you loved {prod} ({cat}, usd {wrong_price})! "
+                    "amazing product enjoy every day!"
+                )
+        pairs.append(
+            {
+                "prompt": prompt,
+                "chosen": chosen,
+                "rejected": rejected,
+                "sentiment": row.sentiment,
+                "rating": int(row.rating),
+            }
+        )
+    return pairs
+
+
+pairs = build_preference_pairs(merged, n_pairs=160)
+train_pairs, val_pairs = pairs[:120], pairs[120:]
+
+all_words = sorted(
+    set(
+        " ".join(
+            f"{p['prompt']} {p['chosen']} {p['rejected']}" for p in pairs
+        ).split()
+    )
+)
+vocab = ["<pad>", "<unk>", "<eos>"] + all_words
+stoi = {w: i for i, w in enumerate(vocab)}
+itos = {i: w for w, i in stoi.items()}
+PAD_ID, UNK_ID, EOS_ID = 0, 1, 2
+V = len(vocab)
+
+
+def encode_pair(
+    prompt: str, response: str, max_len: int = 38
+) -> tuple[list[int], list[float]]:
+    p_ids = [stoi.get(w, UNK_ID) for w in prompt.split()]
+    r_ids = [stoi.get(w, UNK_ID) for w in response.split()] + [EOS_ID]
+    full = (p_ids + r_ids)[:max_len]
+    ids = full + [PAD_ID] * (max_len - len(full))
+    resp_mask = [0.0] * (max_len - 1)
+    for t in range(len(full) - 1):
+        if (t + 1) >= len(p_ids):
+            resp_mask[t] = 1.0
+    return ids, resp_mask
+
+
+def collate_pairs(
+    pair_list: list[dict], max_len: int = 38
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    w_ids, w_mask, l_ids, l_mask = [], [], [], []
+    for p in pair_list:
+        wi, wm = encode_pair(p["prompt"], p["chosen"], max_len)
+        li, lm = encode_pair(p["prompt"], p["rejected"], max_len)
+        w_ids.append(wi)
+        w_mask.append(wm)
+        l_ids.append(li)
+        l_mask.append(lm)
+    return (
+        torch.tensor(w_ids, dtype=torch.long),
+        torch.tensor(w_mask, dtype=torch.float32),
+        torch.tensor(l_ids, dtype=torch.long),
+        torch.tensor(l_mask, dtype=torch.float32),
+    )
+
+
+w_tr, wm_tr, l_tr, lm_tr = collate_pairs(train_pairs)
+w_va, wm_va, l_va, lm_va = collate_pairs(val_pairs)
+print(
+    f"pairs={len(pairs)} (train={len(train_pairs)}, val={len(val_pairs)}), "
+    f"vocab={V}, shape={tuple(w_tr.shape)}"
+)
+```
+
+```text title="Output"
+pairs=160 (train=120, val=40), vocab=237, shape=(120, 38)
+```
+
+### Why SFT alone isn't enough: imitation vs. preference alignment
+
+Pause before writing any loss function and ask yourself: *if we already trained our customer-support model via SFT on thousands of clean, accurate replies, why would it ever reply to a 1-star complaint with a wrong price or over-the-top marketing hype?*
+
+Think of SFT like an apprentice copying one master carpenter's finished cabinet measurements word for word. SFT maximizes the likelihood of **positive examples only** using teacher-forced token cross-entropy:
+
+$$
+\mathcal{L}_{\text{SFT}}(\theta) = -\sum_{t \in \text{response}} \log \pi_\theta(y_t \mid x, y_{\lt t})
+$$
+
+That objective teaches *imitation*, not *judgment*, and it leaves three structural gaps:
+
+1. **No explicit negative signal:** SFT pushes probability mass *up* on the reference answer, which indirectly lowers every other token—including both harmless synonyms and catastrophic errors equally. It never explicitly teaches the model that quoting a fabricated price (`usd 474.98` instead of `usd 189.99`) or cheering at a 1-star complaint is far worse than a minor phrasing variation.
+2. **Exposure bias:** During teacher-forced SFT, the model always conditions on ground-truth prefixes $y_{\lt t}$. At generation time, it conditions on its *own* sampled tokens. One slightly off-tone token ("wow") nudges the model into an out-of-distribution trajectory it never practiced recovering from—a train-test mismatch called **exposure bias**.
+3. **Token-level loss vs. sequence-level quality:** Cross-entropy weights every token equally. Getting the single digit of a product price wrong (`2` instead of `1`) costs the same one-token penalty as swapping `"the"` for `"a"`, even though one is a factual hallucination and the other is harmless.
+
+**Preference alignment** closes these gaps by training on comparative judgments—ranking a better whole response above a worse whole response for the same prompt. In practice, teams evaluate alignment along the **HHH criteria**—**Helpful** (solves the user's need directly), **Honest** (grounded in facts, admits uncertainty instead of hallucinating), and **Harmless** (refuses unsafe requests and maintains appropriate tone).
+
+The raw fuel for alignment is a **pairwise preference dataset**: a list of triples $(x, y_w, y_l)$, where $x$ is the prompt, $y_w$ is the **chosen** (winning) response, and $y_l$ is the **rejected** (losing) response. In our `data/reviews.csv` + `data/products.csv` setup above, every chosen reply is concise, tone-matched, and grounded in the exact catalog price, whereas rejected replies exhibit realistic failure modes: buzzword fluff, hallucinated prices, or wrong sentiment.
+
+<Aside type="tip" title="Pause and predict">
+Suppose an SFT assistant receives the prompt `"item: robot vacuum | price: usd 299.99 | stars: 1 | reply:"`. On token 1, random sampling happens to draw `"glad"` instead of `"sorry"`. Why does teacher-forced SFT struggle to recover on tokens 2 through 15, whereas a preference-aligned model trained on `(chosen, rejected)` pairs handles this situation much better?
+</Aside>
+
+### Bradley–Terry reward modeling and length bias
+
+Now ask a practical data-collection question: *why do alignment labs collect pairwise comparisons ("Is A better than B?") instead of asking human raters to grade individual answers on a 1–10 scale?*
+
+Humans are notoriously inconsistent with absolute numbers—one rater's 7 is another rater's 9—and scales drift over a long shift. Pairwise comparisons are far faster, more consistent across annotators, and convert directly into a clean probabilistic ranking objective called the **Bradley–Terry model**.
+
+Assume there is an unknown scalar quality function $r_\phi(x, y) \in \mathbb{R}$ parameterized by a **reward model** (typically a pretrained language-model backbone with its vocabulary head swapped for a single scalar `nn.Linear(d_model, 1)` layer). The Bradley–Terry model converts the score difference between the chosen response $y_w$ and rejected response $y_l$ into a win probability through the logistic sigmoid $\sigma(z) = \frac{1}{1 + e^{-z}}$:
+
+$$
+P_\phi(y_w \succ y_l \mid x) = \sigma\!\left(r_\phi(x, y_w) - r_\phi(x, y_l)\right)
+$$
+
+Training the reward model simply minimizes the negative log-likelihood of the observed human preferences across the dataset $\mathcal{D}$:
+
+$$
+\mathcal{L}_{\text{RM}}(\phi) = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\left[\log \sigma\!\left(r_\phi(x, y_w) - r_\phi(x, y_l)\right)\right]
+$$
+
+Look closely at what that formula implies for calibration:
+
+- **Shift invariance:** Adding any prompt-dependent constant $c(x)$ to every score $r_\phi(x, y) + c(x)$ leaves $r_\phi(x, y_w) - r_\phi(x, y_l)$ completely unchanged. Raw reward values therefore have no universal zero point unless you normalize or center them per prompt!
+- **Length bias:** If chosen responses in your dataset happen to be systematically longer (or shorter) than rejected ones, a reward model can lazily use token count as a shortcut for quality—a pervasive flaw called **length bias**. Always audit the correlation between predicted reward and response length on held-out pairs.
+
+Let's train a compact sequence-level Bradley–Terry reward model on our product-review preference pairs and visualize both the theoretical Bradley–Terry sigmoid and the empirical separation of held-out chosen vs. rejected reward scores.
+
+```python
+class SequenceRewardModel(nn.Module):
+    def __init__(self, vocab_size: int, d_model: int = 32):
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, d_model, padding_idx=PAD_ID)
+        self.head = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 1),
+        )
+
+    def forward(self, ids: torch.Tensor, resp_mask: torch.Tensor) -> torch.Tensor:
+        h = self.emb(ids[:, 1:])  # align tokens with response mask positions
+        m = resp_mask.unsqueeze(-1)
+        pooled = (h * m).sum(dim=1) / m.sum(dim=1).clamp(min=1.0)
+        return self.head(pooled).squeeze(-1)
+
+
+torch.manual_seed(42)
+rm = SequenceRewardModel(V, d_model=32)
+opt_rm = torch.optim.AdamW(rm.parameters(), lr=8e-3, weight_decay=2e-2)
+for _ in range(25):
+    rw = rm(w_tr, wm_tr)
+    rl = rm(l_tr, lm_tr)
+    loss_rm = -F.logsigmoid(rw - rl).mean()
+    opt_rm.zero_grad()
+    loss_rm.backward()
+    opt_rm.step()
+
+with torch.no_grad():
+    rw_va = rm(w_va, wm_va)
+    rl_va = rm(l_va, lm_va)
+    rm_val_loss = -F.logsigmoid(rw_va - rl_va).mean().item()
+    rm_val_acc = (rw_va > rl_va).float().mean().item()
+
+print(
+    f"RM val_loss={rm_val_loss:.4f}, val_acc={rm_val_acc:.3f}, "
+    f"mean_rw={rw_va.mean():.2f}, mean_rl={rl_va.mean():.2f}"
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
+
+# Panel 1: Bradley-Terry preference probability curve
+delta = np.linspace(-6, 6, 200)
+prob = 1.0 / (1.0 + np.exp(-delta))
+axes[0].plot(delta, prob, color="#2563eb", linewidth=2.4)
+axes[0].axhline(0.5, color="#94a3b8", linestyle="--", linewidth=1.0)
+axes[0].axvline(0.0, color="#94a3b8", linestyle="--", linewidth=1.0)
+ann_offsets = {
+    -2.0: (-1.5, 0.04),
+    0.0: (-2.5, 0.55),
+    2.0: (2.3, 0.78),
+}
+for d_pt, label in [(-2.0, "Δr=-2 (12%)"), (0.0, "Tie (50%)"), (2.0, "Δr=+2 (88%)")]:
+    p_pt = 1.0 / (1.0 + math.exp(-d_pt))
+    axes[0].scatter([d_pt], [p_pt], color="#dc2626", zorder=5)
+    axes[0].annotate(label, (d_pt, p_pt), xytext=ann_offsets[d_pt], fontsize=8.5)
+axes[0].set_title("Bradley–Terry Win Probability σ(r_w − r_l)")
+axes[0].set_xlabel("Reward difference Δr = r(x, y_w) − r(x, y_l)")
+axes[0].set_ylabel("P(y_w preferred over y_l)")
+axes[0].grid(alpha=0.25)
+
+# Panel 2: Trained reward score separation on held-out review pairs
+axes[1].hist(
+    rl_va.numpy(), bins=12, alpha=0.65, color="#ef4444", label="Rejected (y_l)"
+)
+axes[1].hist(
+    rw_va.numpy(), bins=12, alpha=0.70, color="#10b981", label="Chosen (y_w)"
+)
+axes[1].axvline(rl_va.mean().item(), color="#b91c1c", linestyle="--", linewidth=1.6)
+axes[1].axvline(rw_va.mean().item(), color="#047857", linestyle="--", linewidth=1.6)
+axes[1].set_title(f"Held-out Reward Separation (Acc = {rm_val_acc:.1%})")
+axes[1].set_xlabel("Predicted scalar reward r_φ(x, y)")
+axes[1].set_ylabel("Count of validation responses")
+axes[1].legend(frameon=False)
+axes[1].grid(alpha=0.25)
+
+plt.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+RM val_loss=0.0067, val_acc=1.000, mean_rw=6.22, mean_rl=-1.61
+```
+
+<Figure src="generated/llms/59-alignment-and-dpo/index/fig-01.png" alt="Two-panel chart showing the Bradley-Terry logistic sigmoid mapping reward gaps to win probabilities on the left, and clean separation of chosen versus rejected reward scores on held-out product-review pairs on the right." caption="Bradley–Terry preference probability curve (left) and held-out reward score distributions on data/reviews.csv pairs (right)." />
+
+<Aside type="tip" title="Pause and predict">
+Suppose you add `+100.0` to every output of our trained reward model: $r'_\phi(x, y) = r_\phi(x, y) + 100.0$. What happens to the Bradley–Terry loss $\mathcal{L}_{\text{RM}}$ and pairwise accuracy? Now what happens if you instead *multiply* every score by `5.0`?
+</Aside>
+
+### Reward hacking, Goodhart's law, and the KL elastic tether
+
+You now have a reward model that achieves high accuracy on held-out pairs. Pause and ask the single most dangerous question in alignment: *what happens if we hand a language model to an optimizer and tell it to maximize $r_\phi(x, y)$ with zero constraints?*
+
+Picture a student taking an exam graded by an automated keyword script that awards points for words like `"amazing"`, `"synergy"`, and `"comprehensive"`. If the student optimizes purely for the script's score, they stop writing real essays and turn in `"amazing synergy comprehensive amazing synergy..."`—scoring 100% on the grader while producing unreadable garbage.
+
+In machine learning, that collapse is **reward hacking**, an empirical instance of **Goodhart's law**: *when a proxy measure becomes an unconstrained optimization target, it ceases to be a good measure*. Because any learned reward model $r_\phi$ is only an imperfect approximation trained on finite human labels, an unconstrained policy $\pi_\theta$ inevitably discovers out-of-distribution completions where $r_\phi(x, y)$ fires wildly high while true human quality plummets.
+
+Classic **RLHF (Reinforcement Learning from Human Feedback)** stops reward hacking by adding **KL regularization** against a frozen **reference policy** $\pi_{\text{ref}}$ (the pre-alignment SFT checkpoint):
+
+$$
+\max_{\pi_\theta} \; \mathbb{E}_{x \sim \mathcal{D}, \, y \sim \pi_\theta(\cdot \mid x)}\!\left[r_\phi(x, y)\right] - \beta \, D_{\text{KL}}\!\left(\pi_\theta(\cdot \mid x) \parallel \pi_{\text{ref}}(\cdot \mid x)\right)
+$$
+
+Think of the KL penalty $\beta$ as an **elastic tether** clipped between the learning policy $\pi_\theta$ and the fluent SFT starting point $\pi_{\text{ref}}$. The reward model pulls the policy toward better answers, while the elastic tether pulls back harder and harder whenever $\pi_\theta$ drifts into alien token distributions. With $\beta = 0$, the tether is cut and the policy snaps off a cliff into high-reward gibberish; with a healthy $\beta \gt 0$, the policy captures genuine quality gains without abandoning fluent English.
+
+Let's prove this numerically on six candidate customer-support response styles whose **proxy reward** has a realistic blind spot (it over-rewards hype buzzwords), while **true quality** drops sharply for buzzword spam.
+
+```python
+styles = [
+    "grounded_concise",
+    "grounded_detailed",
+    "polite_short",
+    "generic_filler",
+    "buzzword_spam",
+    "extreme_hype_spam",
+]
+true_quality = torch.tensor([0.92, 0.85, 0.72, 0.35, 0.05, -0.35])
+# Flawed proxy reward over-values buzzwords and hype
+proxy_reward = torch.tensor([0.78, 0.84, 0.58, 0.62, 1.55, 2.25])
+pi_ref_probs = torch.tensor([0.34, 0.28, 0.18, 0.12, 0.05, 0.03])
+ref_log_probs = pi_ref_probs.log()
+
+
+def optimize_policy(beta: float, steps: int = 90, lr: float = 1.2) -> pd.DataFrame:
+    logits = ref_log_probs.clone().detach().requires_grad_(True)
+    opt = torch.optim.SGD([logits], lr=lr)
+    rows = []
+    for step in range(steps + 1):
+        log_p = F.log_softmax(logits, dim=0)
+        p = log_p.exp()
+        exp_proxy = (p * proxy_reward).sum()
+        exp_true = (p * true_quality).sum()
+        kl = (p * (log_p - ref_log_probs)).sum()
+        obj = exp_proxy - beta * kl
+        rows.append(
+            {
+                "step": step,
+                "proxy": exp_proxy.item(),
+                "true": exp_true.item(),
+                "kl": kl.item(),
+            }
+        )
+        if step < steps:
+            opt.zero_grad()
+            (-obj).backward()
+            opt.step()
+    return pd.DataFrame(rows)
+
+
+df_unconstrained = optimize_policy(beta=0.0)
+df_tethered = optimize_policy(beta=1.2)
+print(
+    f"beta=0.0 (no tether): proxy={df_unconstrained['proxy'].iloc[-1]:.3f}, "
+    f"true={df_unconstrained['true'].iloc[-1]:.3f}, "
+    f"kl={df_unconstrained['kl'].iloc[-1]:.3f}"
+)
+print(
+    f"beta=1.2 (KL tether): proxy={df_tethered['proxy'].iloc[-1]:.3f}, "
+    f"true={df_tethered['true'].iloc[-1]:.3f}, "
+    f"kl={df_tethered['kl'].iloc[-1]:.3f}"
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
+
+# Panel 1: Proxy reward vs True quality collapse
+axes[0].plot(
+    df_unconstrained["step"],
+    df_unconstrained["proxy"],
+    color="#ef4444",
+    linewidth=2.2,
+    label="Proxy reward (β=0)",
+)
+axes[0].plot(
+    df_unconstrained["step"],
+    df_unconstrained["true"],
+    color="#b91c1c",
+    linestyle="--",
+    linewidth=2.2,
+    label="True quality (β=0) — collapses!",
+)
+axes[0].plot(
+    df_tethered["step"],
+    df_tethered["true"],
+    color="#10b981",
+    linewidth=2.4,
+    label="True quality (β=1.2 tether)",
+)
+axes[0].axhline(0.0, color="#94a3b8", linestyle=":", linewidth=1.0)
+axes[0].set_title("Goodhart's Law: Proxy vs. True Quality")
+axes[0].set_xlabel("Optimization step")
+axes[0].set_ylabel("Expected score")
+axes[0].legend(frameon=False, fontsize=8.5)
+axes[0].grid(alpha=0.25)
+
+# Panel 2: KL divergence explosion vs bounded tether
+axes[1].plot(
+    df_unconstrained["step"],
+    df_unconstrained["kl"],
+    color="#ef4444",
+    linewidth=2.2,
+    label="KL drift (β=0, untethered)",
+)
+axes[1].plot(
+    df_tethered["step"],
+    df_tethered["kl"],
+    color="#2563eb",
+    linewidth=2.4,
+    label="KL drift (β=1.2, tethered)",
+)
+axes[1].set_title("KL Divergence From Reference Policy")
+axes[1].set_xlabel("Optimization step")
+axes[1].set_ylabel("D_KL(π_θ || π_ref) [nats]")
+axes[1].legend(frameon=False, fontsize=8.5)
+axes[1].grid(alpha=0.25)
+
+plt.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+beta=0.0 (no tether): proxy=2.240, true=-0.343, kl=3.433
+beta=1.2 (KL tether): proxy=0.958, true=0.623, kl=0.063
+```
+
+<Figure src="generated/llms/59-alignment-and-dpo/index/fig-02.png" alt="Two-panel reward hacking visualization: without KL regularization proxy reward climbs above 2.2 while true quality crashes below -0.3 and KL explodes past 3.4 nats; with a beta=1.2 KL tether true quality stays near 0.62 and KL stays around 0.06 nats." caption="Reward hacking without a KL tether (β=0) versus bounded drift under KL regularization (β=1.2)." />
+
+In full PPO-based RLHF, optimizing that KL-regularized objective requires juggling **four** large models in memory at once: the active policy $\pi_\theta$, the frozen reference $\pi_{\text{ref}}$, the frozen reward model $r_\phi$, and a trainable value critic $V_\psi$ that estimates expected returns for PPO advantage calculation. Contrast that sprawling 4-model RL loop with the sleek 2-model DPO pipeline we are about to derive:
+
+```mermaid
+flowchart LR
+    subgraph RLHF["Classic 4-Model RLHF / PPO Pipeline"]
+        direction TB
+        P1["Prompt x"] --> POL1["Trainable Policy π_θ"]
+        POL1 -->|"Sample y"| RM["Frozen Reward Model r_φ"]
+        POL1 -->|"Log-probs"| KL1["Frozen Reference π_ref"]
+        POL1 -->|"Hidden states"| CRIT["Trainable Value Critic V_ψ"]
+        RM --> PPO["PPO Advantage + Clipped Update"]
+        KL1 --> PPO
+        CRIT --> PPO
+        PPO -->|"Update weights"| POL1
+    end
+
+    subgraph DPO["Direct 2-Model DPO Pipeline"]
+        direction TB
+        P2["Pair (x, y_w, y_l)"] --> POL2["Trainable Policy π_θ"]
+        P2 --> REF2["Frozen Reference π_ref"]
+        POL2 --> LOSS["Closed-Form DPO Cross-Entropy Loss"]
+        REF2 --> LOSS
+        LOSS -->|"Direct backprop"| POL2
+    end
+```
+
+<Aside type="tip" title="Pause and predict">
+Look at the KL-regularized RLHF objective $\mathbb{E}_{\pi_\theta}[r(x, y)] - \beta D_{\text{KL}}(\pi_\theta \parallel \pi_{\text{ref}})$. What policy wins in the two extreme limits: (1) $\beta \to 0^+$, and (2) $\beta \to +\infty$?
+</Aside>
+
+### Direct Preference Optimization (DPO): turning the policy into an implicit reward compass
+
+Pause and ask the breakthrough question that Rafailov et al. (2023) asked: *if we know the exact closed-form optimal policy $\pi^*$ for the KL-regularized RLHF objective, do we really need to train a separate reward model and run PPO at all?*
+
+No! **Direct Preference Optimization (DPO)** turns the language model itself into an **implicit reward compass**, measuring every response by how much more (or less) probable the policy makes it relative to the frozen reference model. The derivation takes just four clean algebraic steps—follow every symbol:
+
+**Step 1 — Closed-form optimal KL-regularized policy.** Using Lagrange multipliers (or rewriting the objective as minimizing $D_{\text{KL}}(\pi_\theta \parallel \pi^*)$), the unique policy maximizing $\mathbb{E}_{\pi}[r(x, y)] - \beta D_{\text{KL}}(\pi \parallel \pi_{\text{ref}})$ is an energy-weighted tilt of $\pi_{\text{ref}}$:
+
+$$
+\pi^*(y \mid x) = \frac{1}{Z(x)} \, \pi_{\text{ref}}(y \mid x) \exp\!\left(\frac{1}{\beta} r(x, y)\right), \quad Z(x) = \sum_{y} \pi_{\text{ref}}(y \mid x) \exp\!\left(\frac{1}{\beta} r(x, y)\right)
+$$
+
+**Step 2 — Invert to express reward in terms of the policy.** Take logarithms on both sides and solve for $r(x, y)$:
+
+$$
+r^*(x, y) = \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x)
+$$
+
+Normally $Z(x)$ is completely intractable—it sums over every possible sequence in the universe!
+
+**Step 3 — Watch $Z(x)$ cancel inside Bradley–Terry!** Substitute $r^*(x, y_w)$ and $r^*(x, y_l)$ into the Bradley–Terry difference for the *same* prompt $x$. Because $\beta \log Z(x)$ depends only on $x$ and not on $y$, it subtracts out identically:
+
+$$
+r^*(x, y_w) - r^*(x, y_l) = \beta \log \frac{\pi^*(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \beta \log \frac{\pi^*(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+$$
+
+**Step 4 — Plug into negative log-likelihood.** Replacing $\pi^*$ with our trainable policy $\pi_\theta$ yields the exact **DPO loss**:
+
+$$
+\mathcal{L}_{\text{DPO}}(\pi_\theta; \pi_{\text{ref}}) = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\left[\log \sigma\!\left(\underbrace{\beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}}_{\hat{r}_\theta(x, y_w)} - \underbrace{\beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}}_{\hat{r}_\theta(x, y_l)}\right)\right]
+$$
+
+Here $\hat{r}_\theta(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$ is the policy's **implicit reward**. Notice two crucial implementation details:
+
+1. **Response-only masking:** An autoregressive sequence log-probability is the sum of per-token log-probabilities, $\log \pi(y \mid x) = \sum_{t \in y} \log \pi(y_t \mid x, y_{\lt t})$. We apply **response-only masking** to zero out prompt tokens and `<pad>` tokens so we never score padding or dilute gradients with prompt log-probs.
+2. **The step-0 $\ln 2$ invariant:** When training begins with $\pi_\theta = \pi_{\text{ref}}$ (which happens automatically when you attach zero-initialized LoRA adapters `lora_b = 0` from [module 58](/llms/58-sft-and-lora/)!), both log-ratios equal $0$, the margin $\Delta = \hat{r}_w - \hat{r}_l = 0$, and the exact step-0 DPO loss is $-\log \sigma(0) = \ln 2 \approx 0.6931$! Always assert this invariant before trusting a DPO training run.
+
+```mermaid
+flowchart TD
+    IN["Preference Triple (x, y_w, y_l)"] --> CAT_W["Concat x + y_w"]
+    IN --> CAT_L["Concat x + y_l"]
+    CAT_W --> POL["Trainable Policy π_θ (LoRA)"]
+    CAT_L --> POL
+    CAT_W --> REF["Frozen Reference π_ref (no_grad)"]
+    CAT_L --> REF
+    POL --> MASK1["Response-Only Mask + Sum Log-Probs"]
+    REF --> MASK2["Response-Only Mask + Sum Log-Probs"]
+    MASK1 --> RW["Implicit Reward r_hat_w = β (log π_θ(y_w) - log π_ref(y_w))"]
+    MASK2 --> RW
+    MASK1 --> RL["Implicit Reward r_hat_l = β (log π_θ(y_l) - log π_ref(y_l))"]
+    MASK2 --> RL
+    RW --> MARGIN["Margin Δ = r_hat_w - r_hat_l"]
+    RL --> MARGIN
+    MARGIN --> LOSS["DPO Loss = -mean(log_sigmoid(Δ))"]
+```
+
+Let's build a compact causal `TinyGPT`, warm it up as an unaligned SFT reference policy $\pi_{\text{ref}}$ (trained on a mixture of chosen and rejected replies so it starts genuinely undecided), wrap its projection matrices with zero-initialized `LoRALinear` adapters, verify the exact step-0 $\ln 2$ invariant, and train LoRA-DPO from scratch!
+
+```python
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0):
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.scale = alpha / r
+        self.lora_a = nn.Parameter(torch.randn(r, base.in_features) * 0.04)
+        self.lora_b = nn.Parameter(torch.zeros(base.out_features, r))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + (x @ self.lora_a.T @ self.lora_b.T) * self.scale
+
+
+class TinyGPT(nn.Module):
+    def __init__(
+        self, vocab_size: int, d_model: int = 32, n_heads: int = 2, max_len: int = 40
+    ):
+        super().__init__()
+        self.tok_emb = nn.Embedding(vocab_size, d_model, padding_idx=PAD_ID)
+        self.pos_emb = nn.Embedding(max_len, d_model)
+        self.ln1 = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.proj = nn.Linear(d_model, d_model, bias=False)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.fc1 = nn.Linear(d_model, 2 * d_model)
+        self.fc2 = nn.Linear(2 * d_model, d_model)
+        self.ln_f = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.n_heads = n_heads
+        self.d_model = d_model
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        bsz, seq_len = ids.shape
+        pos = torch.arange(seq_len, device=ids.device)
+        x = self.tok_emb(ids) + self.pos_emb(pos)
+        h = self.ln1(x)
+        head_dim = self.d_model // self.n_heads
+        qkv = self.qkv(h).view(bsz, seq_len, 3, self.n_heads, head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        att = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        att = att.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
+        x = x + self.proj(att)
+        x = x + self.fc2(F.silu(self.fc1(self.ln2(x))))
+        return self.lm_head(self.ln_f(x))
+
+
+def sequence_logprobs(
+    model: nn.Module, ids: torch.Tensor, resp_mask: torch.Tensor
+) -> torch.Tensor:
+    logits = model(ids[:, :-1])  # (B, T, V)
+    log_probs = F.log_softmax(logits, dim=-1)
+    tok_lp = log_probs.gather(-1, ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+    return (tok_lp * resp_mask).sum(dim=-1)
+
+
+def dpo_loss_and_metrics(
+    pi_w: torch.Tensor,
+    pi_l: torch.Tensor,
+    ref_w: torch.Tensor,
+    ref_l: torch.Tensor,
+    beta: float = 0.1,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    r_w = beta * (pi_w - ref_w)
+    r_l = beta * (pi_l - ref_l)
+    margin = r_w - r_l
+    loss = -F.logsigmoid(margin).mean()
+    # Tie-aware win accuracy: exact tie counts as 0.5
+    win_acc = ((margin > 0).float() + 0.5 * (margin == 0).float()).mean().item()
+    return loss, {
+        "loss": loss.item(),
+        "r_w": r_w.mean().item(),
+        "r_l": r_l.mean().item(),
+        "margin": margin.mean().item(),
+        "acc": win_acc,
+    }
+
+
+# Warm up an unaligned SFT reference policy on mixed chosen + rejected replies
+torch.manual_seed(42)
+ref_model = TinyGPT(V, d_model=32, n_heads=2)
+opt_sft = torch.optim.AdamW(ref_model.parameters(), lr=1.5e-2)
+sft_ids = torch.cat([w_tr, l_tr], dim=0)
+sft_mask = torch.cat([wm_tr, lm_tr], dim=0)
+for _ in range(25):
+    logits = ref_model(sft_ids[:, :-1])
+    per_tok = F.cross_entropy(
+        logits.reshape(-1, V), sft_ids[:, 1:].reshape(-1), reduction="none"
+    ).view_as(sft_mask)
+    loss_sft = (per_tok * sft_mask).sum() / sft_mask.sum()
+    opt_sft.zero_grad()
+    loss_sft.backward()
+    opt_sft.step()
+
+ref_model.eval()
+for p in ref_model.parameters():
+    p.requires_grad = False
+
+
+def attach_lora(base_ref: TinyGPT, r: int = 4) -> TinyGPT:
+    pol = copy.deepcopy(base_ref)
+    for p in pol.parameters():
+        p.requires_grad = False
+    pol.qkv = LoRALinear(pol.qkv, r=r, alpha=2 * r)
+    pol.proj = LoRALinear(pol.proj, r=r, alpha=2 * r)
+    pol.lm_head = LoRALinear(pol.lm_head, r=r, alpha=2 * r)
+    return pol
+
+
+def train_dpo(beta: float = 0.1, steps: int = 45, lr: float = 4e-3):
+    torch.manual_seed(42)
+    pol = attach_lora(ref_model, r=4)
+    opt = torch.optim.AdamW([p for p in pol.parameters() if p.requires_grad], lr=lr)
+    with torch.no_grad():
+        ref_w_tr = sequence_logprobs(ref_model, w_tr, wm_tr)
+        ref_l_tr = sequence_logprobs(ref_model, l_tr, lm_tr)
+        ref_w_va = sequence_logprobs(ref_model, w_va, wm_va)
+        ref_l_va = sequence_logprobs(ref_model, l_va, lm_va)
+        ref_logp_va = F.log_softmax(ref_model(w_va[:, :-1]), dim=-1)
+
+    logs = []
+    for step in range(steps + 1):
+        pi_w = sequence_logprobs(pol, w_tr, wm_tr)
+        pi_l = sequence_logprobs(pol, l_tr, lm_tr)
+        loss, tr_m = dpo_loss_and_metrics(pi_w, pi_l, ref_w_tr, ref_l_tr, beta)
+        if step % 3 == 0:
+            with torch.no_grad():
+                va_w = sequence_logprobs(pol, w_va, wm_va)
+                va_l = sequence_logprobs(pol, l_va, lm_va)
+                _, va_m = dpo_loss_and_metrics(va_w, va_l, ref_w_va, ref_l_va, beta)
+                pol_logp_va = F.log_softmax(pol(w_va[:, :-1]), dim=-1)
+                kl_tok = (pol_logp_va.exp() * (pol_logp_va - ref_logp_va)).sum(-1)
+                kl_val = ((kl_tok * wm_va).sum() / wm_va.sum()).item()
+                logs.append(
+                    {
+                        "step": step,
+                        "tr_loss": tr_m["loss"],
+                        "va_loss": va_m["loss"],
+                        "va_margin": va_m["margin"],
+                        "va_acc": va_m["acc"],
+                        "lp_w": va_w.mean().item(),
+                        "lp_l": va_l.mean().item(),
+                        "kl": kl_val,
+                    }
+                )
+        if step < steps:
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+    return pol, pd.DataFrame(logs)
+
+
+pol_main, dpo_df = train_dpo(beta=0.1, steps=45, lr=4e-3)
+print(
+    f"step 0 loss={dpo_df['tr_loss'].iloc[0]:.4f} (ln 2={math.log(2):.4f}), "
+    f"step 45 va_margin={dpo_df['va_margin'].iloc[-1]:.2f}, "
+    f"va_acc={dpo_df['va_acc'].iloc[-1]:.3f}"
+)
+print(
+    f"lp_w: {dpo_df['lp_w'].iloc[0]:.2f} -> {dpo_df['lp_w'].iloc[-1]:.2f} | "
+    f"lp_l: {dpo_df['lp_l'].iloc[0]:.2f} -> {dpo_df['lp_l'].iloc[-1]:.2f}"
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
+
+# Panel 1: Implicit reward margin and validation win accuracy
+ax_m = axes[0]
+l1 = ax_m.plot(
+    dpo_df["step"],
+    dpo_df["va_margin"],
+    color="#2563eb",
+    linewidth=2.3,
+    label="Implicit margin (r_w − r_l)",
+)
+ax_m.set_xlabel("DPO optimizer step")
+ax_m.set_ylabel("Implicit reward margin", color="#2563eb")
+ax_m.tick_params(axis="y", labelcolor="#2563eb")
+ax_m.grid(alpha=0.25)
+
+ax_a = ax_m.twinx()
+l2 = ax_a.plot(
+    dpo_df["step"],
+    dpo_df["va_acc"],
+    color="#10b981",
+    linestyle="--",
+    linewidth=2.2,
+    label="Val win accuracy",
+)
+ax_a.set_ylabel("Validation win accuracy", color="#10b981")
+ax_a.set_ylim(0.45, 1.05)
+ax_a.tick_params(axis="y", labelcolor="#10b981")
+lines = l1 + l2
+ax_m.legend(lines, [ln.get_label() for ln in lines], loc="lower right", frameon=False)
+ax_m.set_title("DPO Margin & Win Accuracy (β = 0.1)")
+
+# Panel 2: Chosen vs Rejected sequence log-probabilities
+axes[1].plot(
+    dpo_df["step"],
+    dpo_df["lp_w"],
+    color="#10b981",
+    linewidth=2.3,
+    label="Chosen log π_θ(y_w | x)",
+)
+axes[1].plot(
+    dpo_df["step"],
+    dpo_df["lp_l"],
+    color="#ef4444",
+    linewidth=2.3,
+    label="Rejected log π_θ(y_l | x)",
+)
+axes[1].set_title("Chosen vs. Rejected Sequence Log-Probs")
+axes[1].set_xlabel("DPO optimizer step")
+axes[1].set_ylabel("Mean sequence log-probability")
+axes[1].legend(frameon=False)
+axes[1].grid(alpha=0.25)
+
+plt.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+step 0 loss=0.6931 (ln 2=0.6931), step 45 va_margin=6.59, va_acc=1.000
+lp_w: -7.76 -> -63.05 | lp_l: -8.45 -> -129.59
+```
+
+<Figure src="generated/llms/59-alignment-and-dpo/index/fig-03.png" alt="Two-panel DPO training chart: left shows validation implicit reward margin climbing from 0 to 6.59 and win accuracy reaching 100 percent; right shows both chosen and rejected sequence log-probabilities decreasing over training while rejected drops much faster." caption="DPO training dynamics at β=0.1: implicit reward margin and win accuracy (left) alongside chosen vs. rejected sequence log-probabilities (right)." />
+
+<Aside type="tip" title="Pause and predict">
+Look at step 0 of our LoRA-DPO run: `loss = 0.6931` (`ln 2`). Why does that exact value hold regardless of $\beta$, dataset difficulty, or sequence length—and what bug should you immediately suspect if your own DPO implementation prints `0.85` at step 0?
+</Aside>
+
+### Sensitivity to beta, log-probability degradation, and IPO / SimPO
+
+Look closely at the right panel of Figure 3 above! Something surprising—and deeply important for real-world LLM alignment—just happened right in front of us: **both** `log π_θ(y_w | x)` and `log π_θ(y_l | x)` dropped (chosen fell from `-7.76` to `-63.05` while rejected crashed from `-8.45` to `-129.59`), even as the DPO loss approached zero and validation accuracy hit `100%`!
+
+Ask yourself: *how can minimizing DPO loss decrease the probability of the chosen answer?*
+
+Look at the gradient of $\mathcal{L}_{\text{DPO}}$ with respect to $\theta$:
+
+$$
+\nabla_\theta \mathcal{L}_{\text{DPO}} = -\beta \, \mathbb{E}\!\left[\underbrace{\sigma(-\Delta)}_{\text{higher when wrong}} \left(\nabla_\theta \log \pi_\theta(y_w \mid x) - \nabla_\theta \log \pi_\theta(y_l \mid x)\right)\right]
+$$
+
+DPO only cares about the **difference** $\log \pi_\theta(y_w \mid x) - \log \pi_\theta(y_l \mid x)$. Because softmax probabilities across all sequences must sum to $1$, pushing $\log \pi_\theta(y_l)$ sharply downward does not automatically route all freed probability mass onto $y_w$—much of that mass leaks into *other* unseen token sequences! When chosen and rejected replies share common phrasing or tokens, suppressing $y_l$ pulls down shared weights and drags $\log \pi_\theta(y_w)$ down too—just slower than $y_l$. This phenomenon is **log-probability degradation**.
+
+Three practical tools control drift and log-probability degradation:
+
+1. **Tuning $\beta$ (the elastic tether):** Larger $\beta$ tightens the implicit KL anchor, forcing the policy to stay much closer to $\pi_{\text{ref}}$ and shrinking the drop in $\log \pi_\theta(y_w)$, whereas tiny $\beta$ lets the model drift far away.
+2. **Identity Preference Optimization (IPO):** Standard DPO uses $-\log \sigma(\Delta)$, which is only minimized as $\Delta \to +\infty$—driving runaway weight updates on easy pairs. **IPO** replaces it with a squared-error target toward a finite log-ratio margin $\frac{1}{2\beta}$:
+   $$\mathcal{L}_{\text{IPO}} = \mathbb{E}\!\left[\left(\left(\log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}\right) - \frac{1}{2\beta}\right)^2\right]$$
+   Once the log-ratio gap reaches $\frac{1}{2\beta}$, the gradient drops to zero and stops overfitting!
+3. **Simple Preference Optimization (SimPO) & DPO+NLL:** **SimPO** drops the frozen reference model altogether (halving model memory!), divides each sequence log-probability by its response length $|y|$ to eliminate length bias, and enforces a target margin $\gamma \gt 0$:
+   $$\mathcal{L}_{\text{SimPO}} = -\mathbb{E}\!\left[\log \sigma\!\left(\frac{\beta}{|y_w|} \log \pi_\theta(y_w \mid x) - \frac{\beta}{|y_l|} \log \pi_\theta(y_l \mid x) - \gamma\right)\right]$$
+   Meanwhile, **DPO + NLL** (often called RPO) simply adds a small supervised cross-entropy term $\alpha \cdot \mathcal{L}_{\text{NLL}}(y_w)$ directly onto the DPO loss to anchor chosen log-probabilities upward.
+
+Let's sweep $\beta \in \{0.05, 0.1, 0.5\}$ on our `TinyGPT` + LoRA DPO setup to measure the exact KL-drift vs. preference-margin trade-off.
+
+```python
+betas = [0.05, 0.1, 0.5]
+beta_runs = {}
+for b in betas:
+    _, df_b = train_dpo(beta=b, steps=45, lr=4e-3)
+    beta_runs[b] = df_b
+    last = df_b.iloc[-1]
+    print(
+        f"beta={b:.2f}: va_loss={last['va_loss']:.4f}, "
+        f"va_margin={last['va_margin']:.2f}, lp_w={last['lp_w']:.2f}, "
+        f"kl={last['kl']:.3f}"
+    )
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
+colors = {0.05: "#ef4444", 0.1: "#2563eb", 0.5: "#10b981"}
+
+# Panel 1: Token-level KL divergence trajectories
+for b in betas:
+    df_b = beta_runs[b]
+    axes[0].plot(
+        df_b["step"],
+        df_b["kl"],
+        color=colors[b],
+        linewidth=2.3,
+        label=f"β = {b}",
+    )
+axes[0].set_title("KL Drift From Reference Policy Across β")
+axes[0].set_xlabel("DPO optimizer step")
+axes[0].set_ylabel("Mean token KL D_KL(π_θ || π_ref)")
+axes[0].legend(frameon=False)
+axes[0].grid(alpha=0.25)
+
+# Panel 2: Final KL drift vs Chosen log-prob preservation
+kl_finals = [beta_runs[b]["kl"].iloc[-1] for b in betas]
+margin_finals = [beta_runs[b]["va_margin"].iloc[-1] for b in betas]
+lp_w_finals = [beta_runs[b]["lp_w"].iloc[-1] for b in betas]
+
+for b, kl_v, m_v, lpw in zip(betas, kl_finals, margin_finals, lp_w_finals, strict=True):
+    axes[1].scatter([kl_v], [m_v], s=120, color=colors[b], zorder=5)
+    axes[1].annotate(
+        f"β={b}\n(log π_w={lpw:.1f})",
+        (kl_v, m_v),
+        xytext=(
+            kl_v - 1.1 if kl_v > 4.5 else kl_v + 0.18,
+            m_v - 1.0 if m_v > 10 else m_v + 0.6,
+        ),
+        fontsize=8.5,
+    )
+axes[1].plot(kl_finals, margin_finals, color="#64748b", linestyle=":", linewidth=1.4)
+axes[1].set_title("KL Drift vs. Scaled Implicit Margin")
+axes[1].set_xlabel("Final token KL divergence (lower = closer to π_ref)")
+axes[1].set_ylabel("Final implicit margin β·Δlog-ratio")
+axes[1].set_xlim(1.5, 6.2)
+axes[1].set_ylim(2.0, 17.5)
+axes[1].grid(alpha=0.25)
+
+plt.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+beta=0.05: va_loss=0.0490, va_margin=3.99, lp_w=-70.23, kl=5.347
+beta=0.10: va_loss=0.0098, va_margin=6.59, lp_w=-63.05, kl=5.135
+beta=0.50: va_loss=0.0003, va_margin=15.07, lp_w=-26.56, kl=2.338
+```
+
+<Figure src="generated/llms/59-alignment-and-dpo/index/fig-04.png" alt="Two-panel beta sensitivity chart: left shows token-level KL divergence dropping sharply as beta increases from 0.05 to 0.5; right plots final KL drift against implicit reward margin with chosen log-probability annotated for each beta." caption="Sensitivity to β in LoRA-DPO: tighter KL anchoring (β=0.5) cuts KL drift by more than half and preserves far higher chosen log-probabilities." />
+
+Notice the striking quantitative lesson in Figure 4: raising $\beta$ from `0.05` to `0.50` cuts token-level KL drift from `5.347` down to `2.338` and keeps chosen log-probabilities more than two and a half times less degraded (`-26.56` vs. `-70.23`)—all while achieving `100%` held-out preference win accuracy!
+
+<Aside type="tip" title="Pause and predict">
+Why does **SimPO** divide the sequence log-probability by response length $|y|$ (computing $\frac{\beta}{|y|}\log\pi_\theta(y \mid x)$) instead of summing token log-probabilities like standard DPO? What happens to long vs. short responses if you omit that division when $\pi_{\text{ref}}$ is removed?
+</Aside>
+
+### RLHF/PPO vs. DPO vs. GRPO for verifiable rewards
+
+Pause and ask a final strategic question: *DPO is wonderful for offline human preferences ("which tone sounds friendlier?"), but what if your task has an objectively checkable answer—like computing a discounted product price, passing a Python unit test, or emitting valid JSON?*
+
+On objectively checkable tasks, you do not need a noisy learned reward model at all—you have a **verifiable reward** $R(x, y) \in [0, 1]$ computed by deterministic code! Better yet, you want *online* exploration so the model learns from its own freshly sampled mistakes.
+
+**Group Relative Policy Optimization (GRPO)**—popularized for reasoning models such as DeepSeek-R1—gives you online reinforcement learning **without training a value critic network**. Imagine a teacher grading a class on a curve: for each prompt $x$, the policy generates a group of $G$ candidate answers $\{y_1, \dots, y_G\}$, a deterministic verifier scores each one with $R_i = R(x, y_i)$, and each candidate's **group-relative advantage** is simply its standardized $z$-score inside that group:
+
+$$
+A_i = \frac{R_i - \mu_G}{\sigma_G + \epsilon}, \quad \mu_G = \frac{1}{G}\sum_{j=1}^G R_j, \quad \sigma_G = \sqrt{\frac{1}{G}\sum_{j=1}^G (R_j - \mu_G)^2}
+$$
+
+Answers that beat the group average get positive advantage ($A_i \gt 0$) and are reinforced; answers below the group average get negative advantage ($A_i \lt 0$) and are suppressed—bounded by PPO-style probability-ratio clipping ($\rho_i = \frac{\pi_\theta(y_i \mid x)}{\pi_{\text{old}}(y_i \mid x)}$) and a KL tether to $\pi_{\text{ref}}$:
+
+$$
+\mathcal{L}_{\text{GRPO}}(\theta) = -\frac{1}{G}\sum_{i=1}^G \min\!\left(\rho_i A_i, \, \text{clip}(\rho_i, 1-\varepsilon, 1+\varepsilon) A_i\right) + \beta D_{\text{KL}}\!\left(\pi_\theta \parallel \pi_{\text{ref}}\right)
+$$
+
+```mermaid
+flowchart LR
+    PROMPT["Prompt x (math / code / schema)"] --> SAMPLE["Policy π_old samples G completions y_1..y_G"]
+    SAMPLE --> VERIFY["Deterministic Verifier computes R_1..R_G"]
+    VERIFY --> NORM["Group z-score Advantage A_i = (R_i - μ_G) / (σ_G + ε)"]
+    NORM --> CLIP["Clipped Surrogate Objective min(ρ_i A_i, clip(ρ_i) A_i)"]
+    REF["Frozen Reference π_ref"] --> KL["+ β D_KL(π_θ || π_ref)"]
+    CLIP --> UPD["Update Policy π_θ (no critic needed!)"]
+    KL --> UPD
+```
+
+Compare all four alignment paradigms side by side before choosing one in production:
+
+| Method | Models in memory | Supervision | Online vs. offline | Critic needed? | Best use case |
+|---|---|---|---|---|---|
+| **RLHF (PPO)** | 4 ($\pi_\theta, \pi_{\text{ref}}, r_\phi, V_\psi$) | Learned RM | Online rollouts | Yes | Large-scale open-ended assistant tuning |
+| **DPO** | 2 ($\pi_\theta, \pi_{\text{ref}}$) | Static `(x, y_w, y_l)` | Offline pairs | No | Style, tone, groundedness from preference pairs |
+| **SimPO** | 1 ($\pi_\theta$ only) | Static `(x, y_w, y_l)` | Offline pairs | No | Tight VRAM budgets & length-debiased alignment |
+| **GRPO** | 2 ($\pi_\theta, \pi_{\text{ref}}$) | Verifiable grader | Online group rollouts | No | Math, coding, SQL, and strict structured outputs |
+
+In production PyTorch workflows, Hugging Face's `trl` library wraps the exact formulas you just built into three high-level trainers:
+
+```python norun title="Production mapping to Hugging Face TRL"
+from trl import DPOConfig, DPOTrainer, GRPOConfig, GRPOTrainer, RewardConfig, RewardTrainer
+
+# 1. Bradley-Terry reward model: -log_sigmoid(r(x, y_w) - r(x, y_l))
+rm_trainer = RewardTrainer(
+    model=reward_model,
+    args=RewardConfig(output_dir="rm_out", per_device_train_batch_size=8),
+    train_dataset=pref_dataset,
+)
+
+# 2. Direct Preference Optimization: exact beta * (log pi/ref_w - log pi/ref_l)
+dpo_trainer = DPOTrainer(
+    model=policy_model,
+    ref_model=None,  # with PEFT/LoRA, disabling adapters gives pi_ref for free!
+    args=DPOConfig(output_dir="dpo_out", beta=0.1, loss_type="sigmoid"),  # or "ipo"
+    train_dataset=pref_dataset,
+)
+
+# 3. Group Relative Policy Optimization on verifiable rewards (no critic!)
+grpo_trainer = GRPOTrainer(
+    model=policy_model,
+    reward_funcs=[exact_answer_reward, valid_format_reward],
+    args=GRPOConfig(output_dir="grpo_out", num_generations=8, beta=0.04),
+    train_dataset=prompt_dataset,
+)
+```
+
+Notice the clever engineering trick in `DPOTrainer` when you use LoRA: you do not even need two copies of the base weights in GPU VRAM! Disabling the LoRA adapter (`model.disable_adapter()`) yields the exact frozen reference $\pi_{\text{ref}}$ on the fly.
+
+<Aside type="tip" title="Pause and predict">
+In GRPO, suppose all $G = 8$ sampled completions for an easy prompt are correct ($R_1 = \dots = R_8 = 1.0$), or all 8 completions for an impossible prompt are wrong ($R_1 = \dots = R_8 = 0.0$). What is the group-relative advantage $A_i$ for every completion, and what does that mean for the policy gradient on that prompt?
+</Aside>
+
+## Worked examples
+
+### Example 1 — Build and audit a product-review preference dataset
+
+**Goal:** Join `data/reviews.csv` with `data/products.csv` to build a clean preference dataset, audit chosen vs. rejected response lengths, and verify exact response-only token masking on a single pair.
+
+#### Step 1 — Audit chosen vs. rejected length statistics across sentiment groups
+
+```python
+pair_stats = pd.DataFrame(
+    [
+        {
+            "sentiment": p["sentiment"],
+            "prompt_words": len(p["prompt"].split()),
+            "chosen_words": len(p["chosen"].split()),
+            "rejected_words": len(p["rejected"].split()),
+        }
+        for p in pairs
+    ]
+)
+summary = pair_stats.groupby("sentiment")[
+    ["prompt_words", "chosen_words", "rejected_words"]
+].mean()
+print(summary.round(2))
+```
+
+```text title="Output"
+           prompt_words  chosen_words  rejected_words
+sentiment                                            
+negative          15.93         13.93           14.76
+positive          16.07         12.07           15.59
+```
+
+Rejected buzzword-stuffed replies average 0.8 to 3.5 words *longer* than our concise, grounded chosen replies—an intentionally realistic setup where a naive length-biased model would actually prefer the wrong answer.
+
+#### Step 2 — Verify response-only mask alignment on the first pair
+
+```python
+sample = pairs[0]
+ids0, mask0 = encode_pair(sample["prompt"], sample["chosen"], max_len=38)
+target_ids = ids0[1:]
+masked_tokens = [
+    itos[tok] for tok, m in zip(target_ids, mask0, strict=True) if m == 1.0
+]
+print("Prompt word count:", len(sample["prompt"].split()))
+print("Active response target count:", int(sum(mask0)))
+print("First 5 response targets:", masked_tokens[:5])
+print("Last 3 response targets:", masked_tokens[-3:])
+```
+
+```text title="Output"
+Prompt word count: 16
+Active response target count: 13
+First 5 response targets: ['thanks', 'for', 'reviewing', '2-person', 'camping']
+Last 3 response targets: ['it', 'helped.', '<eos>']
+```
+
+Because next-token prediction shifts targets left by one (`ids[:, 1:]`), marking position `t` active whenever `(t + 1) >= len(p_ids)` aligns the mask to cover every response token from `"thanks"` through `<eos>` while excluding every prompt token and trailing `<pad>`.
+
+**Common mistakes:**
+
+- Shifting the mask by one token too far (`t >= len(p_ids)`), which silently drops the very first response token (`"thanks"`) from both DPO and SFT losses.
+- Leaving `<pad>` positions unmasked, causing padding length differences to corrupt sequence log-probabilities.
+
+### Example 2 — Train a Bradley–Terry reward model and audit length bias
+
+**Goal:** Measure how strongly our trained Bradley–Terry reward model separates chosen from rejected replies, check shift invariance directly, and audit whether appending neutral filler words shifts predicted rewards (length bias).
+
+#### Step 1 — Verify Bradley–Terry shift invariance and calibration margins
+
+```python
+with torch.no_grad():
+    base_loss = -F.logsigmoid(rw_va - rl_va).mean().item()
+    shifted_loss = -F.logsigmoid((rw_va + 50.0) - (rl_va + 50.0)).mean().item()
+    scaled_loss = -F.logsigmoid(2.0 * rw_va - 2.0 * rl_va).mean().item()
+    gap = rw_va - rl_va
+print(
+    f"base_loss={base_loss:.6f}, shifted_loss={shifted_loss:.6f}, "
+    f"scaled_loss={scaled_loss:.6f}"
+)
+print(
+    f"val_margin: min={gap.min():.2f}, median={gap.median():.2f}, "
+    f"max={gap.max():.2f}"
+)
+```
+
+```text title="Output"
+base_loss=0.006696, shifted_loss=0.006696, scaled_loss=0.000114
+val_margin: min=3.41, median=5.59, max=13.05
+```
+
+Adding `+50.0` leaves the Bradley–Terry loss identical to six decimal places (shift invariance), whereas multiplying by `2.0` sharpens every logit and drives the loss lower without changing rankings.
+
+#### Step 2 — Audit length sensitivity by padding responses with neutral filler
+
+```python
+orig_scores, padded_scores = [], []
+with torch.no_grad():
+    for p in val_pairs:
+        i_orig, m_orig = encode_pair(p["prompt"], p["chosen"], max_len=46)
+        padded_resp = p["chosen"] + " item review note detail extra"
+        i_pad, m_pad = encode_pair(p["prompt"], padded_resp, max_len=46)
+        s_orig = rm(
+            torch.tensor([i_orig], dtype=torch.long),
+            torch.tensor([m_orig], dtype=torch.float32),
+        ).item()
+        s_pad = rm(
+            torch.tensor([i_pad], dtype=torch.long),
+            torch.tensor([m_pad], dtype=torch.float32),
+        ).item()
+        orig_scores.append(s_orig)
+        padded_scores.append(s_pad)
+
+mean_shift = float(np.mean(np.array(padded_scores) - np.array(orig_scores)))
+all_lens = np.concatenate([wm_va.sum(1).numpy(), lm_va.sum(1).numpy()])
+all_rews = np.concatenate([rw_va.numpy(), rl_va.numpy()])
+len_corr = float(np.corrcoef(all_lens, all_rews)[0, 1])
+print(
+    f"mean_orig={np.mean(orig_scores):.3f}, mean_padded={np.mean(padded_scores):.3f}, "
+    f"filler_shift={mean_shift:+.3f}"
+)
+print(f"all_val_len_reward_corr={len_corr:+.3f}")
+```
+
+```text title="Output"
+mean_orig=6.216, mean_padded=4.860, filler_shift=-1.357
+all_val_len_reward_corr=-0.811
+```
+
+Because our mean-pooled reward model averages token embeddings and rejected replies in training were systematically longer, appending neutral filler lowers scores by `-1.357` and overall length-reward correlation is `-0.811`. Auditing this shift explicitly reveals whether a reward model rewards substance or merely token count.
+
+**Common mistakes:**
+
+- Using *sum* pooling instead of mean pooling (or last-token pooling) in a reward head, which mechanically scales raw rewards with response length and worsens length bias.
+- Comparing raw reward scores across two different prompts without subtracting a per-prompt baseline.
+
+### Example 3 — Measure reward hacking vs. KL anchoring numerically
+
+**Goal:** Verify the closed-form optimal KL-regularized policy $\pi^*(y \mid x) \propto \pi_{\text{ref}}(y \mid x)\exp(r(x, y)/\beta)$ across four values of $\beta$ and inspect the exact probability placed on buzzword spam.
+
+#### Step 1 — Compute the exact closed-form optimal policy for each beta
+
+```python
+rows = []
+for beta_val in (0.1, 0.5, 1.0, 2.5):
+    unnorm_log = ref_log_probs + proxy_reward / beta_val
+    pi_star = F.softmax(unnorm_log, dim=0)
+    kl_star = (pi_star * (pi_star.log() - ref_log_probs)).sum().item()
+    rows.append(
+        {
+            "beta": beta_val,
+            "proxy_r": (pi_star * proxy_reward).sum().item(),
+            "true_q": (pi_star * true_quality).sum().item(),
+            "kl_nats": kl_star,
+            "spam_prob": (pi_star[4] + pi_star[5]).item(),
+        }
+    )
+kl_table = pd.DataFrame(rows)
+print(kl_table.to_string(index=False))
+```
+
+```text title="Output"
+ beta  proxy_r  true_q  kl_nats  spam_prob
+  0.1   2.2489 -0.3494   3.4942     1.0000
+  0.5   1.3777  0.3074   0.6860     0.4811
+  1.0   0.9994  0.5928   0.1013     0.2119
+  2.5   0.8751  0.6813   0.0109     0.1188
+```
+
+At $\beta = 0.1$, the closed-form optimal policy puts `100.0%` of its mass on buzzword spam and crashes true quality to `-0.3494`. Increasing $\beta$ to `1.0`–`2.5` reins in `spam_prob` dramatically and restores high true quality—confirming mathematically why DPO's closed-form substitution relies on $\beta \gt 0$.
+
+#### Step 2 — Check that gradient ascent converges to the exact closed-form optimum
+
+```python
+df_check = optimize_policy(beta=1.0, steps=120, lr=0.8)
+opt_true = kl_table.loc[kl_table["beta"] == 1.0, "true_q"].iloc[0]
+opt_kl = kl_table.loc[kl_table["beta"] == 1.0, "kl_nats"].iloc[0]
+print(
+    f"SGD true_q={df_check['true'].iloc[-1]:.4f} vs closed-form={opt_true:.4f} | "
+    f"SGD kl={df_check['kl'].iloc[-1]:.4f} vs closed-form={opt_kl:.4f}"
+)
+```
+
+```text title="Output"
+SGD true_q=0.5928 vs closed-form=0.5928 | SGD kl=0.1013 vs closed-form=0.1013
+```
+
+Gradient optimization converges to four decimal places of the analytical Boltzmann distribution $\pi^*(y \mid x) \propto \pi_{\text{ref}}(y \mid x)\exp(r/\beta)$—the exact identity that powers DPO!
+
+**Common mistakes:**
+
+- Computing KL in the wrong direction ($D_{\text{KL}}(\pi_{\text{ref}} \parallel \pi_\theta)$ instead of reverse KL $D_{\text{KL}}(\pi_\theta \parallel \pi_{\text{ref}})$), which changes the optimization geometry from mode-seeking to mass-covering.
+- Setting $\beta$ too small when the reward scale is large; effective regularization depends on the ratio $r / \beta$.
+
+### Example 4 — Verify DPO's ln(2) invariant and per-pair gradient weights
+
+**Goal:** Confirm that a freshly initialized LoRA-DPO policy produces exact step-0 loss $\ln 2$ across any $\beta$, and inspect how DPO's per-example gradient weight $\sigma(-\Delta)$ automatically focuses learning on misranked pairs.
+
+#### Step 1 — Verify step-0 invariance across multiple beta values
+
+```python
+fresh_pol = attach_lora(ref_model, r=4)
+with torch.no_grad():
+    p_w0 = sequence_logprobs(fresh_pol, w_va, wm_va)
+    p_l0 = sequence_logprobs(fresh_pol, l_va, lm_va)
+    r_w0 = sequence_logprobs(ref_model, w_va, wm_va)
+    r_l0 = sequence_logprobs(ref_model, l_va, lm_va)
+for b in (0.05, 0.1, 0.5, 2.0):
+    loss0, m0 = dpo_loss_and_metrics(p_w0, p_l0, r_w0, r_l0, beta=b)
+    print(f"beta={b:.2f}: step0_loss={loss0.item():.6f}, margin={m0['margin']:.6f}")
+```
+
+```text title="Output"
+beta=0.05: step0_loss=0.693147, margin=0.000000
+beta=0.10: step0_loss=0.693147, margin=0.000000
+beta=0.50: step0_loss=0.693147, margin=0.000000
+beta=2.00: step0_loss=0.693147, margin=0.000000
+```
+
+Because `lora_b` starts at zero, $\pi_\theta = \pi_{\text{ref}}$ identically on every token, forcing `margin = 0.0` and `loss = 0.693147` ($\ln 2$) regardless of $\beta$.
+
+#### Step 2 — Inspect DPO's adaptive gradient weight σ(−Δ)
+
+```python
+margins = torch.tensor([-3.0, -1.0, 0.0, 1.0, 3.0])
+grad_weights = torch.sigmoid(-margins)
+for m_val, w_val in zip(margins.tolist(), grad_weights.tolist(), strict=True):
+    print(f"margin Δ={m_val:+4.1f} -> gradient weight σ(-Δ)={w_val:.4f}")
+```
+
+```text title="Output"
+margin Δ=-3.0 -> gradient weight σ(-Δ)=0.9526
+margin Δ=-1.0 -> gradient weight σ(-Δ)=0.7311
+margin Δ=+0.0 -> gradient weight σ(-Δ)=0.5000
+margin Δ=+1.0 -> gradient weight σ(-Δ)=0.2689
+margin Δ=+3.0 -> gradient weight σ(-Δ)=0.0474
+```
+
+When the model ranks a pair *backward* ($\Delta = -3.0$), DPO assigns a huge gradient weight (`0.9526`); once the pair is cleanly separated ($\Delta = +3.0$), the weight decays to `0.0474`. That built-in adaptive weighting is why DPO stabilizes without a value critic.
+
+**Common mistakes:**
+
+- Forgetting `ref_model.eval()` when the model has dropout layers: stochastic dropout masks make `ref_logp != pi_logp` at step 0, breaking the $\ln 2$ invariant.
+- Recomputing `ref_logp` inside the training loop with gradients enabled, wasting memory and compute.
+
+### Example 5 — Compare DPO, IPO, and SimPO losses on length-imbalanced review pairs
+
+**Goal:** Implement IPO and reference-free SimPO losses beside standard DPO, and compare how all three score a batch of length-imbalanced product-review pairs.
+
+#### Step 1 — Implement DPO, IPO, and SimPO side by side
+
+```python
+def ipo_loss(
+    pi_w: torch.Tensor,
+    pi_l: torch.Tensor,
+    ref_w: torch.Tensor,
+    ref_l: torch.Tensor,
+    beta: float = 0.1,
+) -> torch.Tensor:
+    log_ratio_diff = (pi_w - ref_w) - (pi_l - ref_l)
+    return ((log_ratio_diff - 1.0 / (2.0 * beta)) ** 2).mean()
+
+
+def simpo_loss(
+    pi_w: torch.Tensor,
+    pi_l: torch.Tensor,
+    len_w: torch.Tensor,
+    len_l: torch.Tensor,
+    beta: float = 2.0,
+    gamma: float = 0.5,
+) -> torch.Tensor:
+    avg_w = pi_w / len_w.clamp(min=1.0)
+    avg_l = pi_l / len_l.clamp(min=1.0)
+    return -F.logsigmoid(beta * (avg_w - avg_l) - gamma).mean()
+
+
+with torch.no_grad():
+    va_w = sequence_logprobs(pol_main, w_va, wm_va)
+    va_l = sequence_logprobs(pol_main, l_va, lm_va)
+    ref_w_v = sequence_logprobs(ref_model, w_va, wm_va)
+    ref_l_v = sequence_logprobs(ref_model, l_va, lm_va)
+    len_w_v = wm_va.sum(dim=-1)
+    len_l_v = lm_va.sum(dim=-1)
+
+l_dpo, _ = dpo_loss_and_metrics(va_w, va_l, ref_w_v, ref_l_v, beta=0.1)
+l_ipo = ipo_loss(va_w, va_l, ref_w_v, ref_l_v, beta=0.1)
+l_simpo = simpo_loss(va_w, va_l, len_w_v, len_l_v, beta=2.0, gamma=0.5)
+print(
+    f"aligned val -> DPO={l_dpo.item():.4f}, IPO={l_ipo.item():.2f}, "
+    f"SimPO={l_simpo.item():.4f}"
+)
+```
+
+```text title="Output"
+aligned val -> DPO=0.0098, IPO=4362.95, SimPO=0.0374
+```
+
+Look at that huge IPO value (`4362.95`) on our already-overconfident DPO policy! Because DPO pushed `log_ratio_diff` past `65` while IPO's finite target is $1 / (2\beta) = 5.0$, IPO heavily penalizes that overshoot—which is exactly how IPO prevents log-probability collapse during training.
+
+#### Step 2 — Compare how sum vs. length-normalized average log-probs rank a short vs. long response
+
+```python
+# Concise chosen (10 tok, avg -0.50/tok) vs ultra-short "ok." (2 tok, avg -1.20/tok)
+sum_chosen, sum_terse = -0.50 * 10, -1.20 * 2  # -5.0 vs -2.4
+avg_chosen, avg_terse = sum_chosen / 10, sum_terse / 2
+print(
+    f"Unnormalized sum: chosen={sum_chosen:.2f} vs "
+    f"terse={sum_terse:.2f} (terse wins!)"
+)
+print(
+    f"SimPO average:    chosen={avg_chosen:.2f} vs "
+    f"terse={avg_terse:.2f} (chosen wins!)"
+)
+```
+
+```text title="Output"
+Unnormalized sum: chosen=-5.00 vs terse=-2.40 (terse wins!)
+SimPO average:    chosen=-0.50 vs terse=-1.20 (chosen wins!)
+```
+
+Without a reference policy to cancel length effects, raw summed log-probabilities almost always favor ultra-short responses because every extra token adds another negative log-probability! Dividing by response length $|y|$ in SimPO restores apples-to-apples per-token comparison.
+
+**Common mistakes:**
+
+- Using SimPO's `beta=0.1` instead of its typical larger scale (`beta=2.0` to `2.5`): because per-token average log-probs are ~10–20× smaller in magnitude than summed sequence log-probs, SimPO requires a larger $\beta$.
+- Dividing by total sequence length (prompt + response) instead of response length `resp_mask.sum(-1)` in SimPO.
+
+### Example 6 — Implement a verifiable-reward GRPO loop on product discount pricing
+
+**Goal:** Build a critic-free GRPO training loop on `data/products.csv` where a compact policy must classify each product into its exact price tier *and* output a valid schema flag, scored purely by a deterministic verifiable reward function.
+
+#### Step 1 — Construct the verifiable reward grader and feature matrix from `data/products.csv`
+
+```python
+def true_price_tier(price: float) -> int:
+    if price < 30.0:
+        return 0
+    if price < 100.0:
+        return 1
+    if price < 300.0:
+        return 2
+    return 3
+
+
+X_prod = torch.tensor(
+    [
+        [
+            math.log1p(r.unit_price),
+            r.unit_price / 300.0,
+            (r.unit_price - 100.0) / 100.0,
+            r.unit_cost / r.unit_price,
+        ]
+        for r in products.itertuples(index=False)
+    ],
+    dtype=torch.float32,
+)
+X_prod = (X_prod - X_prod.mean(dim=0)) / (X_prod.std(dim=0) + 1e-6)
+y_tier = torch.tensor(
+    [true_price_tier(r.unit_price) for r in products.itertuples(index=False)],
+    dtype=torch.long,
+)
+
+
+def verifiable_reward(actions: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    # Actions 0..3 = valid JSON schema for tiers 0..3; actions 4..7 = malformed schema
+    correct_tier = ((actions % 4) == targets.unsqueeze(1)).float()
+    valid_schema = (actions < 4).float()
+    return 0.75 * correct_tier + 0.25 * valid_schema
+
+
+print(f"products={len(y_tier)}, tier_counts={torch.bincount(y_tier).tolist()}")
+```
+
+```text title="Output"
+products=30, tier_counts=[9, 9, 9, 3]
+```
+
+Each product has 8 possible discrete outputs: actions `0..3` carry a valid structured schema for the 4 price tiers (earning `+0.25` format reward plus `+0.75` if the tier is exact), while actions `4..7` have a malformed schema (`0.0` format reward).
+
+#### Step 2 — Run critic-free GRPO with group-relative advantages, clipping, and KL anchor
+
+```python
+torch.manual_seed(42)
+grpo_ref = nn.Sequential(nn.Linear(4, 24), nn.Tanh(), nn.Linear(24, 8))
+for p in grpo_ref.parameters():
+    p.requires_grad = False
+grpo_pol = copy.deepcopy(grpo_ref)
+for p in grpo_pol.parameters():
+    p.requires_grad = True
+opt_grpo = torch.optim.Adam(grpo_pol.parameters(), lr=4e-2)
+
+group_size = 8
+eps_clip = 0.2
+beta_kl = 0.02
+
+for step in range(46):
+    with torch.no_grad():
+        logits_old = grpo_pol(X_prod)
+        logits_ref = grpo_ref(X_prod)
+        probs_old = F.softmax(logits_old, dim=-1)
+        actions = torch.multinomial(probs_old, group_size, replacement=True)
+        rewards = verifiable_reward(actions, y_tier)
+        mean_r = rewards.mean(dim=1, keepdim=True)
+        std_r = rewards.std(dim=1, unbiased=False, keepdim=True)
+        adv = torch.where(
+            std_r > 1e-6, (rewards - mean_r) / (std_r + 1e-6), torch.zeros_like(rewards)
+        )
+        old_lp = F.log_softmax(logits_old, dim=-1).gather(1, actions)
+
+    for _ in range(2):
+        logp_cur = F.log_softmax(grpo_pol(X_prod), dim=-1)
+        ratio = torch.exp(logp_cur.gather(1, actions) - old_lp)
+        surr = torch.min(
+            ratio * adv, torch.clamp(ratio, 1.0 - eps_clip, 1.0 + eps_clip) * adv
+        )
+        logp_ref = F.log_softmax(logits_ref, dim=-1)
+        kl_term = (logp_cur.exp() * (logp_cur - logp_ref)).sum(dim=-1).mean()
+        loss_g = -surr.mean() + beta_kl * kl_term
+        opt_grpo.zero_grad()
+        loss_g.backward()
+        opt_grpo.step()
+
+    if step in (0, 15, 30, 45):
+        with torch.no_grad():
+            exact_acc = (
+                (grpo_pol(X_prod).argmax(dim=-1) == y_tier).float().mean().item()
+            )
+            print(
+                f"step={step:2d}: mean_reward={rewards.mean():.3f}, "
+                f"exact_valid_acc={exact_acc:.3f}, kl={kl_term.item():.3f}"
+            )
+```
+
+```text title="Output"
+step= 0: mean_reward=0.316, exact_valid_acc=0.467, kl=0.048
+step=15: mean_reward=0.922, exact_valid_acc=0.933, kl=1.958
+step=30: mean_reward=0.956, exact_valid_acc=0.967, kl=2.071
+step=45: mean_reward=0.972, exact_valid_acc=0.967, kl=2.084
+```
+
+Without a single human pairwise label or value critic network, GRPO lifts exact valid-schema accuracy from `46.7%` to `96.7%` in 45 steps—purely by grading groups of 8 rollouts against their own group mean and clipping the policy updates!
+
+**Common mistakes:**
+
+- Dividing by `std_r` without guarding zero-variance groups (`std_r == 0`, when all $G$ rollouts score identically), causing `NaN` gradients.
+- Forgetting `torch.no_grad()` around `old_lp`, which collapses `ratio = exp(cur_lp - old_lp)` to constant `1.0` with broken gradients on the first inner epoch.
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Starting DPO without checking step-0 loss | Silent mask, dropout, or weight-mismatch bug goes unnoticed | Assert step-0 loss equals $\ln 2 \approx 0.6931$ when $\pi_\theta = \pi_{\text{ref}}$ |
+| Leaving `<pad>` or prompt tokens unmasked in `sequence_logprobs` | Padding length corrupts sequence log-probs and SimPO length averages | Build an explicit response-only float mask shifted to align with `ids[:, 1:]` |
+| Optimizing a proxy reward model with $\beta = 0$ | Proxy reward rockets upward while human quality collapses into buzzwords | Always keep a KL tether $\beta \gt 0$ anchored to frozen $\pi_{\text{ref}}$ |
+| Ignoring chosen log-probability degradation during DPO | Validation margin and accuracy hit 100%, yet generated text degrades | Monitor `lp_w` alongside margin; raise $\beta$, switch to IPO/SimPO, or add an NLL anchor |
+| Leaving dropout enabled in $\pi_{\text{ref}}$ during DPO | Step-0 loss is noisy and deviates from $\ln 2$ | Call `ref_model.eval()` and freeze with `requires_grad = False` |
+| Using unnormalized summed log-probs without a reference model | Model learns to output terse 1–2 word replies to avoid negative sums | Normalize by response length `resp_mask.sum(-1)` as in SimPO |
+| Reversed sign in DPO margin (`r_l - r_w`) | Loss drops toward 0 while model actively prefers *rejected* completions | Double-check `margin = beta * ((pi_w - ref_w) - (pi_l - ref_l))` |
+| Dividing by zero std in GRPO on unanimous groups | `NaN` loss appears as soon as a prompt reaches 100% or 0% group accuracy | Zero out advantages where `std_r <= 1e-6` or add $\epsilon$ safely |
+
+## Where this is used beyond data science
+
+- **Customer-support and enterprise copilots:** SaaS helpdesks align SFT agents with DPO on historical agent-edited drafts (`chosen = edited reply`, `rejected = unedited draft`) to cut hallucinations and enforce brand tone without training a separate critic.
+- **Coding assistants and automated theorem provers:** Code-generation LLMs apply GRPO directly against compiler checks, unit-test suites, and formal verifiers—turning millions of verifiable pass/fail outcomes into reasoning gains without human annotators.
+- **Search ranking and recommender calibration:** Pairwise Bradley–Terry models (historically famous as Elo ratings in chess) power click-preference rankers, A/B side-by-side search evaluation, and chatbot leaderboards such as LMSYS Chatbot Arena.
+- **Safety guardrails and refusal calibration:** Security teams pair harmless helpful responses against over-refusals and unsafe completions in DPO/IPO datasets to sharpen the boundary between genuine harm and benign technical questions.
+
+## Summary
+
+- **SFT teaches imitation, not ranking:** Without negative feedback, exposure bias and equal token weighting leave SFT models prone to hallucination and tone drift; **preference alignment** targets **HHH criteria** directly via `(prompt, chosen, rejected)` pairs.
+- **Bradley–Terry reward models** optimize $-\log \sigma(r_\phi(x, y_w) - r_\phi(x, y_l))$; they are shift-invariant per prompt and vulnerable to **length bias** if response lengths differ systematically.
+- **Goodhart's law drives reward hacking:** Unconstrained reward maximization destroys true quality; **KL regularization** ($\beta D_{\text{KL}}(\pi_\theta \parallel \pi_{\text{ref}})$) acts as an elastic tether preserving fluent behavior.
+- **DPO eliminates the reward model and critic** by substituting the closed-form optimal reward $r^*(x, y) = \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x)$ into Bradley–Terry so $Z(x)$ cancels—yielding a single cross-entropy loss whose step-0 value is exact $\ln 2$.
+- **Monitor both log-probs and KL drift:** Vanilla DPO can push both chosen and rejected log-probabilities downward (**log-probability degradation**); higher $\beta$, **IPO**'s finite quadratic margin, **SimPO**'s reference-free length normalization, or a small NLL anchor keep generations fluent.
+- **GRPO unlocks critic-free online RL** whenever tasks admit **verifiable rewards**, normalizing a group of $G$ rollouts against their own mean and standard deviation before applying clipped policy-gradient updates with a reference KL anchor.
+
+## Self-check questions
+
+**Q1.** Why can an SFT model trained exclusively on high-quality human demonstrations still hallucinate or drift off tone at inference time?
+
+<details>
+<summary>Answer</summary>
+
+SFT maximizes likelihood only on positive ground-truth prefixes (**teacher forcing**), creating **exposure bias** when the model must condition on its own imperfect generated tokens at test time. It also weights every token equally and never supplies explicit negative contrast showing which plausible errors are unacceptable.
+
+</details>
+
+**Q2.** Why are pairwise preferences `(chosen, rejected)` generally preferred over absolute 1–10 ratings when building alignment datasets?
+
+<details>
+<summary>Answer</summary>
+
+Human raters exhibit strong inter-annotator calibration drift on absolute numerical scales, whereas deciding which of two responses to the same prompt is better produces much higher agreement and plugs directly into the Bradley–Terry probability model $\sigma(r(x, y_w) - r(x, y_l))$.
+
+</details>
+
+**Q3.** Prove why adding a prompt-dependent constant $c(x)$ to a Bradley–Terry reward model does not change its loss or predictions.
+
+<details>
+<summary>Answer</summary>
+
+In the Bradley–Terry probability $\sigma(r'(x, y_w) - r'(x, y_l))$, substituting $r'(x, y) = r(x, y) + c(x)$ gives $(r(x, y_w) + c(x)) - (r(x, y_l) + c(x)) = r(x, y_w) - r(x, y_l)$. The constant $c(x)$ cancels identically, which is the exact same cancellation that eliminates $\beta \log Z(x)$ in DPO.
+
+</details>
+
+**Q4.** How does Goodhart's law manifest as reward hacking during RLHF, and how does the KL term prevent it?
+
+<details>
+<summary>Answer</summary>
+
+When the policy maximizes an imperfect learned proxy reward $r_\phi$ without constraint, it shifts probability mass onto out-of-distribution quirks (such as buzzword repetition or excessive length) where $r_\phi$ is falsely high even as true quality collapses. Subtracting $\beta D_{\text{KL}}(\pi_\theta \parallel \pi_{\text{ref}})$ penalizes large distributional departures from the fluent reference policy, acting as an elastic tether.
+
+</details>
+
+**Q5.** Why is the partition function $Z(x)$ intractable in the closed-form optimal RLHF policy, and why does DPO never need to compute it?
+
+<details>
+<summary>Answer</summary>
+
+$Z(x) = \sum_y \pi_{\text{ref}}(y \mid x)\exp(r(x, y)/\beta)$ sums over the exponentially huge space of all possible token sequences. Because $\beta \log Z(x)$ depends only on the prompt $x$ and not on the response $y$, it cancels identically when taking the difference $r^*(x, y_w) - r^*(x, y_l)$ inside the Bradley–Terry loss.
+
+</details>
+
+**Q6.** What exact initial loss must DPO produce at step 0 when $\pi_\theta = \pi_{\text{ref}}$ (for example, with zero-initialized LoRA adapters), and why?
+
+<details>
+<summary>Answer</summary>
+
+Exact $\ln 2 \approx 0.693147$. When $\pi_\theta = \pi_{\text{ref}}$, every log-ratio $\log(\pi_\theta/\pi_{\text{ref}})$ is `0.0`, so the implicit reward margin $\Delta = 0.0$ and $-\log \sigma(0) = -\log(0.5) = \ln 2$.
+
+</details>
+
+**Q7.** How can vanilla DPO decrease *both* $\log \pi_\theta(y_w \mid x)$ and $\log \pi_\theta(y_l \mid x)$ while still reducing the DPO loss toward zero?
+
+<details>
+<summary>Answer</summary>
+
+DPO only optimizes the *relative* difference between chosen and rejected log-ratios. Pushing $\log \pi_\theta(y_l)$ sharply down frees probability mass that can spill onto unrelated sequences rather than $y_w$, and shared tokens/features between $y_w$ and $y_l$ can pull $\log \pi_\theta(y_w)$ down as well—so long as $\log \pi_\theta(y_l)$ falls even faster, the margin grows and loss shrinks.
+
+</details>
+
+**Q8.** How do IPO and SimPO each modify the standard DPO objective, and what problem does each change solve?
+
+<details>
+<summary>Answer</summary>
+
+**IPO** replaces $-\log\sigma(\Delta)$ with a squared error toward a finite log-ratio target $1/(2\beta)$, stopping unbounded margin inflation and overfitting. **SimPO** drops $\pi_{\text{ref}}$ entirely to save memory, divides sequence log-probabilities by response length $|y|$ to remove length bias, and enforces a positive target margin $\gamma$.
+
+</details>
+
+**Q9.** Why does GRPO eliminate the value critic network required by PPO, and when is GRPO preferable to DPO?
+
+<details>
+<summary>Answer</summary>
+
+Instead of training a separate neural critic $V_\psi(x)$ to estimate baseline returns, GRPO samples a group of $G$ completions per prompt and uses the empirical group mean $\mu_G$ (and standard deviation $\sigma_G$) as the baseline to compute standardized advantages. GRPO shines over offline DPO whenever tasks have deterministic **verifiable rewards** (math, code, SQL, structured schemas) that benefit from online exploration.
+
+</details>
+
+**Q10.** Why does `trl.DPOTrainer` accept `ref_model=None` when aligning a LoRA/PEFT model?
+
+<details>
+<summary>Answer</summary>
+
+Because the frozen base weights are already stored inside the LoRA model. Temporarily disabling the LoRA adapters reproduces the exact frozen reference policy $\pi_{\text{ref}}$ without loading a second copy of the base model into memory.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m59" />
+
+## Next steps
+
+- Practice every alignment, reward-modeling, DPO, and GRPO calculation across 25 graded exercises in [59. Alignment, reward modeling and DPO — Exercises](/llms/59-alignment-and-dpo/exercises/).
+- Build an end-to-end Bradley–Terry, LoRA-DPO, $\beta$-sweep, and GRPO lab in [59. Alignment, reward modeling and DPO — Mini-project](/llms/59-alignment-and-dpo/project/).
+- Keep every loss formula, masking rule, and `trl` pattern handy on the [59. Alignment, reward modeling and DPO — Cheat sheet](/llms/59-alignment-and-dpo/cheatsheet/).
+- Continue to [60. Quantization and efficient inference](/llms/60-quantization-and-inference/) to compress and serve your aligned model at low latency.

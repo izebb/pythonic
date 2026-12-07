@@ -1,0 +1,2252 @@
+---
+title: "57. Pre-training, KV-cache and decoding — Exercises"
+description: Twenty-five graded exercises covering next-token shift loss, perplexity vs. bits-per-byte, selective AdamW, cosine warmup, gradient accumulation, Chinchilla scaling, KV-cached GQA with RoPE offsets, and modern decoding strategies.
+sidebar:
+  order: 2
+---
+
+import { Aside, Badge } from '@astrojs/starlight/components';
+
+Twenty-five exercises to cement every concept from [module 57](/llms/57-pretraining-and-decoding/): 8 warm-ups, 12 core problems, and 5 challenges. Work in order or jump to the topic you want to drill. Every solution runs independently after the shared setup block and verifies its invariants with `assert`.
+
+<Aside type="tip">
+Attempt each problem before opening Hint 1, and only open the Solution after writing and testing your own code (or writing down your full line-by-line prediction on **Predict the output** tasks).
+</Aside>
+
+## Setup
+
+Every exercise on this page starts from this silent setup block. It pins CPU execution to one thread for deterministic speed and loads `data/reviews.csv` with `keep_default_na=False`.
+
+```python setup
+import copy
+import math
+import re
+from collections import Counter
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+```
+
+## Warm-up
+
+### M57-W01 · Next-token shift and random-init cross-entropy
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: given a batch `seq` of shape `(2, 7)` over vocabulary size `V = 40`, slice it into next-token `inputs` (`seq[:, :-1]`) and `targets` (`seq[:, 1:]`), pass uniform zero logits of shape `(2, 6, 40)` into `F.cross_entropy`, and print the loss (4 decimals), perplexity (1 decimal), and `inputs.shape`.
+
+```text title="Expected output"
+shape=(2, 6), loss=3.6889, ppl=40.0
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+vocab_size = 40
+seq = torch.randint(0, vocab_size, (2, 7))
+# TODO: slice inputs/targets, build zero logits, compute loss and perplexity
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For a sequence of length $T + 1 = 7$, both `inputs` and `targets` have length $T = 6$, shifted by one column.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Flatten `(B, T, V)` to `(-1, vocab_size)` and `(B, T)` to `(-1,)` before passing them into `F.cross_entropy`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+vocab_size = 40
+seq = torch.randint(0, vocab_size, (2, 7))
+inputs = seq[:, :-1]
+targets = seq[:, 1:]
+logits = torch.zeros(inputs.shape[0], inputs.shape[1], vocab_size)
+loss = F.cross_entropy(logits.reshape(-1, vocab_size), targets.reshape(-1)).item()
+ppl = math.exp(loss)
+print(f"shape={tuple(inputs.shape)}, loss={loss:.4f}, ppl={ppl:.1f}")
+assert inputs.shape == targets.shape == (2, 6)
+assert math.isclose(loss, math.log(vocab_size), rel_tol=1e-5)
+assert math.isclose(ppl, vocab_size, rel_tol=1e-5)
+```
+
+```text title="Output"
+shape=(2, 6), loss=3.6889, ppl=40.0
+```
+
+**How it works:**
+
+1. Slicing `seq[:, :-1]` and `seq[:, 1:]` creates $T = 6$ aligned `(context, next_token)` pairs per sequence.
+2. When every logit is `0.0`, softmax outputs $1 / 40$ for every token, so negative log-likelihood is exactly $\ln(40) \approx 3.6889$ and perplexity is $\exp(\ln 40) = 40.0$.
+
+</details>
+
+---
+
+### M57-W02 · Predict the output: perplexity vs. bits-per-byte across tokenizers
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: read the snippet below comparing three models evaluated on the same 1,000-byte English review corpus—Model A (byte tokenizer, 1,000 tokens, $\text{PPL} = 4.0$), Model B (subword tokenizer, 250 tokens, $\text{PPL} = 16.0$), and Model C (word tokenizer, 200 tokens, $\text{PPL} = 32.0$). Write down every printed line (including which model wins by BPB) before running the code.
+
+**Acceptance criteria:**
+
+- Write your prediction for all 4 lines before running the script.
+- Your prediction matches the `Output` block in the solution line by line.
+- Explain in one sentence why Model B ties Model A even though its perplexity is $4\times$ higher.
+
+```python norun title="Starter"
+n_bytes = 1000
+models = [
+    ("A_byte", 1000, 4.0),
+    ("B_subword", 250, 16.0),
+    ("C_word", 200, 32.0),
+]
+results = []
+for name, n_tok, ppl in models:
+    loss_nats = math.log(ppl)
+    bpb = (loss_nats / math.log(2)) * (n_tok / n_bytes)
+    results.append((bpb, name))
+    print(f"{name:9s} | PPL={ppl:5.1f} | BPB={bpb:.3f}")
+print("best_by_bpb:", min(results)[1])
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Notice that $\log_2(4) = 2$, $\log_2(16) = 4$, and $\log_2(32) = 5$. Multiply each by `n_tok / 1000`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Compute $2 \times 1.0$, $4 \times 0.25$, and $5 \times 0.20$. Look closely at whether B and C tie or beat A!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+n_bytes = 1000
+models = [
+    ("A_byte", 1000, 4.0),
+    ("B_subword", 250, 16.0),
+    ("C_word", 200, 32.0),
+]
+results = []
+for name, n_tok, ppl in models:
+    loss_nats = math.log(ppl)
+    bpb = (loss_nats / math.log(2)) * (n_tok / n_bytes)
+    results.append((bpb, name))
+    print(f"{name:9s} | PPL={ppl:5.1f} | BPB={bpb:.3f}")
+best = min(results)[1]
+print("best_by_bpb:", best)
+assert best == "B_subword"
+assert math.isclose(results[1][0], results[2][0], rel_tol=1e-9)
+assert results[0][0] > results[1][0]
+```
+
+```text title="Output"
+A_byte    | PPL=  4.0 | BPB=2.000
+B_subword | PPL= 16.0 | BPB=1.000
+C_word    | PPL= 32.0 | BPB=1.000
+best_by_bpb: B_subword
+```
+
+**How it works:**
+
+1. Model A spends $2.0$ bits per byte ($2 \times 1.0$).
+2. Model B spends $4 \times 0.25 = 1.0$ bit per byte and Model C spends $5 \times 0.20 = 1.0$ bit per byte—both cut Model A's BPB in half despite having $4\times$ and $8\times$ larger perplexity! (`min` breaks the exact tie alphabetically in favor of `"B_subword"`.)
+
+</details>
+
+---
+
+### M57-W03 · Build selective AdamW parameter groups
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: implement `make_selective_groups(model, weight_decay=0.1)` that splits `model.named_parameters()` into a decay group (`ndim >= 2`) and a no-decay group (`ndim < 2`). Apply it to a small MLP `nn.Sequential(nn.Linear(12, 24), nn.LayerNorm(24), nn.Linear(24, 6))` and print the parameter counts and tensor counts in each group.
+
+```text title="Expected output"
+decay=432 (2 tensors), no_decay=78 (4 tensors)
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+net = nn.Sequential(nn.Linear(12, 24), nn.LayerNorm(24), nn.Linear(24, 6))
+
+
+def make_selective_groups(model: nn.Module, weight_decay: float = 0.1) -> list[dict]:
+    # TODO: separate trainable parameters by p.ndim >= 2 vs p.ndim < 2
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Iterate over `model.named_parameters()` and skip any parameter where `not p.requires_grad`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+`nn.Linear(12, 24)` has a 2D weight (`288`) and a 1D bias (`24`); `nn.LayerNorm(24)` has two 1D vectors (`24` + `24`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+net = nn.Sequential(nn.Linear(12, 24), nn.LayerNorm(24), nn.Linear(24, 6))
+
+
+def make_selective_groups(model: nn.Module, weight_decay: float = 0.1) -> list[dict]:
+    decay, no_decay = [], []
+    for _, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim >= 2:
+            decay.append(p)
+        else:
+            no_decay.append(p)
+    return [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+
+
+groups = make_selective_groups(net, weight_decay=0.1)
+opt = torch.optim.AdamW(groups, lr=1e-3)
+d_cnt = sum(p.numel() for p in opt.param_groups[0]["params"])
+n_cnt = sum(p.numel() for p in opt.param_groups[1]["params"])
+print(
+    f"decay={d_cnt} ({len(opt.param_groups[0]['params'])} tensors), "
+    f"no_decay={n_cnt} ({len(opt.param_groups[1]['params'])} tensors)"
+)
+assert d_cnt == 12 * 24 + 24 * 6
+assert n_cnt == 24 + 24 + 24 + 6
+assert opt.param_groups[0]["weight_decay"] == 0.1
+assert opt.param_groups[1]["weight_decay"] == 0.0
+```
+
+```text title="Output"
+decay=432 (2 tensors), no_decay=78 (4 tensors)
+```
+
+**How it works:**
+
+1. Checking `p.ndim >= 2` cleanly isolates the two 2D projection matrices (`432` parameters) from the 1D biases and LayerNorm affine vectors (`78` parameters).
+2. Passing `groups` into `torch.optim.AdamW` guarantees decoupled weight decay never shrinks normalization gains toward zero.
+
+</details>
+
+---
+
+### M57-W04 · Linear warmup with cosine learning-rate decay
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: implement `cosine_warmup_lr(step, warmup_steps, total_steps, max_lr, min_lr)` and print the learning rate at steps `1, 5, 10, 55, 100` for `warmup_steps=10`, `total_steps=100`, `max_lr=1e-3`, and `min_lr=1e-4`.
+
+```text title="Expected output"
+s=1:0.000100, s=5:0.000500, s=10:0.001000, s=55:0.000550, s=100:0.000100
+```
+
+```python norun title="Starter"
+def cosine_warmup_lr(
+    step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr: float
+) -> float:
+    # TODO: linear ramp for step <= warmup_steps, half-cosine decay afterwards
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For `step <= warmup_steps`, return `max_lr * (step / warmup_steps)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+After warmup, define `progress = (step - warmup_steps) / (total_steps - warmup_steps)` clamped to `[0.0, 1.0]`, then compute `min_lr + 0.5 * (max_lr - min_lr) * (1 + math.cos(math.pi * progress))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def cosine_warmup_lr(
+    step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr: float
+) -> float:
+    if step <= warmup_steps:
+        return max_lr * (step / max(1, warmup_steps))
+    prog = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    prog = min(1.0, max(0.0, prog))
+    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * prog))
+
+
+pts = [1, 5, 10, 55, 100]
+vals = [cosine_warmup_lr(s, 10, 100, 1e-3, 1e-4) for s in pts]
+print(", ".join(f"s={s}:{v:.6f}" for s, v in zip(pts, vals)))
+assert math.isclose(vals[2], 1e-3)
+assert math.isclose(vals[3], 5.5e-4)
+assert math.isclose(vals[4], 1e-4)
+```
+
+```text title="Output"
+s=1:0.000100, s=5:0.000500, s=10:0.001000, s=55:0.000550, s=100:0.000100
+```
+
+**How it works:**
+
+1. At `step = 10` (end of warmup), the LR reaches exactly `max_lr = 0.001000`.
+2. At `step = 55` (halfway through the 90 decay steps), $\cos(\pi/2) = 0$, so the LR sits at the exact midpoint `0.000550`, before landing smoothly on `min_lr = 0.000100` at `step = 100`.
+
+</details>
+
+---
+
+### M57-W05 · Fix the bug: gradient clipping order and norm inspection
+
+<Badge text="Warm-up" variant="tip" />
+
+Fix the bug: the training step below tries to cap the global gradient norm at `max_norm = 1.0`, yet the weights still receive an unclipped step of norm ~15! Find the bug, fix it, and print the pre-clip norm, post-clip norm, and actual parameter change norm `||w_new - w_old||_2` under `SGD(lr=0.1)`.
+
+```text title="Expected output"
+pre=15.00, post=1.0000, delta=0.1000
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+w = nn.Parameter(torch.ones(4))
+opt = torch.optim.SGD([w], lr=0.1)
+opt.zero_grad()
+loss = (w * 7.5).sum()
+loss.backward()
+# BUG: clipping happens too late!
+opt.step()
+raw_norm = float(nn.utils.clip_grad_norm_([w], max_norm=1.0))
+print(raw_norm)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`opt.step()` reads `w.grad` immediately—anything you modify on `w.grad` *after* `opt.step()` does not affect that update.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Move `clip_grad_norm_([w], max_norm=1.0)` between `loss.backward()` and `opt.step()`, and snapshot `w.detach().clone()` before `opt.step()` to verify the step size equals `lr * 1.0 = 0.1`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+w = nn.Parameter(torch.ones(4))
+opt = torch.optim.SGD([w], lr=0.1)
+w_before = w.detach().clone()
+
+opt.zero_grad()
+loss = (w * 7.5).sum()
+loss.backward()
+pre_norm = float(nn.utils.clip_grad_norm_([w], max_norm=1.0))
+post_norm = float(w.grad.norm().item())
+opt.step()
+
+delta_norm = float((w.detach() - w_before).norm().item())
+print(f"pre={pre_norm:.2f}, post={post_norm:.4f}, delta={delta_norm:.4f}")
+assert math.isclose(pre_norm, 15.0, rel_tol=1e-5)
+assert math.isclose(post_norm, 1.0, rel_tol=1e-5)
+assert math.isclose(delta_norm, 0.1, rel_tol=1e-5)
+```
+
+```text title="Output"
+pre=15.00, post=1.0000, delta=0.1000
+```
+
+**How it works:**
+
+1. The unclipped gradient vector is `[7.5, 7.5, 7.5, 7.5]`, whose $L_2$ norm is $\sqrt{4 \times 7.5^2} = 15.0$.
+2. Moving `clip_grad_norm_` *before* `opt.step()` rescales `w.grad` to norm `1.0000`, so SGD with `lr=0.1` moves `w` by exactly `0.1000`.
+
+</details>
+
+---
+
+### M57-W06 · Compute KV-cache memory for MHA vs. GQA
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: implement `kv_cache_mb(batch, n_layers, n_kv, head_dim, seq_len, dtype_bytes=2)` using $2 \cdot B \cdot L \cdot n_{kv} \cdot d_h \cdot T \cdot b$ converted to MiB (`/ 1024**2`). Compute the KV-cache size for a 32-layer, $d_h = 128$, FP16 model at batch size `B = 8` and context `T = 2048` under MHA (`n_kv = 32`), GQA (`n_kv = 8`), and MQA (`n_kv = 1`).
+
+```text title="Expected output"
+MHA=8192.0 MiB, GQA=2048.0 MiB, MQA=256.0 MiB
+```
+
+```python norun title="Starter"
+def kv_cache_mb(
+    batch: int,
+    n_layers: int,
+    n_kv: int,
+    head_dim: int,
+    seq_len: int,
+    dtype_bytes: int = 2,
+) -> float:
+    # TODO: return KV-cache memory in MiB
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Don't forget the factor of `2`—you store both **K** and **V** tensors at every layer!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Divide total bytes by `1024 ** 2` to obtain MiB. GQA (`n_kv=8`) should be exactly `4x` smaller than MHA (`n_kv=32`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def kv_cache_mb(
+    batch: int,
+    n_layers: int,
+    n_kv: int,
+    head_dim: int,
+    seq_len: int,
+    dtype_bytes: int = 2,
+) -> float:
+    total_bytes = 2 * batch * n_layers * n_kv * head_dim * seq_len * dtype_bytes
+    return total_bytes / (1024**2)
+
+
+mha = kv_cache_mb(8, 32, 32, 128, 2048, 2)
+gqa = kv_cache_mb(8, 32, 8, 128, 2048, 2)
+mqa = kv_cache_mb(8, 32, 1, 128, 2048, 2)
+print(f"MHA={mha:.1f} MiB, GQA={gqa:.1f} MiB, MQA={mqa:.1f} MiB")
+assert math.isclose(mha / gqa, 4.0)
+assert math.isclose(mha / mqa, 32.0)
+```
+
+```text title="Output"
+MHA=8192.0 MiB, GQA=2048.0 MiB, MQA=256.0 MiB
+```
+
+**How it works:**
+
+1. At $B=8, T=2048$, standard MHA requires `8192.0 MiB` (8 GiB!) solely for KV-caches before even counting model weights.
+2. Switching to 4:1 GQA slashes cache RAM to `2048.0 MiB` (`2 GiB`), enabling $4\times$ larger serving batch sizes or $4\times$ longer contexts on the same hardware.
+
+</details>
+
+---
+
+### M57-W07 · Temperature scaling and entropy monotonicity
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: given logits `z = torch.tensor([2.5, 1.5, 0.8, 0.0, -0.5])`, compute the softmax distribution, top-1 probability, and Shannon entropy (in bits) at temperatures `T = 0.25, 0.5, 1.0, 2.0, 4.0`, and assert that entropy increases strictly with temperature while top-1 probability decreases strictly.
+
+```text title="Expected output"
+T=0.25 | top1=0.981 | H=0.143 bits
+T=0.50 | top1=0.849 | H=0.766 bits
+T=1.00 | top1=0.594 | H=1.636 bits
+T=2.00 | top1=0.393 | H=2.118 bits
+T=4.00 | top1=0.291 | H=2.270 bits
+```
+
+```python norun title="Starter"
+z = torch.tensor([2.5, 1.5, 0.8, 0.0, -0.5])
+temps = [0.25, 0.5, 1.0, 2.0, 4.0]
+# TODO: compute top1 prob and entropy in bits for each temperature
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `probs = F.softmax(z / t, dim=-1)` and `ent = float(-(probs * torch.log2(probs.clamp_min(1e-12))).sum())`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Check strict monotonicity with `all(a < b for a, b in zip(ents, ents[1:]))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+z = torch.tensor([2.5, 1.5, 0.8, 0.0, -0.5])
+temps = [0.25, 0.5, 1.0, 2.0, 4.0]
+ents, top1s = [], []
+for t in temps:
+    probs = F.softmax(z / t, dim=-1)
+    top1 = float(probs.max().item())
+    ent = float(-(probs * torch.log2(probs.clamp_min(1e-12))).sum().item())
+    ents.append(ent)
+    top1s.append(top1)
+    print(f"T={t:4.2f} | top1={top1:.3f} | H={ent:.3f} bits")
+
+assert all(a < b for a, b in zip(ents, ents[1:]))
+assert all(a > b for a, b in zip(top1s, top1s[1:]))
+```
+
+```text title="Output"
+T=0.25 | top1=0.981 | H=0.143 bits
+T=0.50 | top1=0.849 | H=0.766 bits
+T=1.00 | top1=0.594 | H=1.636 bits
+T=2.00 | top1=0.393 | H=2.118 bits
+T=4.00 | top1=0.291 | H=2.270 bits
+```
+
+**How it works:**
+
+1. Dividing logits by smaller $T$ amplifies logit gaps, concentrating probability mass onto the maximum logit and pushing entropy toward `0` bits.
+2. Dividing by larger $T$ shrinks logit differences toward zero, pulling the distribution toward the uniform maximum entropy $\log_2(5) \approx 2.322$ bits.
+
+</details>
+
+---
+
+### M57-W08 · Predict the output: top-k and greedy edge cases
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: read the snippet applying top-$k$ filtering to a logit vector with ties `[2.0, 2.0, 1.0, 0.0]` for `k = 1`, `k = 2`, and `k = 3`. Write down the exact surviving probability lists before running the code.
+
+**Acceptance criteria:**
+
+- Write your prediction for all 3 printed lines before running the code.
+- Your prediction matches the `Output` block in the solution line by line.
+- Explain why `k = 1` keeps *two* non-zero entries in this implementation instead of one.
+
+```python norun title="Starter"
+z = torch.tensor([2.0, 2.0, 1.0, 0.0])
+for k in (1, 2, 3):
+    kth = torch.topk(z, k).values[-1]
+    masked = z.masked_fill(z < kth, float("-inf"))
+    probs = F.softmax(masked, dim=-1)
+    print(f"k={k}: {[round(v, 3) for v in probs.tolist()]}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+When `k = 1`, `kth = 2.0`. Which entries satisfy `z < 2.0` (strictly less than `2.0`)?
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Because the comparison is strictly `<`, both tied entries equal to `2.0` survive for `k = 1` and `k = 2`, giving `[0.5, 0.5, 0.0, 0.0]`!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+z = torch.tensor([2.0, 2.0, 1.0, 0.0])
+out_probs = []
+for k in (1, 2, 3):
+    kth = torch.topk(z, k).values[-1]
+    masked = z.masked_fill(z < kth, float("-inf"))
+    probs = F.softmax(masked, dim=-1)
+    out_probs.append(probs)
+    print(f"k={k}: {[round(v, 3) for v in probs.tolist()]}")
+
+assert torch.allclose(out_probs[0], out_probs[1])
+assert int((out_probs[2] > 0).sum().item()) == 3
+```
+
+```text title="Output"
+k=1: [0.5, 0.5, 0.0, 0.0]
+k=2: [0.5, 0.5, 0.0, 0.0]
+k=3: [0.422, 0.422, 0.155, 0.0]
+```
+
+**How it works:**
+
+1. Using threshold masking `z < kth` treats tied top logits symmetrically rather than arbitrarily breaking ties by index—so `k=1` and `k=2` both keep the two tied maxima `[2.0, 2.0]` with `0.5` probability each.
+2. When `k=3`, `kth = 1.0`, keeping the first three entries and renormalizing `softmax([2.0, 2.0, 1.0])`.
+
+</details>
+
+## Core
+
+### M57-C01 · Compare character vs. word bigram BPB on reviews.csv
+
+<Badge text="Core" variant="note" />
+
+Write the code: using the first 600 normalized lowercase reviews from `data/reviews.csv` (first 500 train, next 100 test), evaluate Laplace-smoothed ($\alpha = 1.0$) bigram language models for (a) a character tokenizer and (b) a whitespace-word tokenizer. Print `V`, `PPL`, and `BPB` for both, and assert that the word model has **higher** perplexity yet **lower** BPB.
+
+```text title="Expected output"
+char | V=  47 | PPL=  9.45 | BPB=3.240
+word | V= 433 | PPL= 53.37 | BPB=1.012
+```
+
+```python norun title="Starter"
+texts = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"][:600]]
+tr_str = "\n".join(texts[:500]) + "\n"
+te_str = "\n".join(texts[500:]) + "\n"
+# TODO: evaluate character and word bigram PPL and BPB on te_str
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Map unseen test tokens to `"<UNK>"` included in the vocabulary of size `V = len(set(train_toks) | {"<UNK>"})`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Compute total negative log-likelihood `nll = -sum(math.log(p))` across test bigrams; then `ppl = math.exp(nll / n_pairs)` and `bpb = (nll / math.log(2)) / len(te_str.encode("utf-8"))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+texts = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"][:600]]
+tr_str = "\n".join(texts[:500]) + "\n"
+te_str = "\n".join(texts[500:]) + "\n"
+te_bytes = len(te_str.encode("utf-8"))
+
+
+def score_bigram(tr_toks: list[str], te_toks: list[str], alpha: float = 1.0):
+    vocab = set(tr_toks) | {"<UNK>"}
+    v = len(vocab)
+    tr = [t if t in vocab else "<UNK>" for t in tr_toks]
+    te = [t if t in vocab else "<UNK>" for t in te_toks]
+    uni = Counter(tr[:-1])
+    bi = Counter(zip(tr[:-1], tr[1:]))
+    nll = sum(
+        -math.log((bi[(a, b)] + alpha) / (uni[a] + alpha * v))
+        for a, b in zip(te[:-1], te[1:])
+    )
+    ppl = math.exp(nll / (len(te) - 1))
+    bpb = (nll / math.log(2)) / te_bytes
+    return v, ppl, bpb
+
+
+vc, ppl_c, bpb_c = score_bigram(list(tr_str), list(te_str))
+vw, ppl_w, bpb_w = score_bigram(tr_str.split(), te_str.split())
+print(f"char | V={vc:4d} | PPL={ppl_c:6.2f} | BPB={bpb_c:.3f}")
+print(f"word | V={vw:4d} | PPL={ppl_w:6.2f} | BPB={bpb_w:.3f}")
+assert ppl_w > ppl_c
+assert bpb_w < bpb_c
+```
+
+```text title="Output"
+char | V=  47 | PPL=  9.45 | BPB=3.240
+word | V= 433 | PPL= 53.37 | BPB=1.012
+```
+
+**How it works:**
+
+1. Because every word covers ~5.6 bytes of review text, the word bigram's per-token perplexity is far higher than the character bigram's.
+2. Normalizing total bits by `len(te_str.encode("utf-8"))` reveals that the word bigram compresses the test reviews much more efficiently per byte.
+
+</details>
+
+---
+
+### M57-C02 · Prove exact gradient accumulation equivalence
+
+<Badge text="Core" variant="note" />
+
+Write the code: clone a two-layer language-model head (`nn.Sequential(nn.Embedding(30, 16), nn.Linear(16, 30))`) into `m_full` and `m_acc`. Compare gradients from one full batch of `(B=20, T=8)` against `K = 5` micro-batches of `(4, 8)` scaled by `loss / 5`. Print the full loss, accumulated loss, and `max_grad_diff`, and assert `max_grad_diff < 1e-6`.
+
+```text title="Expected output"
+full=3.56227, accum=3.56227, max_grad_diff=3.91e-08
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+m_full = nn.Sequential(nn.Embedding(30, 16), nn.Linear(16, 30))
+m_acc = copy.deepcopy(m_full)
+x = torch.randint(0, 30, (20, 8))
+y = torch.randint(0, 30, (20, 8))
+# TODO: compare 1 full batch vs 5 micro-batches of size 4 with loss / 5
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Call `m_acc.zero_grad()` *once* before the loop over `k in range(5)`—never inside the loop!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Inside the micro-batch loop, compute `loss_k = F.cross_entropy(...)`, call `(loss_k / 5).backward()`, and track `acc_loss += loss_k.item() / 5`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+m_full = nn.Sequential(nn.Embedding(30, 16), nn.Linear(16, 30))
+m_acc = copy.deepcopy(m_full)
+x = torch.randint(0, 30, (20, 8))
+y = torch.randint(0, 30, (20, 8))
+
+m_full.zero_grad()
+loss_full = F.cross_entropy(m_full(x).reshape(-1, 30), y.reshape(-1))
+loss_full.backward()
+
+m_acc.zero_grad()
+k_steps = 5
+acc_loss = 0.0
+for k in range(k_steps):
+    xk = x[k * 4 : (k + 1) * 4]
+    yk = y[k * 4 : (k + 1) * 4]
+    lk = F.cross_entropy(m_acc(xk).reshape(-1, 30), yk.reshape(-1))
+    (lk / k_steps).backward()
+    acc_loss += lk.item() / k_steps
+
+max_diff = max(
+    (p1.grad - p2.grad).abs().max().item()
+    for p1, p2 in zip(m_full.parameters(), m_acc.parameters())
+)
+print(
+    f"full={loss_full.item():.5f}, accum={acc_loss:.5f}, "
+    f"max_grad_diff={max_diff:.2e}"
+)
+assert math.isclose(loss_full.item(), acc_loss, rel_tol=1e-6)
+assert max_diff < 1e-6
+```
+
+```text title="Output"
+full=3.56227, accum=3.56227, max_grad_diff=3.91e-08
+```
+
+**How it works:**
+
+1. Cross-entropy with `reduction="mean"` averages over $B \cdot T$ tokens, so dividing each equal-sized micro-batch's loss by $K = 5$ before `.backward()` sums to the exact mean gradient over all $20 \times 8 = 160$ tokens.
+2. The tiny `~1e-7` residual is pure floating-point addition ordering.
+
+</details>
+
+---
+
+### M57-C03 · Fix the bug: missing micro-batch loss scaling in accumulation
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the gradient accumulation loop below has **two** classic bugs—calling `zero_grad()` inside the micro-batch loop and forgetting to divide `loss` by `K = 4`. Measure the broken gradient norm ratio versus a true batch of 16, then fix both bugs and verify the ratio becomes `1.000000`.
+
+```text title="Expected output"
+buggy_ratio=2.008, fixed_ratio=1.000000, max_diff=2.98e-08
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+base = nn.Linear(8, 5)
+x = torch.randn(16, 8)
+y = torch.randint(0, 5, (16,))
+
+# Reference full batch
+ref = copy.deepcopy(base)
+ref.zero_grad()
+F.cross_entropy(ref(x), y).backward()
+ref_norm = ref.weight.grad.norm().item()
+
+# BUGGY accumulation (two bugs!)
+buggy = copy.deepcopy(base)
+for k in range(4):
+    buggy.zero_grad()  # Bug 1
+    lk = F.cross_entropy(buggy(x[k * 4 : (k + 1) * 4]), y[k * 4 : (k + 1) * 4])
+    lk.backward()  # Bug 2
+# TODO: print buggy ratio, then fix both bugs and assert exact match
+```
+
+<details>
+<summary>Hint 1</summary>
+
+With `buggy.zero_grad()` inside the loop, `buggy.weight.grad` holds *only* the final micro-batch's gradient rather than the average of all four!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Move `zero_grad()` before `for k in range(4):` and call `(lk / 4).backward()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+base = nn.Linear(8, 5)
+x = torch.randn(16, 8)
+y = torch.randint(0, 5, (16,))
+
+ref = copy.deepcopy(base)
+ref.zero_grad()
+F.cross_entropy(ref(x), y).backward()
+ref_norm = ref.weight.grad.norm().item()
+
+buggy = copy.deepcopy(base)
+for k in range(4):
+    buggy.zero_grad()
+    lk = F.cross_entropy(buggy(x[k * 4 : (k + 1) * 4]), y[k * 4 : (k + 1) * 4])
+    lk.backward()
+buggy_ratio = buggy.weight.grad.norm().item() / ref_norm
+
+fixed = copy.deepcopy(base)
+fixed.zero_grad()
+for k in range(4):
+    lk = F.cross_entropy(fixed(x[k * 4 : (k + 1) * 4]), y[k * 4 : (k + 1) * 4])
+    (lk / 4).backward()
+fixed_ratio = fixed.weight.grad.norm().item() / ref_norm
+max_diff = (ref.weight.grad - fixed.weight.grad).abs().max().item()
+
+print(
+    f"buggy_ratio={buggy_ratio:.3f}, fixed_ratio={fixed_ratio:.6f}, "
+    f"max_diff={max_diff:.2e}"
+)
+assert abs(buggy_ratio - 1.0) > 0.1
+assert math.isclose(fixed_ratio, 1.0, rel_tol=1e-5)
+assert max_diff < 1e-6
+```
+
+```text title="Output"
+buggy_ratio=2.008, fixed_ratio=1.000000, max_diff=2.98e-08
+```
+
+**How it works:**
+
+1. Zeroing inside the loop threw away the first 3 micro-batches, skewing the gradient norm far away from the true full-batch gradient.
+2. Zeroing once before the loop and dividing each micro-batch loss by `4` restores exact gradient equivalence (`fixed_ratio=1.000000`).
+
+</details>
+
+---
+
+### M57-C04 · Fix the bug: deduplicating weight-tied parameters in AdamW
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the snippet below walks `model.modules()` to put `nn.Linear` weights in the decay group and `nn.Embedding` / `nn.LayerNorm` parameters in the no-decay group. Because `head.weight` and `emb.weight` are weight-tied, the same tensor lands in **both** groups and makes `torch.optim.AdamW` raise `ValueError`. Catch that `ValueError` to confirm the bug, then fix the builder using `model.named_parameters()` (`ndim >= 2` vs `ndim < 2`) and print the deduplicated group counts.
+
+```text title="Expected output"
+bug_caught=True, decay=512, no_decay=32
+```
+
+```python norun title="Starter"
+class TiedLM(nn.Module):
+    def __init__(self, vocab: int = 32, dim: int = 16) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(vocab, dim)
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, vocab, bias=False)
+        self.head.weight = self.emb.weight  # tied!
+
+
+# BUGGY: walking modules() puts head.weight in decay and emb.weight in no_decay!
+# TODO: reproduce the ValueError, then fix using named_parameters()
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`model.modules()` visits `self.emb` (an `nn.Embedding`) and `self.head` (an `nn.Linear`) separately, placing the same tied `nn.Parameter` object into *both* optimizer groups—which makes `AdamW` raise `ValueError: some parameters appear in more than one parameter group`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+`model.named_parameters()` automatically tracks seen parameter objects and yields each shared tensor only once!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class TiedLM(nn.Module):
+    def __init__(self, vocab: int = 32, dim: int = 16) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(vocab, dim)
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, vocab, bias=False)
+        self.head.weight = self.emb.weight
+
+
+lm = TiedLM()
+
+# Reproduce duplicate-parameter error when walking modules()
+bad_decay = [m.weight for m in lm.modules() if isinstance(m, nn.Linear)]
+bad_no_decay = [
+    p
+    for m in lm.modules()
+    if isinstance(m, (nn.Embedding, nn.LayerNorm))
+    for p in m.parameters(recurse=False)
+]
+caught = False
+try:
+    torch.optim.AdamW(
+        [
+            {"params": bad_decay, "weight_decay": 0.1},
+            {"params": bad_no_decay, "weight_decay": 0.0},
+        ],
+        lr=1e-3,
+    )
+except ValueError:
+    caught = True
+
+# Fixed: named_parameters() deduplicates tied tensors automatically
+decay, no_decay = [], []
+for _, p in lm.named_parameters():
+    if p.requires_grad:
+        (decay if p.ndim >= 2 else no_decay).append(p)
+opt = torch.optim.AdamW(
+    [
+        {"params": decay, "weight_decay": 0.1},
+        {"params": no_decay, "weight_decay": 0.0},
+    ],
+    lr=1e-3,
+)
+n_dec = sum(p.numel() for p in decay)
+n_no = sum(p.numel() for p in no_decay)
+print(f"bug_caught={caught}, decay={n_dec}, no_decay={n_no}")
+assert caught is True
+assert len(decay) == 1 and n_dec == 32 * 16
+assert len(no_decay) == 2 and n_no == 32
+```
+
+```text title="Output"
+bug_caught=True, decay=512, no_decay=32
+```
+
+**How it works:**
+
+1. Walking `lm.modules()` assigned the same tied `(32, 16)` tensor to both `bad_decay` (via `nn.Linear`) and `bad_no_decay` (via `nn.Embedding`), triggering PyTorch's duplicate-group `ValueError`.
+2. Switching to `lm.named_parameters()` yields every unique trainable parameter exactly once (`decay=512`, `no_decay=32`).
+
+</details>
+
+---
+
+### M57-C05 · Chinchilla compute-optimal allocation for fixed FLOPs
+
+<Badge text="Core" variant="note" />
+
+Write the code: using the re-fitted Chinchilla scaling law $L(N, D) = 1.8172 + 482.01 / N^{0.3478} + 2085.43 / D^{0.3658}$ and $C = 6 N D$, compute the optimal $(N^*, D^*, L^*)$ for $C = 5 \times 10^{21}$ FLOPs. Then compare $L^*$ against an under-trained model ($3\times$ larger $N$, $3\times$ fewer $D$) and an over-trained model ($3\times$ smaller $N$, $3\times$ more $D$) at the **exact same compute $C$**, asserting that $L^*$ strictly beats both.
+
+```text title="Expected output"
+optimal: N*=6.34B, D*=131.4B, L*=2.1837
+3x too big (under-trained): L=2.2124 (+0.0287)
+3x smaller (over-trained) : L=2.2120 (+0.0283)
+```
+
+```python norun title="Starter"
+E, A, B, ALPHA, BETA = 1.8172, 482.01, 2085.43, 0.3478, 0.3658
+C = 5e21
+# TODO: solve for N*, D*, L* and compare against 3x larger N and 3x smaller N
+```
+
+<details>
+<summary>Hint 1</summary>
+
+At the optimum, $\frac{d}{dN}\!\left(A N^{-\alpha} + B (C/(6N))^{-\beta}\right) = 0$, giving $N^* = \left(\frac{\alpha A}{\beta B (6/C)^\beta}\right)^{1/(\alpha+\beta)}$.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+For both suboptimal alternatives, keep $6 N D = C$ fixed by setting $(3 N^*, D^*/3)$ and $(N^*/3, 3 D^*)$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+E, A, B, ALPHA, BETA = 1.8172, 482.01, 2085.43, 0.3478, 0.3658
+C = 5e21
+
+
+def loss_nd(n: float, d: float) -> float:
+    return E + A / (n**ALPHA) + B / (d**BETA)
+
+
+n_opt = ((ALPHA * A) / (BETA * B * (6.0 / C) ** BETA)) ** (1.0 / (ALPHA + BETA))
+d_opt = C / (6.0 * n_opt)
+l_opt = loss_nd(n_opt, d_opt)
+l_under = loss_nd(3.0 * n_opt, d_opt / 3.0)
+l_over = loss_nd(n_opt / 3.0, 3.0 * d_opt)
+
+print(f"optimal: N*={n_opt / 1e9:.2f}B, D*={d_opt / 1e9:.1f}B, L*={l_opt:.4f}")
+print(f"3x too big (under-trained): L={l_under:.4f} (+{l_under - l_opt:.4f})")
+print(f"3x smaller (over-trained) : L={l_over:.4f} (+{l_over - l_opt:.4f})")
+assert l_opt < l_under and l_opt < l_over
+assert math.isclose(6.0 * n_opt * d_opt, C, rel_tol=1e-9)
+```
+
+```text title="Output"
+optimal: N*=6.34B, D*=131.4B, L*=2.1837
+3x too big (under-trained): L=2.2124 (+0.0287)
+3x smaller (over-trained) : L=2.2120 (+0.0283)
+```
+
+**How it works:**
+
+1. At fixed compute $C = 5 \times 10^{21}$, balancing capacity error against data error gives $D^*/N^* \approx 20.7$ and strictly minimizes loss (`2.1837`).
+2. Both $3\times$ misallocations waste FLOPs on the exact same budget, though notice the penalty is asymmetric and gentle enough that deliberate over-training becomes attractive when serving costs dominate.
+
+</details>
+
+---
+
+### M57-C06 · Interpret a result: diagnosing under-trained vs. over-trained checkpoints
+
+<Badge text="Core" variant="note" />
+
+Interpret a result: three candidate LLM runs are summarized below. Write a function `classify_run(n_params, d_tokens)` that computes `tokens_per_param = D / N`, training compute `C = 6 * N * D` in FLOPs, and labels each run as `"under-trained"` ($D/N \lt 15$), `"chinchilla-near"` ($15 \le D/N \le 30$), or `"over-trained-for-serving"` ($D/N \gt 30$). Print the table for `(175e9, 300e9)`, `(70e9, 1.4e12)`, and `(8e9, 15e12)` and verify the labels.
+
+```text title="Expected output"
+Model_Alpha | D/N=   1.7 | C= 3.15e23 | under-trained
+Model_Beta  | D/N=  20.0 | C= 5.88e23 | chinchilla-near
+Model_Gamma | D/N=1875.0 | C= 7.20e23 | over-trained-for-serving
+```
+
+```python norun title="Starter"
+runs = [
+    ("Model_Alpha", 175e9, 300e9),
+    ("Model_Beta", 70e9, 1.4e12),
+    ("Model_Gamma", 8e9, 15e12),
+]
+# TODO: classify each run and print tokens/param, compute in 1e23 FLOPs, and regime
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `ratio = d_tokens / n_params` and `c_e23 = (6.0 * n_params * d_tokens) / 1e23`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Check which run spent the *most* total training FLOPs even though it has the *smallest* parameter count!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+runs = [
+    ("Model_Alpha", 175e9, 300e9),
+    ("Model_Beta", 70e9, 1.4e12),
+    ("Model_Gamma", 8e9, 15e12),
+]
+
+
+def classify_run(n_params: float, d_tokens: float) -> tuple[float, float, str]:
+    ratio = d_tokens / n_params
+    c_flops = 6.0 * n_params * d_tokens
+    if ratio < 15.0:
+        regime = "under-trained"
+    elif ratio <= 30.0:
+        regime = "chinchilla-near"
+    else:
+        regime = "over-trained-for-serving"
+    return ratio, c_flops, regime
+
+
+labels = {}
+for name, n_p, d_t in runs:
+    ratio, c_flops, regime = classify_run(n_p, d_t)
+    labels[name] = regime
+    print(f"{name:11s} | D/N={ratio:6.1f} | C={c_flops / 1e23:5.2f}e23 | {regime}")
+
+assert labels["Model_Alpha"] == "under-trained"
+assert labels["Model_Beta"] == "chinchilla-near"
+assert labels["Model_Gamma"] == "over-trained-for-serving"
+```
+
+```text title="Output"
+Model_Alpha | D/N=   1.7 | C= 3.15e23 | under-trained
+Model_Beta  | D/N=  20.0 | C= 5.88e23 | chinchilla-near
+Model_Gamma | D/N=1875.0 | C= 7.20e23 | over-trained-for-serving
+```
+
+**How it works:**
+
+1. `Model_Alpha` (GPT-3 scale: 175B on 300B tokens) sits at `1.7` tokens/param (`under-trained`), while `Model_Beta` (Chinchilla 70B on 1.4T tokens) hits `20.0` (`chinchilla-near`).
+2. `Model_Gamma` (Llama-3-8B scale: 8B on 15T tokens) invests `7.20e23` FLOPs—even *more* compute than `Model_Beta`—deliberately trading extra training compute for a tiny, fast-to-serve 8B checkpoint.
+
+</details>
+
+---
+
+### M57-C07 · Count uncached vs. KV-cached attention operations
+
+<Badge text="Core" variant="note" />
+
+Write the code: generating $T$ tokens starting from scratch without a cache performs $\sum_{t=1}^{T} t^2$ query-key dot-product scores per head, whereas KV-cached decoding performs $\sum_{t=1}^{T} t$ scores per head. Compute both exact counts and the speedup ratio `uncached / cached` at `T = 64, 256, 1024`, and verify the closed-form identity $\text{ratio} = (2T + 1) / 3$.
+
+```text title="Expected output"
+T=  64 | uncached=     89440 | cached=   2080 | ratio= 43.00x
+T= 256 | uncached=   5625216 | cached=  32896 | ratio=171.00x
+T=1024 | uncached= 358438400 | cached= 524800 | ratio=683.00x
+```
+
+```python norun title="Starter"
+lengths = [64, 256, 1024]
+# TODO: sum t^2 vs sum t for each T and verify the closed-form ratio (2T + 1) / 3
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Recall $\sum_{t=1}^T t = \frac{T(T+1)}{2}$ and $\sum_{t=1}^T t^2 = \frac{T(T+1)(2T+1)}{6}$.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Dividing the two closed forms cancels $T(T+1)/2$, leaving exactly $(2T + 1) / 3$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+lengths = [64, 256, 1024]
+for t_len in lengths:
+    uncached = sum(t * t for t in range(1, t_len + 1))
+    cached = sum(t for t in range(1, t_len + 1))
+    ratio = uncached / cached
+    closed = (2 * t_len + 1) / 3
+    print(
+        f"T={t_len:4d} | uncached={uncached:10d} | "
+        f"cached={cached:7d} | ratio={ratio:6.2f}x"
+    )
+    assert math.isclose(ratio, closed, rel_tol=1e-12)
+```
+
+```text title="Output"
+T=  64 | uncached=     89440 | cached=   2080 | ratio= 43.00x
+T= 256 | uncached=   5625216 | cached=  32896 | ratio=171.00x
+T=1024 | uncached= 358438400 | cached= 524800 | ratio=683.00x
+```
+
+**How it works:**
+
+1. Uncached decoding grows cubically ($O(T^3)$) because each of the $T$ steps runs full quadratic $O(t^2)$ self-attention.
+2. KV-caching eliminates the inner recomputation, cutting cumulative work to $O(T^2)$ and delivering a `683.00x` reduction in attention score evaluations at $T = 1024$.
+
+</details>
+
+---
+
+### M57-C08 · Fix the bug: missing RoPE position offset in cached decode
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the cached RoPE dot-product check below computes attention scores for token `pos = 9` attending to cached keys at positions `0..9`, but forgets to slice `cos`/`sin` at `pos = 9` (it slices index `0` instead!). Measure the broken `max_diff` against the uncached full pass, then fix the slice to `pos : pos + 1` and assert `max_diff < 1e-6`.
+
+```text title="Expected output"
+buggy_diff=8.827, fixed_diff=0.00e+00
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+head_dim, seq_len = 16, 10
+freqs = 1.0 / (10000.0 ** (torch.arange(0, head_dim, 2).float() / head_dim))
+angles = torch.outer(torch.arange(seq_len).float(), freqs)
+cos_tab, sin_tab = torch.cos(angles), torch.sin(angles)
+
+
+def rope(x: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    x0, x1 = x[..., 0::2], x[..., 1::2]
+    return torch.stack([x0 * c - x1 * s, x0 * s + x1 * c], dim=-1).flatten(-2)
+
+
+q_all = torch.randn(seq_len, head_dim)
+k_all = torch.randn(seq_len, head_dim)
+# Full pass scores for last query (position 9) against all 10 keys:
+full_scores = rope(q_all, cos_tab, sin_tab)[-1] @ rope(k_all, cos_tab, sin_tab).T
+
+# BUGGY cached step for position 9: rotates q_9 and k_9 using index 0!
+k_prefill = rope(k_all[:9], cos_tab[:9], sin_tab[:9])
+# TODO: compute buggy max_diff, then fix the position offset and assert < 1e-6
+```
+
+<details>
+<summary>Hint 1</summary>
+
+In the buggy branch, `q_9` and `k_9` use `cos_tab[0:1], sin_tab[0:1]` instead of `cos_tab[9:10], sin_tab[9:10]`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Concatenate `k_prefill` (positions `0..8`) with `rope(k_all[9:10], cos_tab[9:10], sin_tab[9:10])` before dotting with `rope(q_all[9:10], cos_tab[9:10], sin_tab[9:10])`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+head_dim, seq_len = 16, 10
+freqs = 1.0 / (10000.0 ** (torch.arange(0, head_dim, 2).float() / head_dim))
+angles = torch.outer(torch.arange(seq_len).float(), freqs)
+cos_tab, sin_tab = torch.cos(angles), torch.sin(angles)
+
+
+def rope(x: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    x0, x1 = x[..., 0::2], x[..., 1::2]
+    return torch.stack([x0 * c - x1 * s, x0 * s + x1 * c], dim=-1).flatten(-2)
+
+
+q_all = torch.randn(seq_len, head_dim)
+k_all = torch.randn(seq_len, head_dim)
+full_scores = rope(q_all, cos_tab, sin_tab)[-1] @ rope(k_all, cos_tab, sin_tab).T
+
+k_prefill = rope(k_all[:9], cos_tab[:9], sin_tab[:9])
+
+# Buggy: start_pos=0
+q_bad = rope(q_all[9:10], cos_tab[0:1], sin_tab[0:1])
+k_bad = torch.cat([k_prefill, rope(k_all[9:10], cos_tab[0:1], sin_tab[0:1])], dim=0)
+bad_diff = (full_scores - (q_bad @ k_bad.T).squeeze(0)).abs().max().item()
+
+# Fixed: start_pos=9
+q_ok = rope(q_all[9:10], cos_tab[9:10], sin_tab[9:10])
+k_ok = torch.cat([k_prefill, rope(k_all[9:10], cos_tab[9:10], sin_tab[9:10])], dim=0)
+ok_diff = (full_scores - (q_ok @ k_ok.T).squeeze(0)).abs().max().item()
+
+print(f"buggy_diff={bad_diff:.3f}, fixed_diff={ok_diff:.2e}")
+assert bad_diff > 1.0
+assert ok_diff < 1e-6
+```
+
+```text title="Output"
+buggy_diff=8.827, fixed_diff=0.00e+00
+```
+
+**How it works:**
+
+1. Rotating token 9 by angle `0` destroyed its relative distance to every cached key `0..8`, producing a huge silent error (`bad_diff > 1.0`) with zero runtime warnings.
+2. Slicing `cos_tab[9:10]` and `sin_tab[9:10]` makes the cached dot products match the full uncached sequence down to floating-point machine precision.
+
+</details>
+
+---
+
+### M57-C09 · Top-p (nucleus) truncation with the shift-right rule
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `top_p_filter(logits, p)` with the **shift-right rule** so the first token pushing cumulative probability over `p` is always kept. Test it on both a peaked distribution (`z_peaked = [6.0, 1.0, 0.0, -1.0]` with `p = 0.80`, where naive `cumsum > p` fails with `NaN`!) and a spread distribution (`z_spread = [1.2, 1.0, 0.8, 0.2, -1.0]` with `p = 0.75`). Print active counts and probabilities, asserting no `NaN` values.
+
+```text title="Expected output"
+peaked: [1.0, 0.0, 0.0, 0.0]
+spread: [0.402, 0.329, 0.269, 0.0, 0.0]
+```
+
+```python norun title="Starter"
+def top_p_filter(logits: torch.Tensor, p: float) -> torch.Tensor:
+    # TODO: sort descending, cumsum > p, shift mask right, scatter back to original order
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+After `remove = cumprobs > p`, do `remove[..., 1:] = remove[..., :-1].clone()` and `remove[..., 0] = False`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Use `torch.zeros_like(remove).scatter(-1, sorted_idx, remove)` to map the sorted boolean mask back to the original unsorted vocabulary indices!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def top_p_filter(logits: torch.Tensor, p: float) -> torch.Tensor:
+    sorted_logits, sorted_idx = torch.sort(logits, descending=True)
+    cumprobs = F.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
+    remove_sorted = cumprobs > p
+    remove_sorted[..., 1:] = remove_sorted[..., :-1].clone()
+    remove_sorted[..., 0] = False
+    remove_mask = torch.zeros_like(remove_sorted).scatter(
+        -1, sorted_idx, remove_sorted
+    )
+    return logits.masked_fill(remove_mask, float("-inf"))
+
+
+z_peaked = torch.tensor([6.0, 1.0, 0.0, -1.0])
+z_spread = torch.tensor([1.2, 1.0, 0.8, 0.2, -1.0])
+
+p_peak = F.softmax(top_p_filter(z_peaked, 0.80), dim=-1)
+p_spr = F.softmax(top_p_filter(z_spread, 0.75), dim=-1)
+
+print("peaked:", [round(v, 3) for v in p_peak.tolist()])
+print("spread:", [round(v, 3) for v in p_spr.tolist()])
+assert not torch.isnan(p_peak).any() and math.isclose(p_peak[0].item(), 1.0)
+assert int((p_spr > 0).sum().item()) == 3
+assert math.isclose(p_spr.sum().item(), 1.0, rel_tol=1e-6)
+```
+
+```text title="Output"
+peaked: [1.0, 0.0, 0.0, 0.0]
+spread: [0.402, 0.329, 0.269, 0.0, 0.0]
+```
+
+**How it works:**
+
+1. On `z_peaked`, token 0 already holds `99.0%` probability ($0.99 \gt 0.80$). Without shifting right, `cumprobs > 0.80` would drop token 0 too, returning all `-inf` and `NaN`; with the shift-right rule, token 0 is safely preserved (`[1.0, 0.0, 0.0, 0.0]`).
+2. On `z_spread`, the top 3 tokens are needed to cross `0.75` cumulative mass, so the shift-right rule keeps all 3 and drops tokens 3 and 4.
+
+</details>
+
+---
+
+### M57-C10 · Implement adaptive min-p probability filtering
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `min_p_filter(logits, min_p)` keeping tokens where $p_i \ge p_{\min} \cdot p_{\max}$. Apply `min_p = 0.20` to a confident distribution (`z_conf = [4.0, 1.5, 1.2, 0.0, -1.0]`) and an uncertain distribution (`z_unc = [1.0, 0.9, 0.8, 0.5, -2.0]`), print the dynamic threshold $p_{\min} \cdot p_{\max}$ and number of surviving tokens for each, and assert that min-$p$ keeps strictly more tokens when the model is uncertain.
+
+```text title="Expected output"
+confident | p_max=0.856 | thresh=0.171 | kept=1
+uncertain | p_max=0.296 | thresh=0.059 | kept=4
+```
+
+```python norun title="Starter"
+def min_p_filter(logits: torch.Tensor, min_p: float) -> torch.Tensor:
+    # TODO: compute softmax probs, dynamic threshold min_p * p_max, mask below threshold
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Because $p_{\max} \ge p_{\min} \cdot p_{\max}$ for any $p_{\min} \in [0, 1]$, the top-1 token is guaranteed to survive without any extra shift-right step!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Use `probs = F.softmax(logits, dim=-1)` and `thresh = min_p * probs.max(dim=-1, keepdim=True).values`, then `logits.masked_fill(probs < thresh, float("-inf"))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def min_p_filter(logits: torch.Tensor, min_p: float) -> torch.Tensor:
+    probs = F.softmax(logits, dim=-1)
+    thresh = min_p * probs.max(dim=-1, keepdim=True).values
+    return logits.masked_fill(probs < thresh, float("-inf"))
+
+
+z_conf = torch.tensor([4.0, 1.5, 1.2, 0.0, -1.0])
+z_unc = torch.tensor([1.0, 0.9, 0.8, 0.5, -2.0])
+
+for label, z in [("confident", z_conf), ("uncertain", z_unc)]:
+    raw_p = F.softmax(z, dim=-1)
+    thresh = 0.20 * raw_p.max().item()
+    filt_p = F.softmax(min_p_filter(z, 0.20), dim=-1)
+    kept = int((filt_p > 0).sum().item())
+    print(f"{label:9s} | p_max={raw_p.max():.3f} | thresh={thresh:.3f} | kept={kept}")
+
+kept_conf = int((F.softmax(min_p_filter(z_conf, 0.20), dim=-1) > 0).sum().item())
+kept_unc = int((F.softmax(min_p_filter(z_unc, 0.20), dim=-1) > 0).sum().item())
+assert kept_conf == 1 and kept_unc == 4
+assert kept_unc > kept_conf
+```
+
+```text title="Output"
+confident | p_max=0.856 | thresh=0.171 | kept=1
+uncertain | p_max=0.296 | thresh=0.059 | kept=4
+```
+
+**How it works:**
+
+1. When the model is confident (`p_max = 0.856`), the cutoff jumps to `0.171`, pruning every weak runner-up so only 1 token survives.
+2. When the model is genuinely uncertain (`p_max = 0.296`), the cutoff drops automatically to `0.059`, keeping all 4 plausible candidates while still trimming the `-2.0` junk logit.
+
+</details>
+
+---
+
+### M57-C11 · Fix the bug: sign-aware repetition penalty on negative logits
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the naive repetition penalty below divides *all* previously seen logits by `theta = 1.5`. Show that on `z = [2.4, 0.5, -1.2, -3.0]` with `seen = [0, 2, 3]`, naive division **increases** the negative logits (`-1.2 -> -0.8`, `-3.0 -> -2.0`). Fix it with the sign-aware rule (divide positives, multiply negatives) and assert every seen token's logit strictly decreases.
+
+```text title="Expected output"
+buggy: [1.6, 0.5, -0.8, -2.0]
+fixed: [1.6, 0.5, -1.8, -4.5]
+```
+
+```python norun title="Starter"
+z = torch.tensor([2.4, 0.5, -1.2, -3.0])
+seen = [0, 2, 3]
+theta = 1.5
+
+
+def buggy_rep_penalty(logits: torch.Tensor, seen_ids: list[int], theta: float):
+    out = logits.clone()
+    for tid in set(seen_ids):
+        out[tid] = out[tid] / theta  # BUG when out[tid] < 0!
+    return out
+
+
+# TODO: compare buggy vs sign-aware repetition penalty and assert strict decrease
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check the sign of `out[tid]`: for `out[tid] > 0`, dividing by `theta > 1` moves it down toward `0`; for `out[tid] <= 0`, multiplying by `theta > 1` pushes it further negative.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Assert `all(fixed[i] < z[i] for i in seen)` and `fixed[1] == z[1]` (unseen token untouched).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+z = torch.tensor([2.4, 0.5, -1.2, -3.0])
+seen = [0, 2, 3]
+theta = 1.5
+
+
+def buggy_rep_penalty(logits: torch.Tensor, seen_ids: list[int], theta: float):
+    out = logits.clone()
+    for tid in set(seen_ids):
+        out[tid] = out[tid] / theta
+    return out
+
+
+def fixed_rep_penalty(logits: torch.Tensor, seen_ids: list[int], theta: float):
+    out = logits.clone()
+    for tid in set(seen_ids):
+        if out[tid] > 0:
+            out[tid] = out[tid] / theta
+        else:
+            out[tid] = out[tid] * theta
+    return out
+
+
+z_bug = buggy_rep_penalty(z, seen, theta)
+z_fix = fixed_rep_penalty(z, seen, theta)
+print("buggy:", [round(v, 2) for v in z_bug.tolist()])
+print("fixed:", [round(v, 2) for v in z_fix.tolist()])
+assert z_bug[2] > z[2] and z_bug[3] > z[3]
+assert all(z_fix[i] < z[i] for i in seen)
+assert math.isclose(z_fix[1].item(), z[1].item())
+```
+
+```text title="Output"
+buggy: [1.6, 0.5, -0.8, -2.0]
+fixed: [1.6, 0.5, -1.8, -4.5]
+```
+
+**How it works:**
+
+1. Dividing `-1.2` and `-3.0` by `1.5` pushed them *up* to `-0.8` and `-2.0`, accidentally rewarding repeated tokens!
+2. Multiplying negative logits by `1.5` pushes them down to `-1.8` and `-4.5`, consistently penalizing every seen token regardless of sign.
+
+</details>
+
+---
+
+### M57-C12 · Refactor a monolithic sampling loop into composable logit warpers
+
+<Badge text="Core" variant="note" />
+
+Refactor: turn the tangled `if/else` sampler below into a clean pipeline `apply_warpers(logits, warpers)` that applies a list of callables in strict order (`rep_penalty -> temperature -> top_k -> top_p`). Verify that the refactored pipeline produces bit-identical probabilities (`torch.allclose`) to the original logic on `z = [3.2, 2.5, 1.9, 1.1, 0.4, -0.8]` with `seen=[0]`, `theta=1.3`, `T=0.8`, `k=4`, `p=0.85`.
+
+```text title="Expected output"
+probs: [0.393, 0.412, 0.195, 0.0, 0.0, 0.0] diff=0.00e+00
+```
+
+```python norun title="Starter"
+z = torch.tensor([3.2, 2.5, 1.9, 1.1, 0.4, -0.8])
+seen = [0]
+
+# Monolithic original (to refactor into composable functions):
+out = z.clone()
+out[0] = out[0] / 1.3 if out[0] > 0 else out[0] * 1.3
+out = out / 0.8
+kth = torch.topk(out, 4).values[-1]
+out = out.masked_fill(out < kth, float("-inf"))
+s_l, s_i = torch.sort(out, descending=True)
+cum = F.softmax(s_l, dim=-1).cumsum(dim=-1)
+rm = cum > 0.85
+rm[1:] = rm[:-1].clone()
+rm[0] = False
+out = out.masked_fill(torch.zeros_like(rm).scatter(-1, s_i, rm), float("-inf"))
+p_orig = F.softmax(out, dim=-1)
+
+# TODO: write composable warper factories + apply_warpers(logits, warpers) and verify
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Each warper factory returns a function `Callable[[torch.Tensor], torch.Tensor]`, e.g., `def make_temp(t: float): return lambda x: x / t`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+In `apply_warpers(logits, warpers)`, start with `out = logits.clone()` and loop `for w in warpers: out = w(out)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+from collections.abc import Callable
+
+z = torch.tensor([3.2, 2.5, 1.9, 1.1, 0.4, -0.8])
+seen = [0]
+
+# Original monolithic reference
+out = z.clone()
+out[0] = out[0] / 1.3 if out[0] > 0 else out[0] * 1.3
+out = out / 0.8
+kth = torch.topk(out, 4).values[-1]
+out = out.masked_fill(out < kth, float("-inf"))
+s_l, s_i = torch.sort(out, descending=True)
+cum = F.softmax(s_l, dim=-1).cumsum(dim=-1)
+rm = cum > 0.85
+rm[1:] = rm[:-1].clone()
+rm[0] = False
+out = out.masked_fill(torch.zeros_like(rm).scatter(-1, s_i, rm), float("-inf"))
+p_orig = F.softmax(out, dim=-1)
+
+
+def make_rep_penalty(seen_ids: list[int], theta: float) -> Callable:
+    def warp(logits: torch.Tensor) -> torch.Tensor:
+        res = logits.clone()
+        for tid in set(seen_ids):
+            res[tid] = res[tid] / theta if res[tid] > 0 else res[tid] * theta
+        return res
+
+    return warp
+
+
+def make_temperature(t: float) -> Callable:
+    return lambda logits: logits / t
+
+
+def make_top_k(k: int) -> Callable:
+    def warp(logits: torch.Tensor) -> torch.Tensor:
+        kth_v = torch.topk(logits, k).values[..., -1, None]
+        return logits.masked_fill(logits < kth_v, float("-inf"))
+
+    return warp
+
+
+def make_top_p(p: float) -> Callable:
+    def warp(logits: torch.Tensor) -> torch.Tensor:
+        sl, si = torch.sort(logits, descending=True)
+        c = F.softmax(sl, dim=-1).cumsum(dim=-1)
+        mask = c > p
+        mask[..., 1:] = mask[..., :-1].clone()
+        mask[..., 0] = False
+        return logits.masked_fill(
+            torch.zeros_like(mask).scatter(-1, si, mask), float("-inf")
+        )
+
+    return warp
+
+
+def apply_warpers(logits: torch.Tensor, warpers: list[Callable]) -> torch.Tensor:
+    cur = logits.clone()
+    for warper in warpers:
+        cur = warper(cur)
+    return cur
+
+
+pipeline = [
+    make_rep_penalty(seen, 1.3),
+    make_temperature(0.8),
+    make_top_k(4),
+    make_top_p(0.85),
+]
+p_refactored = F.softmax(apply_warpers(z, pipeline), dim=-1)
+max_diff = (p_orig - p_refactored).abs().max().item()
+print("probs:", [round(v, 3) for v in p_refactored.tolist()], f"diff={max_diff:.2e}")
+assert torch.allclose(p_orig, p_refactored, atol=1e-7)
+```
+
+```text title="Output"
+probs: [0.393, 0.412, 0.195, 0.0, 0.0, 0.0] diff=0.00e+00
+```
+
+**How it works:**
+
+1. Separating each decoding knob into a pure `Tensor -> Tensor` warper makes the execution order explicit (`rep_penalty -> temperature -> top_k -> top_p`) and lets you swap in `min_p` or constrained grammar masks without touching the decode loop.
+2. Asserting `torch.allclose(p_orig, p_refactored, atol=1e-7)` proves zero behavioral drift during the refactor.
+
+</details>
+
+## Challenge
+
+### M57-X01 · End-to-end MiniGPT pre-training step with warmup, accumulation and clipping
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: train a tiny character-level Transformer (`vocab_size` from the first 300 normalized reviews of `data/reviews.csv`, `d_model=32`, `1` Pre-LN RMSNorm + causal attention + MLP block, weight-tied `lm_head`, $\mathcal{N}(0, 0.02)$ init) for `60` optimizer steps with selective AdamW (`wd=0.05`), cosine warmup (`warmup=8`, `max_lr=1.5e-2`, `min_lr=1.5e-3`), `accum_steps=2` (`micro_bs=8`, `seq_len=32`), and `clip_grad_norm_(1.0)`. Print step 1 and step 60 loss, perplexity, and BPB, and assert loss drops by at least `0.9` nats.
+
+```text title="Expected output"
+step 1 : loss=3.832, ppl=46.1, BPB=5.53
+step 60: loss=2.931, ppl=18.74, BPB=4.23
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+texts = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"][:300]]
+corpus = "\n".join(texts) + "\n"
+chars = sorted(set(corpus))
+stoi = {c: i for i, c in enumerate(chars)}
+ids = torch.tensor([stoi[c] for c in corpus], dtype=torch.long)
+# TODO: build tiny Pre-LN RMSNorm LM, selective AdamW, cosine warmup, K=2 accumulation, clip 1.0
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, bias=False)` with an upper-triangular causal mask `torch.triu(torch.full((T, T), float("-inf")), diagonal=1)` for a compact single-block model.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Initialize `nn.Linear` and `nn.Embedding` weights with `std=0.02` before tying `self.head.weight = self.emb.weight` so step 1 starts right around $\ln V \approx 3.8$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+texts = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"][:300]]
+corpus = "\n".join(texts) + "\n"
+chars = sorted(set(corpus))
+stoi = {c: i for i, c in enumerate(chars)}
+vocab_size = len(chars)
+ids = torch.tensor([stoi[c] for c in corpus], dtype=torch.long)
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+
+
+class TinyLM(nn.Module):
+    def __init__(self, v: int, d: int = 32, max_len: int = 64) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(v, d)
+        self.pos = nn.Embedding(max_len, d)
+        self.n1 = RMSNorm(d)
+        self.attn = nn.MultiheadAttention(d, 4, batch_first=True, bias=False)
+        self.n2 = RMSNorm(d)
+        self.ffn = nn.Sequential(
+            nn.Linear(d, d * 2, bias=False),
+            nn.SiLU(),
+            nn.Linear(d * 2, d, bias=False),
+        )
+        self.nf = RMSNorm(d)
+        self.head = nn.Linear(d, v, bias=False)
+        self.apply(self._init_w)
+        self.head.weight = self.emb.weight
+
+    @staticmethod
+    def _init_w(m: nn.Module) -> None:
+        if isinstance(m, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(m.weight, 0.0, 0.02)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        t = x.shape[1]
+        h = self.emb(x) + self.pos(torch.arange(t))
+        mask = torch.triu(torch.full((t, t), float("-inf")), diagonal=1)
+        h_n = self.n1(h)
+        h = h + self.attn(h_n, h_n, h_n, attn_mask=mask, need_weights=False)[0]
+        h = h + self.ffn(self.n2(h))
+        return self.head(self.nf(h))
+
+
+lm = TinyLM(vocab_size)
+decay = [p for _, p in lm.named_parameters() if p.ndim >= 2]
+no_decay = [p for _, p in lm.named_parameters() if p.ndim < 2]
+opt = torch.optim.AdamW(
+    [
+        {"params": decay, "weight_decay": 0.05},
+        {"params": no_decay, "weight_decay": 0.0},
+    ],
+    lr=1.5e-2,
+    betas=(0.9, 0.95),
+)
+
+losses = []
+for step in range(1, 61):
+    if step <= 8:
+        lr = 1.5e-2 * (step / 8)
+    else:
+        prog = (step - 8) / 52
+        lr = 1.5e-3 + 0.5 * (1.5e-2 - 1.5e-3) * (1.0 + math.cos(math.pi * prog))
+    for g in opt.param_groups:
+        g["lr"] = lr
+    opt.zero_grad()
+    step_loss = 0.0
+    for _ in range(2):
+        s = torch.randint(0, len(ids) - 33, (8,))
+        chunk = torch.stack([ids[i : i + 33] for i in s])
+        loss = F.cross_entropy(
+            lm(chunk[:, :-1]).reshape(-1, vocab_size), chunk[:, 1:].reshape(-1)
+        )
+        (loss / 2).backward()
+        step_loss += loss.item() / 2
+    nn.utils.clip_grad_norm_(lm.parameters(), 1.0)
+    opt.step()
+    losses.append(step_loss)
+
+bpb1, bpb60 = losses[0] / math.log(2), losses[-1] / math.log(2)
+print(
+    f"step 1 : loss={losses[0]:.3f}, ppl={math.exp(losses[0]):.1f}, BPB={bpb1:.2f}"
+)
+print(
+    f"step 60: loss={losses[-1]:.3f}, ppl={math.exp(losses[-1]):.2f}, BPB={bpb60:.2f}"
+)
+assert losses[0] - losses[-1] >= 0.9
+assert all(p.ndim < 2 for p in opt.param_groups[1]["params"])
+```
+
+```text title="Output"
+step 1 : loss=3.832, ppl=46.1, BPB=5.53
+step 60: loss=2.931, ppl=18.74, BPB=4.23
+```
+
+**How it works:**
+
+1. Selective AdamW leaves all 1D `RMSNorm` scales un-decayed while decaying the 2D projection and embedding matrices.
+2. Warmup + cosine decay, `K=2` gradient accumulation, and `max_norm=1.0` clipping smoothly drive character perplexity down from random guessing (`~45`) into the low teens in 60 steps.
+
+</details>
+
+---
+
+### M57-X02 · Full KV-cached GQA attention with RoPE offset and exact equivalence
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: implement a standalone `CachedGQABlock(d_model=32, n_q=4, n_kv=2)` with RoPE and `kv_cache` support. Feed a random input tensor `x` of shape `(2, 16, 32)` through (a) one uncached full forward pass, and (b) an 8-token prefill followed by 8 single-token cached decode steps with `start_pos = 8..15`. Print `max_abs_diff`, final cache shapes, and cache bytes, asserting `torch.allclose(..., atol=1e-5)`.
+
+```text title="Expected output"
+max_diff=6.33e-08, cache_K=(2, 2, 16, 8), bytes=4096
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+# TODO: implement CachedGQABlock(d_model=32, n_q=4, n_kv=2) with RoPE + KV-cache
+# and prove exact equivalence between uncached(16) and prefill(8) + decode(8x1)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Inside `forward(x, start_pos=0, kv_cache=None)`, slice `cos = self.cos[start_pos : start_pos + T]`, rotate `q` and `k`, then concatenate `k, v` along `dim=2` (the sequence axis) when `kv_cache is not None`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+When `T > 1`, build causal positions `q_pos = torch.arange(total_len - T, total_len).unsqueeze(1)` and `k_pos = torch.arange(total_len).unsqueeze(0)` and mask `k_pos > q_pos`. When `T == 1`, no keys are in the future!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+
+
+class CachedGQABlock(nn.Module):
+    def __init__(
+        self, d_model: int = 32, n_q: int = 4, n_kv: int = 2, max_len: int = 64
+    ) -> None:
+        super().__init__()
+        self.n_q, self.n_kv = n_q, n_kv
+        self.head_dim = d_model // n_q
+        self.wq = nn.Linear(d_model, n_q * self.head_dim, bias=False)
+        self.wk = nn.Linear(d_model, n_kv * self.head_dim, bias=False)
+        self.wv = nn.Linear(d_model, n_kv * self.head_dim, bias=False)
+        self.wo = nn.Linear(d_model, d_model, bias=False)
+        freqs = 1.0 / (
+            10000.0 ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim)
+        )
+        angles = torch.outer(torch.arange(max_len).float(), freqs)
+        self.register_buffer("cos", torch.cos(angles))
+        self.register_buffer("sin", torch.sin(angles))
+
+    def _rope(self, t: torch.Tensor, start_pos: int) -> torch.Tensor:
+        seq_len = t.shape[2]
+        c = self.cos[start_pos : start_pos + seq_len].unsqueeze(0).unsqueeze(0)
+        s = self.sin[start_pos : start_pos + seq_len].unsqueeze(0).unsqueeze(0)
+        x0, x1 = t[..., 0::2], t[..., 1::2]
+        return torch.stack([x0 * c - x1 * s, x0 * s + x1 * c], dim=-1).flatten(-2)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        start_pos: int = 0,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        bsz, seq_len, _ = x.shape
+        q = self.wq(x).view(bsz, seq_len, self.n_q, self.head_dim).transpose(1, 2)
+        k = self.wk(x).view(bsz, seq_len, self.n_kv, self.head_dim).transpose(1, 2)
+        v = self.wv(x).view(bsz, seq_len, self.n_kv, self.head_dim).transpose(1, 2)
+        q, k = self._rope(q, start_pos), self._rope(k, start_pos)
+        if kv_cache is not None:
+            k = torch.cat([kv_cache[0], k], dim=2)
+            v = torch.cat([kv_cache[1], v], dim=2)
+        rep = self.n_q // self.n_kv
+        k_e = k.repeat_interleave(rep, dim=1)
+        v_e = v.repeat_interleave(rep, dim=1)
+        scores = (q @ k_e.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        total = k.shape[2]
+        if seq_len > 1:
+            qp = torch.arange(total - seq_len, total).unsqueeze(1)
+            kp = torch.arange(total).unsqueeze(0)
+            scores = scores.masked_fill(kp > qp, float("-inf"))
+        out = (F.softmax(scores, dim=-1) @ v_e).transpose(1, 2).contiguous()
+        return self.wo(out.view(bsz, seq_len, -1)), (k, v)
+
+
+block = CachedGQABlock(32, 4, 2)
+x = torch.randn(2, 16, 32)
+with torch.no_grad():
+    full_out, _ = block(x, start_pos=0)
+    pre_out, cache = block(x[:, :8], start_pos=0)
+    steps = [pre_out]
+    for pos in range(8, 16):
+        step_out, cache = block(x[:, pos : pos + 1], start_pos=pos, kv_cache=cache)
+        steps.append(step_out)
+    cached_out = torch.cat(steps, dim=1)
+
+diff = (full_out - cached_out).abs().max().item()
+kv_bytes = cache[0].numel() * 4 + cache[1].numel() * 4
+print(f"max_diff={diff:.2e}, cache_K={tuple(cache[0].shape)}, bytes={kv_bytes}")
+assert torch.allclose(full_out, cached_out, atol=1e-5)
+assert kv_bytes == 2 * 2 * 1 * 2 * 8 * 16 * 4
+```
+
+```text title="Output"
+max_diff=6.33e-08, cache_K=(2, 2, 16, 8), bytes=4096
+```
+
+**How it works:**
+
+1. Storing only the `n_kv = 2` key/value heads in the cache and calling `repeat_interleave` after concatenation keeps cache memory half as large as MHA (`n_q = 4`).
+2. Passing `start_pos=pos` to `_rope` guarantees bit-equivalent outputs (`~1e-7`) across every batch element and position.
+
+</details>
+
+---
+
+### M57-X03 · Length-normalized beam search from scratch
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: implement `beam_search(log_prob_fn, start_tok, eos_tok, beam_width=3, max_steps=5, alpha=0.7)` on a tiny deterministic transition table where Greedy picks a short dead-end path (`A -> B -> EOS`) with lower total probability than a slightly slower-starting path (`A -> C -> D -> EOS`)! Print the greedy path/score and beam search's winning path/score, asserting beam search beats greedy in length-normalized log-probability.
+
+```text title="Expected output"
+greedy: <BOS> A B <EOS> | raw=-1.802 | norm=-0.835
+beam  : <BOS> C D <EOS> | raw=-1.019 | norm=-0.472
+```
+
+```python norun title="Starter"
+# Deterministic next-token probability table keyed by last token:
+TRANS = {
+    "<BOS>": {"A": 0.60, "C": 0.40},
+    "A": {"B": 0.55, "<EOS>": 0.45},
+    "B": {"<EOS>": 0.50, "A": 0.50},
+    "C": {"D": 0.95, "<EOS>": 0.05},
+    "D": {"<EOS>": 0.95, "C": 0.05},
+}
+# TODO: implement greedy and length-normalized beam_search (alpha=0.7) and compare
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Once a beam emits `"<EOS>"`, stop expanding it and carry it into the candidate pool with its fixed finished length `len(seq) - 1`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Score every beam as `raw_logp / (gen_len ** alpha)` where `gen_len = len(seq) - 1` (excluding `"<BOS>"`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+TRANS = {
+    "<BOS>": {"A": 0.60, "C": 0.40},
+    "A": {"B": 0.55, "<EOS>": 0.45},
+    "B": {"<EOS>": 0.50, "A": 0.50},
+    "C": {"D": 0.95, "<EOS>": 0.05},
+    "D": {"<EOS>": 0.95, "C": 0.05},
+}
+
+
+def norm_score(raw_lp: float, seq: list[str], alpha: float) -> float:
+    return raw_lp / ((len(seq) - 1) ** alpha)
+
+
+def greedy_decode(alpha: float = 0.7) -> tuple[list[str], float, float]:
+    seq, lp = ["<BOS>"], 0.0
+    for _ in range(5):
+        if seq[-1] == "<EOS>":
+            break
+        nxt, prob = max(TRANS[seq[-1]].items(), key=lambda kv: kv[1])
+        seq.append(nxt)
+        lp += math.log(prob)
+    return seq, lp, norm_score(lp, seq, alpha)
+
+
+def beam_search(beam_width: int = 3, max_steps: int = 5, alpha: float = 0.7):
+    beams = [(0.0, ["<BOS>"])]
+    for _ in range(max_steps):
+        cands = []
+        for lp, seq in beams:
+            if seq[-1] == "<EOS>":
+                cands.append((lp, seq))
+                continue
+            for nxt, prob in TRANS[seq[-1]].items():
+                cands.append((lp + math.log(prob), seq + [nxt]))
+        cands.sort(key=lambda item: norm_score(item[0], item[1], alpha), reverse=True)
+        beams = cands[:beam_width]
+        if all(seq[-1] == "<EOS>" for _, seq in beams):
+            break
+    best_lp, best_seq = beams[0]
+    return best_seq, best_lp, norm_score(best_lp, best_seq, alpha)
+
+
+g_seq, g_lp, g_ns = greedy_decode(0.7)
+b_seq, b_lp, b_ns = beam_search(beam_width=3, alpha=0.7)
+print(f"greedy: {' '.join(g_seq)} | raw={g_lp:.3f} | norm={g_ns:.3f}")
+print(f"beam  : {' '.join(b_seq)} | raw={b_lp:.3f} | norm={b_ns:.3f}")
+assert b_ns > g_ns and b_lp > g_lp
+assert b_seq == ["<BOS>", "C", "D", "<EOS>"]
+```
+
+```text title="Output"
+greedy: <BOS> A B <EOS> | raw=-1.802 | norm=-0.835
+beam  : <BOS> C D <EOS> | raw=-1.019 | norm=-0.472
+```
+
+**How it works:**
+
+1. Greedy commits immediately to `"A"` (`0.60 > 0.40`) and gets trapped in lower-probability transitions (`0.60 * 0.55 * 0.50 = 0.165`).
+2. Keeping `beam_width = 3` lets `"C"` survive step 1 and discover the much higher joint-probability path `"C -> D -> <EOS>"` (`0.40 * 0.95 * 0.95 = 0.361`).
+
+</details>
+
+---
+
+### M57-X04 · Benchmark sampler diversity, repetition rate and perplexity on reviews.csv
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: fit a fast smoothed character trigram model on the first 500 normalized reviews of `data/reviews.csv`, then generate 60-character continuations from `"great "` using Greedy, `Temp=1.3`, `Top-p (0.80)`, and `Min-p (0.15)` (using a seeded `torch.Generator`). Report continuation perplexity, distinct-2 diversity, and 3-gram repetition rate (`1 - unique_3grams / total_3grams`), asserting Greedy has the highest repetition rate and `Top-p`/`Min-p` have strictly lower continuation perplexity than `Temp=1.3`.
+
+```text title="Expected output"
+greedy  | cont_ppl= 2.47 | d2=0.31 | rep3=0.69
+temp1.3 | cont_ppl= 5.16 | d2=0.83 | rep3=0.09
+top_p   | cont_ppl= 3.07 | d2=0.80 | rep3=0.11
+min_p   | cont_ppl= 3.50 | d2=0.71 | rep3=0.16
+```
+
+```python norun title="Starter"
+texts = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"][:500]]
+corpus = "\n".join(texts) + "\n"
+# TODO: build smoothed char trigram logits, run 4 samplers, compare ppl, d2, rep3
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For any 2-character prefix `(c1, c2)`, compute smoothed next-character probabilities `(counts[c] + 0.1) / (total + 0.1 * V)` and take `torch.log(probs)` as exact log-probability logits!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Reuse the shift-right `top_p` and `min_p` filters on those logits, sampling with `torch.multinomial(probs, 1, generator=gen)` under seed `42`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+texts = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"][:500]]
+corpus = "\n".join(texts) + "\n"
+chars = sorted(set(corpus))
+stoi = {c: i for i, c in enumerate(chars)}
+itos = {i: c for i, c in enumerate(chars)}
+vocab_size = len(chars)
+
+tri_counts: dict[tuple[int, int], torch.Tensor] = {}
+ids_all = [stoi[c] for c in corpus]
+for a, b, c in zip(ids_all, ids_all[1:], ids_all[2:]):
+    if (a, b) not in tri_counts:
+        tri_counts[(a, b)] = torch.full((vocab_size,), 0.1)
+    tri_counts[(a, b)][c] += 1.0
+fallback = torch.full((vocab_size,), 1.0 / vocab_size)
+
+
+def next_logits(a: int, b: int) -> torch.Tensor:
+    cnt = tri_counts.get((a, b))
+    probs = fallback if cnt is None else cnt / cnt.sum()
+    return torch.log(probs)
+
+
+def top_p_warp(z: torch.Tensor, p: float) -> torch.Tensor:
+    sl, si = torch.sort(z, descending=True)
+    cum = F.softmax(sl, dim=-1).cumsum(dim=-1)
+    rm = cum > p
+    rm[1:] = rm[:-1].clone()
+    rm[0] = False
+    return z.masked_fill(torch.zeros_like(rm).scatter(-1, si, rm), float("-inf"))
+
+
+def min_p_warp(z: torch.Tensor, min_p: float) -> torch.Tensor:
+    pr = F.softmax(z, dim=-1)
+    return z.masked_fill(pr < min_p * pr.max(), float("-inf"))
+
+
+def sample_run(mode: str, max_new: int = 60) -> tuple[float, float, float]:
+    gen = torch.Generator().manual_seed(42)
+    seq = [stoi[c] for c in "great "]
+    lp_sum = 0.0
+    for _ in range(max_new):
+        z = next_logits(seq[-2], seq[-1])
+        base_lp = F.log_softmax(z, dim=-1)
+        if mode == "greedy":
+            nxt = int(z.argmax().item())
+        elif mode == "temp1.3":
+            nxt = int(torch.multinomial(F.softmax(z / 1.3, dim=-1), 1, generator=gen))
+        elif mode == "top_p":
+            p_vec = F.softmax(top_p_warp(z, 0.80), dim=-1)
+            nxt = int(torch.multinomial(p_vec, 1, generator=gen))
+        else:
+            p_vec = F.softmax(min_p_warp(z, 0.15), dim=-1)
+            nxt = int(torch.multinomial(p_vec, 1, generator=gen))
+        lp_sum += float(base_lp[nxt].item())
+        seq.append(nxt)
+    txt = "".join(itos[i] for i in seq)
+    bgs = [txt[i : i + 2] for i in range(len(txt) - 1)]
+    tgs = [txt[i : i + 3] for i in range(len(txt) - 2)]
+    d2 = len(set(bgs)) / len(bgs)
+    rep3 = 1.0 - len(set(tgs)) / len(tgs)
+    return math.exp(-lp_sum / max_new), d2, rep3
+
+
+stats = {}
+for mode in ("greedy", "temp1.3", "top_p", "min_p"):
+    ppl, d2, rep3 = sample_run(mode)
+    stats[mode] = (ppl, d2, rep3)
+    print(f"{mode:7s} | cont_ppl={ppl:5.2f} | d2={d2:.2f} | rep3={rep3:.2f}")
+
+assert stats["greedy"][2] > stats["top_p"][2] and stats["greedy"][2] > stats["min_p"][2]
+assert stats["top_p"][0] < stats["temp1.3"][0]
+assert stats["min_p"][0] < stats["temp1.3"][0]
+```
+
+```text title="Output"
+greedy  | cont_ppl= 2.47 | d2=0.31 | rep3=0.69
+temp1.3 | cont_ppl= 5.16 | d2=0.83 | rep3=0.09
+top_p   | cont_ppl= 3.07 | d2=0.80 | rep3=0.11
+min_p   | cont_ppl= 3.50 | d2=0.71 | rep3=0.16
+```
+
+**How it works:**
+
+1. Greedy decoding locks onto a repetitive cycle (`rep3` highest), whereas `temp1.3` injects rare characters that spike continuation perplexity.
+2. Both `top_p` and `min_p` sit right in the sweet spot—dramatically cutting repetition while preserving low continuation perplexity.
+
+</details>
+
+---
+
+### M57-X05 · Choose and justify: training budget and serving strategy for a review assistant
+
+<Badge text="Challenge" variant="danger" />
+
+Choose and justify: a retailer plans to serve **2.5 trillion** output tokens per year across a high-traffic review assistant (`T = 4096`, FP16, `L = 32`, `d_h = 128`, batch size `B = 16`). Compare two deployment plans that achieve similar validation loss:
+- **Plan A (Chinchilla-optimal):** 14B parameters trained on 280B tokens (`n_kv = 32`, MHA).
+- **Plan B (Serving-first over-trained):** 3.5B parameters trained on 2.8T tokens (`n_kv = 8`, 4:1 GQA).
+
+Write code to calculate for both plans: (1) one-time training FLOPs $C_{\text{train}} = 6 N D$, (2) yearly decode FLOPs $C_{\text{serve}} = 2 N D_{\text{serve}}$, (3) total 1-year lifecycle FLOPs $C_{\text{train}} + C_{\text{serve}}$, and (4) concurrent KV-cache RAM in GiB. Print the comparison and assert which plan wins on both lifecycle FLOPs and KV-cache RAM.
+
+```text title="Expected output"
+Plan_A_14B_MHA  | train= 23.5e21 | serve= 70.0e21 | total= 93.5e21 | KV=32.0 GiB
+Plan_B_3.5B_GQA | train= 58.8e21 | serve= 17.5e21 | total= 76.3e21 | KV= 8.0 GiB
+recommended: Plan_B_3.5B_GQA
+```
+
+```python norun title="Starter"
+serve_tokens = 2.5e12
+plans = {
+    "Plan_A_14B_MHA": dict(N=14e9, D=280e9, n_kv=32),
+    "Plan_B_3.5B_GQA": dict(N=3.5e9, D=2.8e12, n_kv=8),
+}
+# TODO: compute C_train, C_serve, C_total, and KV-cache GiB for B=16, T=4096, L=32, d_h=128
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Training uses $6 N D$ FLOPs while autoregressive inference uses roughly $2 N D_{\text{serve}}$ FLOPs (forward pass only).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Notice that Plan B costs $2.5\times$ *more* one-time training compute than Plan A, yet check what happens once you add $2.5\text{T}$ served tokens and compare KV-cache memory!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+serve_tokens = 2.5e12
+plans = {
+    "Plan_A_14B_MHA": dict(N=14e9, D=280e9, n_kv=32),
+    "Plan_B_3.5B_GQA": dict(N=3.5e9, D=2.8e12, n_kv=8),
+}
+
+summary = {}
+for name, cfg in plans.items():
+    c_train = 6.0 * cfg["N"] * cfg["D"]
+    c_serve = 2.0 * cfg["N"] * serve_tokens
+    c_total = c_train + c_serve
+    kv_gib = (2 * 16 * 32 * cfg["n_kv"] * 128 * 4096 * 2) / (1024**3)
+    summary[name] = (c_train, c_serve, c_total, kv_gib)
+    print(
+        f"{name:15s} | train={c_train / 1e21:5.1f}e21 | "
+        f"serve={c_serve / 1e21:5.1f}e21 | total={c_total / 1e21:5.1f}e21 | "
+        f"KV={kv_gib:4.1f} GiB"
+    )
+
+winner = min(summary, key=lambda k: summary[k][2])
+print("recommended:", winner)
+assert summary["Plan_B_3.5B_GQA"][0] > summary["Plan_A_14B_MHA"][0]
+assert summary["Plan_B_3.5B_GQA"][2] < summary["Plan_A_14B_MHA"][2]
+assert summary["Plan_B_3.5B_GQA"][3] == summary["Plan_A_14B_MHA"][3] / 4.0
+assert winner == "Plan_B_3.5B_GQA"
+```
+
+```text title="Output"
+Plan_A_14B_MHA  | train= 23.5e21 | serve= 70.0e21 | total= 93.5e21 | KV=32.0 GiB
+Plan_B_3.5B_GQA | train= 58.8e21 | serve= 17.5e21 | total= 76.3e21 | KV= 8.0 GiB
+recommended: Plan_B_3.5B_GQA
+```
+
+**How it works:**
+
+1. `Plan_B_3.5B_GQA` spends $2.5\times$ more one-time training compute (`58.8e21` vs. `23.5e21` FLOPs), yet cuts yearly serving FLOPs by $4\times$ (`17.5e21` vs. `70.0e21`), winning total 1-year lifecycle compute (`76.3e21` vs. `93.5e21`)—and the margin widens every subsequent year.
+2. Pair that with a $4\times$ smaller concurrent KV-cache (`8.0 GiB` vs. `32.0 GiB`) from 4:1 GQA, and `Plan_B_3.5B_GQA` easily fits on a single mid-range GPU instead of needing multi-GPU sharding.
+
+</details>

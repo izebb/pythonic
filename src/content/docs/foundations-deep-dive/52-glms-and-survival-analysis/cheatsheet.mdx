@@ -1,0 +1,142 @@
+---
+title: "52. Generalized linear models and survival analysis — Cheat sheet"
+description: Quick reference for GLM families, link functions, overdispersion diagnostics, exposure offsets, Gamma log-link models, Kaplan–Meier, Greenwood CIs, log-rank tests, and Cox proportional hazards in statsmodels.
+sidebar:
+  order: 4
+---
+
+The essentials of [module 52](/foundations-deep-dive/52-glms-and-survival-analysis/) on one page: every GLM family, diagnostic check, and survival estimator paired with its formula and verified `statsmodels` / NumPy idiom.
+
+## Quick lookup
+
+| I want to… | Use… | Formula / Interpretation |
+|---|---|---|
+| fit a Binomial logit GLM | `smf.glm(f, df, family=sm.families.Binomial()).fit()` | $\exp(\beta_j)$ = odds ratio |
+| fit a Poisson count GLM | `smf.glm(f, df, family=sm.families.Poisson()).fit()` | $\exp(\beta_j)$ = incidence rate ratio (IRR) |
+| model counts per unit exposure $t$ | `smf.glm(..., offset=np.log(df["t"])).fit()` | $\log(\mu/t) = X\beta$ |
+| check count overdispersion | `res.pearson_chi2 / res.df_resid` | $\hat{\phi} \approx 1$ ideal; $\gt 1.2$ overdispersed |
+| estimate NB dispersion $\hat{\alpha}$ | `smf.negativebinomial(f, df).fit(disp=False)` | $\operatorname{Var}(Y) = \mu + \alpha\mu^2$ |
+| fit Negative Binomial GLM | `sm.families.NegativeBinomial(alpha=alpha_hat)` | handles bursty count variance |
+| fit Gamma GLM for skewed money | `sm.families.Gamma(link=sm.families.links.Log())` | $\exp(\beta_j)$ = multiplicative mean ratio |
+| compute robust sandwich SEs | `.fit(cov_type="HC3")` | valid under mild variance misspecification |
+| compare candidate GLMs | `res.aic` and `res.bic_llf` | lower is better; BIC penalizes $k\log n$ |
+| fix naive log-OLS back-transform | `np.exp(pred) * np.exp(log_ols.resid).mean()` | Duan smearing corrects Jensen bias |
+| estimate right-censored $S(t)$ | `SurvfuncRight(durations, events)` | $\hat{S}(t) = \prod_{t_i \le t}(1 - d_i/n_i)$ |
+| compute KM standard error | `sf.surv_prob_se` (Greenwood) | $\hat{S}(t)\sqrt{\sum d_i / [n_i(n_i - d_i)]}$ |
+| compare survival curves ($k \ge 2$) | `survdiff(durations, events, groups)` | log-rank $\chi^2_{k-1}$ test |
+| fit Cox proportional hazards | `PHReg.from_formula(f, status="e", data=df).fit()` | $\exp(\beta_j)$ = hazard ratio (HR) |
+| check proportional hazards | plot $\log(-\log \hat{S}(t))$ vs. $\log(t)$ | parallel curves support PH assumption |
+
+## GLM families, links, and diagnostics
+
+```python
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+
+sales = pd.read_csv("data/sales.csv")
+sales["order_date"] = pd.to_datetime(sales["order_date"])
+daily = sales.groupby("order_date").agg(orders=("order_id", "nunique")).reset_index()
+daily["is_weekend"] = daily["order_date"].dt.day_of_week.isin([5, 6]).astype(int)
+daily["is_q4"] = daily["order_date"].dt.month.isin([11, 12]).astype(int)
+
+# 1. Start with Poisson + check Pearson dispersion
+m_p = smf.glm(
+    "orders ~ is_weekend + is_q4", data=daily, family=sm.families.Poisson()
+).fit()
+disp = m_p.pearson_chi2 / m_p.df_resid
+
+# 2. Estimate alpha and switch to Negative Binomial when disp > 1.2
+m_nb_mle = smf.negativebinomial("orders ~ is_weekend + is_q4", data=daily).fit(
+    disp=False
+)
+alpha = float(m_nb_mle.params["alpha"])
+m_nb = smf.glm(
+    "orders ~ is_weekend + is_q4",
+    data=daily,
+    family=sm.families.NegativeBinomial(alpha=alpha),
+).fit()
+print(
+    f"Pois disp={disp:.2f}, AIC={m_p.aic:.1f}"
+    f" | NB alpha={alpha:.4f}, AIC={m_nb.aic:.1f}"
+)
+print("NB IRRs:", np.exp(m_nb.params).round(3).to_dict())
+```
+
+```text title="Output"
+Pois disp=2.73, AIC=5273.3 | NB alpha=0.0654, AIC=4805.5
+NB IRRs: {'Intercept': 16.457, 'is_weekend': 1.308, 'is_q4': 1.815}
+```
+
+## Gamma log-link GLM and robust HC3 standard errors
+
+```python
+ab = pd.read_csv("data/ab_test.csv")
+buyers = ab[ab["converted"] == 1]  # Gamma requires strictly positive Y > 0
+
+m_gam = smf.glm(
+    "revenue ~ C(group) + C(device)",
+    data=buyers,
+    family=sm.families.Gamma(link=sm.families.links.Log()),
+).fit(cov_type="HC3")
+
+res = pd.DataFrame({"mult": np.exp(m_gam.params), "hc3_p": m_gam.pvalues}).round(3)
+print(res)
+```
+
+```text title="Output"
+                         mult  hc3_p
+Intercept              40.922  0.000
+C(group)[T.treatment]   0.961  0.347
+C(device)[T.mobile]     1.097  0.040
+C(device)[T.tablet]     1.102  0.150
+```
+
+## Survival analysis: Kaplan–Meier, log-rank, and Cox PH
+
+```python
+from statsmodels.duration.hazard_regression import PHReg
+from statsmodels.duration.survfunc import SurvfuncRight, survdiff
+
+customers = pd.read_csv("data/customers.csv")
+m2m = customers[customers["contract"] == "month-to-month"]
+
+# 1. Kaplan-Meier survival curve + median survival
+sf = SurvfuncRight(m2m["tenure_months"].to_numpy(), m2m["churned"].to_numpy())
+s24 = float(sf.surv_prob[sf.surv_times <= 24][-1])
+print(f"m2m S(24)={s24:.3f} | median={sf.quantile(0.5):.0f} months")
+
+# 2. Multi-group log-rank test across contracts
+chi2, _ = survdiff(
+    customers["tenure_months"].to_numpy(),
+    customers["churned"].to_numpy(),
+    customers["contract"].to_numpy(),
+)
+print(f"Log-rank chi2 (3 contracts): {float(chi2):.2f}")
+
+# 3. Cox proportional hazards adjusted hazard ratios
+cox = PHReg.from_formula(
+    'tenure_months ~ C(contract, Treatment("two-year"))'
+    " + support_tickets + has_autopay",
+    status="churned",
+    data=customers,
+).fit()
+print("Cox HRs:", np.round(np.exp(cox.params), 3).tolist())
+```
+
+```text title="Output"
+m2m S(24)=0.628 | median=49 months
+Log-rank chi2 (3 contracts): 773.77
+Cox HRs: [19.868, 3.506, 1.427, 0.766]
+```
+
+## Gotchas
+
+- **Default Gamma link is inverse ($1/\mu$), not log:** Always pass `sm.families.Gamma(link=sm.families.links.Log())` when modeling prices or revenue.
+- **Default `NegativeBinomial()` fixes `alpha=1.0`:** Estimate $\hat{\alpha}$ first via `smf.negativebinomial(...).fit(disp=False)` (or profile likelihood) before passing it into `smf.glm`.
+- **Use `res.bic_llf`, not `res.bic`, on `GLMResults`:** `bic_llf` uses the standard $-2\ell + k\log(n)$ formula that matches `smf.negativebinomial(...).bic`.
+- **Offsets belong on the link scale:** Pass `offset=np.log(exposure)`, and remember to pass `offset=np.log(new_exposure)` (or `0.0` for unit rates) when calling `.predict()`.
+- **Do not drop right-censored rows:** Keep active accounts with `event=0`; dropping them throws away the longest survivors and severely biases median lifetime downward.
+- **Risk set uses `>=`, not `>`:** Everyone whose observed time equals $t_i$ (whether churning or censored at $t_i$) is still at risk immediately before $t_i$.
+- **Odds ratios and hazard ratios are not probability ratios:** An OR or HR of `2.0` doubles the odds or instantaneous hazard, not the cumulative probability of the event.

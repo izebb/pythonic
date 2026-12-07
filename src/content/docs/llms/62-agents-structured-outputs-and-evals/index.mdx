@@ -1,0 +1,2003 @@
+---
+title: "62. Structured outputs, agents and LLM evaluation"
+description: Build production-grade LLM systems with strict Pydantic v2 structured outputs, bounded repair loops, provider-agnostic client adapters, allowlisted ReAct tool-calling agents, multi-layer deterministic and faithfulness evaluations, calibrated LLM-as-a-judge audits using Cohen's kappa, and CI cost-latency regression gates.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+In [module 61](/llms/61-retrieval-augmented-generation/) you grounded an LLM in external documents with hybrid retrieval, reranking, and inline citations. Yet as soon as you try to plug that RAG pipeline into a real support desk or analytics backend, three uncomfortable cracks appear. First, downstream Python code cannot reliably parse free-form paragraphs when a model wraps JSON in markdown fences or invents extra fields. Second, static one-shot retrieval cannot look up live product prices, inspect customer churn risk, and search reviews in the right sequence for a complex ticket. Third, once you ship a multi-step agent, how do you know a prompt tweak actually improved faithfulness instead of quietly introducing hallucinations, doubling token bills, or fooling a biased automated judge? This module closes the gap from prototype to production-ready system—completing Part 9 before the [Part 9 checkpoint](/llms/checkpoint/).
+
+## What you will learn
+
+- Enforce **structured output** with Pydantic v2 (`BaseModel`, `ConfigDict(extra="forbid")`, `Field` constraints, `Literal`, `model_json_schema()`, `model_validate_json()`) and recover from malformed generations with a **bounded repair loop**.
+- Design a **provider-agnostic client adapter** (`Protocol` + dataclasses) backed by deterministic offline fixtures so you can test locally and swap OpenAI, Anthropic, Gemini, or local Ollama in one class.
+- Build **tool calling** and a bounded **ReAct loop** from scratch with an explicit **tool allowlist**, Pydantic argument validation, structured error **observations**, read-only vs. side-effect **confirmation gates**, `max_steps` cutoffs, and token/cost budgets.
+- Implement a four-layer evaluation pyramid: **deterministic evaluation** (schema, tool selection, citation existence, numeric accuracy, **abstention**), **faithfulness** checks, calibrated **LLM-as-a-judge** scoring, and production telemetry.
+- Audit **position bias**, **verbosity bias**, and self-preference in LLM judges using position-swapping consistency tests and **Cohen's kappa** ($\kappa$) against human gold labels.
+- Track structured JSON run traces, quadratic $O(S^2)$ multi-step prompt token costs, p50/p95 latencies, and automated CI **regression gates**.
+
+## Prerequisites
+
+- Grounded generation, citation checks, and retrieval pipelines: [61. Retrieval-augmented generation (RAG)](/llms/61-retrieval-augmented-generation/).
+- Decoding controls (temperature, deterministic sampling) and token budgets: [57. Pre-training, KV-cache and decoding](/llms/57-pretraining-and-decoding/).
+- Python type hints, `Protocol`, and `dataclass`: [12. Type hints](/python-advanced/12-type-hints/).
+- Offline API fixtures and HTTP payload design: [16. APIs and web data](/python-advanced/16-apis-and-web-data/).
+- The course datasets `data/products.csv`, `data/reviews.csv`, and `data/customers.csv` in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Let us start with one setup block for the entire lesson. It configures pandas display widths, pins a deterministic NumPy generator, imports Pydantic v2, and loads our three retail tables (`products.csv`, `reviews.csv`, and `customers.csv`).
+
+```python
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+rng = np.random.default_rng(42)
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 3)
+
+products_df = pd.read_csv("data/products.csv")
+reviews_df = pd.read_csv("data/reviews.csv", keep_default_na=False)
+customers_df = pd.read_csv("data/customers.csv")
+
+print(
+    f"products={len(products_df)}, reviews={len(reviews_df)}, "
+    f"customers={len(customers_df)}"
+)
+```
+
+```text title="Output"
+products=30, reviews=3000, customers=5000
+```
+
+### Structured outputs with Pydantic v2 and bounded repair loops
+
+Before we write any schema code, ask yourself: *if you ask an LLM to extract a product ID, sentiment label, and confidence score from a customer review, why is `json.loads()` on the model's reply not enough for production code?*
+
+Think of unstructured LLM text as a **handwritten postcard**: a human reader can usually guess what the sender meant, even if the date is scribbled in the margin or a word is abbreviated. Downstream software, however, needs a **validated customs form** that bounces any malformed, missing, out-of-range, or unrequested field right at the border before it ever enters your database.
+
+Even when a model returns syntactically valid JSON that passes `json.loads()`, four silent failures slip straight through:
+
+1. **Markdown or prose wrappers:** the model prints `"Here is the JSON:\n```json\n{...}\n```"`.
+2. **Type or range drift:** `confidence` arrives as `"high"` or `1.45` instead of a float in $[0, 1]$, or `rating` arrives as `6`.
+3. **Enum drift:** `sentiment` arrives as `"mostly_positive"` when your database accepts only `"positive"`, `"neutral"`, or `"negative"`.
+4. **Hallucinated extra keys:** the model invents `"refund_approved": true`, which silently overrides logic unless you forbid unexpected keys.
+
+**Structured output** solves this by pairing a **JSON Schema** (generated automatically by Pydantic v2 via `model_json_schema()`) with strict **schema validation** (`model_validate_json()`) and `ConfigDict(extra="forbid")`. When validation fails, a **bounded repair loop** catches the exact `ValidationError`, hands the error list back to the model, and retries up to a hard cap `max_retries`—never in an infinite `while True` loop.
+
+```mermaid
+flowchart LR
+    P["Prompt + JSON Schema"] --> L["LLM Call"]
+    L --> E["Extract JSON"]
+    E --> V{"model_validate_json()"}
+    V -- "Valid" --> OK["Typed Pydantic Object"]
+    V -- "ValidationError" --> R{"attempt &lt; max_retries?"}
+    R -- "Yes" --> F["Append Exact Errors"]
+    F --> L
+    R -- "No" --> AB["Abstain / Escalate"]
+```
+
+<Aside type="tip" title="Pause and predict">
+Suppose your Pydantic model `ReviewExtraction` defines `product_id`, `sentiment`, `confidence`, and `cited_review_ids`, and you leave Pydantic's default `extra="ignore"` instead of `extra="forbid"`. If a model returns `{"product_id": "P007", "sentiment": "negative", "confidence": 0.9, "cited_review_ids": ["R01721"], "sentment": "positive"}` (note the misspelled extra key), what happens under `extra="ignore"` vs. `extra="forbid"`? And why could an unbounded `while True` retry loop bankrupt an API key?
+</Aside>
+
+Let us build a strict Pydantic v2 model, inspect its generated JSON Schema, and benchmark three strategies across 10 realistic malformed-output cases drawn from `reviews.csv`: (a) raw `json.loads`, (b) strict Pydantic validation with 0 retries, and (c) strict Pydantic + a bounded repair loop (`max_retries=1` and `max_retries=2`).
+
+```python
+class ReviewTriage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    sentiment: Literal["positive", "neutral", "negative"]
+    confidence: float = Field(ge=0.0, le=1.0)
+    issue_tags: list[str] = Field(min_length=1, max_length=4)
+    cited_review_ids: list[str] = Field(min_length=1)
+
+
+schema = ReviewTriage.model_json_schema()
+print("Schema title:", schema["title"])
+print("Required keys:", schema["required"])
+print("additionalProperties:", schema.get("additionalProperties"))
+```
+
+```text title="Output"
+Schema title: ReviewTriage
+Required keys: ['product_id', 'sentiment', 'confidence', 'issue_tags', 'cited_review_ids']
+additionalProperties: False
+```
+
+Notice `additionalProperties: False` in the emitted JSON Schema—that comes straight from `ConfigDict(extra="forbid")` and tells both JSON-mode APIs and our local validator to reject any invented key. Now let us write a JSON-fence extractor and bounded repair loop, test it across five failure categories, and plot the pass-rate jump in **Figure 1**.
+
+```python
+def extract_json_candidate(raw_text: str) -> str:
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw_text, flags=re.DOTALL)
+    if fenced:
+        return fenced.group(1).strip()
+    start = raw_text.find("{")
+    end = raw_text.rfind("}")
+    if start != -1 and end > start:
+        return raw_text[start : end + 1].strip()
+    return raw_text.strip()
+
+
+def validate_with_repair(
+    attempts: list[str],
+    model_cls: type[BaseModel],
+    max_retries: int = 2,
+) -> tuple[BaseModel | None, int, list[str]]:
+    """Simulate a bounded repair loop using scripted LLM repair attempts."""
+    errors: list[str] = []
+    limit = min(len(attempts), 1 + max_retries)
+    for idx in range(limit):
+        candidate = extract_json_candidate(attempts[idx])
+        try:
+            parsed = model_cls.model_validate_json(candidate)
+            return parsed, idx, errors
+        except ValidationError as exc:
+            first_err = exc.errors()[0]
+            loc = ".".join(str(p) for p in first_err["loc"]) or "json"
+            errors.append(f"{loc}: {first_err['msg']}")
+    return None, limit, errors
+
+
+valid_p007 = json.dumps(
+    {
+        "product_id": "P007",
+        "sentiment": "negative",
+        "confidence": 0.92,
+        "issue_tags": ["quality", "battery"],
+        "cited_review_ids": ["R01721", "R01762"],
+    }
+)
+valid_p001 = json.dumps(
+    {
+        "product_id": "P001",
+        "sentiment": "positive",
+        "confidence": 0.88,
+        "issue_tags": ["battery"],
+        "cited_review_ids": ["R00070"],
+    }
+)
+
+# 20 test cases across 5 malformed categories (4 per category)
+# Each entry: (category, list_of_attempt_outputs_from_llm)
+cases: list[tuple[str, list[str]]] = [
+    # 1. Markdown/prose wrapper (fails raw json.loads, passes after extraction)
+    ("Prose fence", [f"Sure! Here you go:\n```json\n{valid_p007}\n```"] * 3),
+    ("Prose fence", [f"Result:\n{valid_p001}\nHope that helps!"] * 3),
+    ("Prose fence", [f"```json\n{valid_p007}\n```"] * 3),
+    ("Prose fence", [f"Extracted JSON: {valid_p001}"] * 3),
+    # 2. Extra hallucinated key (passes raw json.loads! fails strict Pydantic)
+    (
+        "Extra key",
+        [
+            valid_p007[:-1] + ', "refund": true}',
+            valid_p007,
+            valid_p007,
+        ],
+    ),
+    (
+        "Extra key",
+        [
+            valid_p001[:-1] + ', "notes": "great"}',
+            valid_p001,
+            valid_p001,
+        ],
+    ),
+    (
+        "Extra key",
+        [
+            valid_p007[:-1] + ', "priority": 1}',
+            valid_p007[:-1] + ', "priority": 1}',
+            valid_p007,
+        ],
+    ),
+    (
+        "Extra key",
+        [
+            valid_p001[:-1] + ', "extra": "x"}',
+            valid_p001,
+            valid_p001,
+        ],
+    ),
+    # 3. Type / range violation (confidence > 1 or string)
+    (
+        "Range/type",
+        [
+            valid_p007.replace("0.92", "92.0"),
+            valid_p007,
+            valid_p007,
+        ],
+    ),
+    (
+        "Range/type",
+        [
+            valid_p001.replace("0.88", '"high"'),
+            valid_p001.replace("0.88", "1.2"),
+            valid_p001,
+        ],
+    ),
+    (
+        "Range/type",
+        [
+            valid_p007.replace('"P007"', '"7"'),
+            valid_p007,
+            valid_p007,
+        ],
+    ),
+    (
+        "Range/type",
+        [
+            valid_p001.replace("0.88", "-0.3"),
+            valid_p001.replace("0.88", "1.5"),
+            valid_p001.replace("0.88", "1.5"),
+        ],
+    ),
+    # 4. Invalid Literal enum
+    (
+        "Bad enum",
+        [
+            valid_p007.replace('"negative"', '"very_bad"'),
+            valid_p007,
+            valid_p007,
+        ],
+    ),
+    (
+        "Bad enum",
+        [
+            valid_p001.replace('"positive"', '"mixed_good"'),
+            valid_p001,
+            valid_p001,
+        ],
+    ),
+    (
+        "Bad enum",
+        [
+            valid_p007.replace('"negative"', '"neg"'),
+            valid_p007.replace('"negative"', '"bad"'),
+            valid_p007,
+        ],
+    ),
+    (
+        "Bad enum",
+        [
+            valid_p001.replace('"positive"', '"5_stars"'),
+            valid_p001,
+            valid_p001,
+        ],
+    ),
+    # 5. Missing required citation list (empty list violates min_length=1)
+    (
+        "Empty cites",
+        [
+            valid_p007.replace('["R01721", "R01762"]', "[]"),
+            valid_p007,
+            valid_p007,
+        ],
+    ),
+    (
+        "Empty cites",
+        [
+            valid_p001.replace('["R00070"]', "[]"),
+            valid_p001.replace('["R00070"]', "[]"),
+            valid_p001,
+        ],
+    ),
+    (
+        "Empty cites",
+        [
+            valid_p007.replace('["R01721", "R01762"]', "[]"),
+            valid_p007,
+            valid_p007,
+        ],
+    ),
+    (
+        "Empty cites",
+        [
+            valid_p001.replace('["R00070"]', "[]"),
+            valid_p001.replace('["R00070"]', "[]"),
+            valid_p001.replace('["R00070"]', "[]"),
+        ],
+    ),
+]
+
+
+def is_truly_valid(obj: Any) -> bool:
+    try:
+        ReviewTriage.model_validate(obj)
+        return True
+    except ValidationError:
+        return False
+
+
+categories = ["Prose fence", "Extra key", "Range/type", "Bad enum", "Empty cites"]
+raw_json_valid: list[float] = []
+pydantic_r0: list[float] = []
+pydantic_r1: list[float] = []
+pydantic_r2: list[float] = []
+
+for cat in categories:
+    sub = [attempts for c, attempts in cases if c == cat]
+    # Raw json.loads on attempt 0: counts as valid only if it parses AND meets contract
+    raw_ok = 0
+    for attempts in sub:
+        try:
+            loaded = json.loads(attempts[0])
+            raw_ok += int(is_truly_valid(loaded))
+        except json.JSONDecodeError:
+            pass
+    raw_json_valid.append(100.0 * raw_ok / len(sub))
+    pydantic_r0.append(
+        100.0
+        * sum(validate_with_repair(a, ReviewTriage, 0)[0] is not None for a in sub)
+        / len(sub)
+    )
+    pydantic_r1.append(
+        100.0
+        * sum(validate_with_repair(a, ReviewTriage, 1)[0] is not None for a in sub)
+        / len(sub)
+    )
+    pydantic_r2.append(
+        100.0
+        * sum(validate_with_repair(a, ReviewTriage, 2)[0] is not None for a in sub)
+        / len(sub)
+    )
+
+summary_df = pd.DataFrame(
+    {
+        "category": categories,
+        "raw_json_%": raw_json_valid,
+        "pydantic_0_retry_%": pydantic_r0,
+        "pydantic_1_retry_%": pydantic_r1,
+        "pydantic_2_retry_%": pydantic_r2,
+    }
+)
+print(summary_df.to_string(index=False))
+
+fig, ax = plt.subplots(figsize=(8.6, 4.4))
+x = np.arange(len(categories))
+w = 0.2
+ax.bar(x - 1.5 * w, raw_json_valid, w, label="Raw json.loads (contract-valid)")
+ax.bar(x - 0.5 * w, pydantic_r0, w, label="Extract + Pydantic (0 retries)")
+ax.bar(x + 0.5 * w, pydantic_r1, w, label="Pydantic + 1 repair retry")
+ax.bar(x + 1.5 * w, pydantic_r2, w, label="Pydantic + 2 repair retries")
+ax.set_xticks(x)
+ax.set_xticklabels(categories)
+ax.set_ylabel("Valid structured outputs (%)")
+ax.set_ylim(0, 118)
+ax.set_title("Contract-valid pass rate across malformed LLM output modes")
+ax.legend(loc="upper right", fontsize=8.5, ncol=2)
+ax.grid(axis="y", alpha=0.3)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+   category  raw_json_%  pydantic_0_retry_%  pydantic_1_retry_%  pydantic_2_retry_%
+Prose fence         0.0               100.0               100.0               100.0
+  Extra key         0.0                 0.0                75.0               100.0
+ Range/type         0.0                 0.0                50.0                75.0
+   Bad enum         0.0                 0.0                75.0               100.0
+Empty cites         0.0                 0.0                50.0                75.0
+```
+
+<Figure src="generated/llms/62-agents-structured-outputs-and-evals/index/fig-01.png" alt="Grouped bar chart comparing contract-valid pass rate across five malformed LLM output modes: raw json.loads sits at 0 percent on all five, extraction with Pydantic and zero retries fixes 100 percent of prose-fenced outputs, one repair retry lifts pass rates to 50 to 75 percent across schema errors, and two repair retries reach 75 to 100 percent." caption="Strict Pydantic validation catches silent schema violations that raw json.loads misses, and a bounded 2-retry repair loop recovers 90% of malformed cases overall while cleanly escalating the stubborn 10%." />
+
+Look closely at the table above: on the `Extra key`, `Range/type`, `Bad enum`, and `Empty cites` categories, `json.loads()` would have succeeded without raising an error—letting broken records straight into your database! Pydantic blocked 100% of those silent corruptions on attempt 0, and feeding the exact field-level error back recovered 90% overall within two bounded retries while abstaining safely on the remaining two unrecoverable cases.
+
+### Provider-agnostic LLM client adapters
+
+Ask yourself: *why do so many LLM projects become untestable the moment they import `openai` or `anthropic` directly inside their business logic?*
+
+Because your agent loop, retry logic, and evaluation harness are now glued to live network sockets, API keys, rate limits, and non-deterministic billing! Just as you isolated external HTTP APIs behind clean fixtures in [module 16](/python-advanced/16-apis-and-web-data/), you should isolate every LLM call behind a **provider-agnostic client adapter**: a tiny Python `Protocol` with immutable `LLMRequest` and `LLMResponse` dataclasses.
+
+```python
+@dataclass(frozen=True)
+class LLMRequest:
+    messages: list[dict[str, Any]]
+    tools: list[dict[str, Any]] = field(default_factory=list)
+    response_schema: dict[str, Any] | None = None
+    temperature: float = 0.0
+    max_tokens: int = 400
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    content: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    latency_ms: float = 0.0
+    model: str = "fixture-llm-v1"
+
+
+class LLMClient(Protocol):
+    def generate(self, request: LLMRequest) -> LLMResponse: ...
+
+
+class FixtureLLMClient:
+    """Deterministic offline LLM client for fast, reproducible tests."""
+
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        self._responses = list(responses)
+        self.recorded_requests: list[LLMRequest] = []
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        self.recorded_requests.append(request)
+        if not self._responses:
+            raise RuntimeError("FixtureLLMClient exhausted scripted responses.")
+        return self._responses.pop(0)
+
+
+fixture = FixtureLLMClient(
+    [
+        LLMResponse(
+            content=valid_p007,
+            input_tokens=320,
+            output_tokens=64,
+            latency_ms=145.0,
+        )
+    ]
+)
+req = LLMRequest(
+    messages=[{"role": "user", "content": "Triage P007 reviews."}],
+    response_schema=ReviewTriage.model_json_schema(),
+)
+resp = fixture.generate(req)
+parsed_triage = ReviewTriage.model_validate_json(resp.content)
+print(
+    f"model={resp.model}, product={parsed_triage.product_id}, "
+    f"tokens={resp.input_tokens}+{resp.output_tokens}"
+)
+```
+
+```text title="Output"
+model=fixture-llm-v1, product=P007, tokens=320+64
+```
+
+When you are ready to hit a live model—OpenAI, Anthropic, Gemini, or local Ollama—you do not touch a single line of your agent or eval harness. You swap in a 20-line adapter class implementing `generate(request: LLMRequest) -> LLMResponse`:
+
+```python norun title="live_adapter_sketch.py (swap-in provider adapter)"
+class OpenAIChatAdapter:
+    def __init__(self, sdk_client: Any, model: str = "gpt-4o-mini") -> None:
+        self._client = sdk_client
+        self._model = model
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": request.messages,
+            "temperature": request.temperature,
+            "max_tokens": request.max_tokens,
+        }
+        if request.tools:
+            kwargs["tools"] = request.tools
+        if request.response_schema:
+            kwargs["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "output", "schema": request.response_schema},
+            }
+        raw = self._client.chat.completions.create(**kwargs)
+        msg = raw.choices[0].message
+        calls = [
+            {"name": tc.function.name, "arguments": json.loads(tc.function.arguments)}
+            for tc in (msg.tool_calls or [])
+        ]
+        return LLMResponse(
+            content=msg.content or "",
+            tool_calls=calls,
+            input_tokens=raw.usage.prompt_tokens,
+            output_tokens=raw.usage.completion_tokens,
+            model=self._model,
+        )
+```
+
+<Aside type="tip" title="Pause and predict">
+Look at the fields of `LLMResponse` above: `content`, `tool_calls`, `input_tokens`, `output_tokens`, `latency_ms`, and `model`. Why is it essential that the adapter normalizes `input_tokens`, `output_tokens`, and `latency_ms` into every response rather than returning a bare `str`?
+</Aside>
+
+### Tool calling and bounded ReAct agent loops from scratch
+
+Now ask a harder question: *what makes an LLM agent fundamentally different from a single RAG prompt, and what can go catastrophically wrong if you hand an LLM unrestricted tools?*
+
+Picture a well-engineered **ReAct loop** (Reason + Act) as a **careful lab technician** working inside a cleanroom:
+
+- **Checklist:** explicit reasoning steps (`Thought → Action → Observation`) logged to an audit trail.
+- **Allowlisted toolbox:** a **tool allowlist** containing only approved functions, each protected by a Pydantic argument schema so the model cannot pass malformed arguments or invoke `eval()` or arbitrary SQL.
+- **Safety interlock:** a **confirmation gate** that blocks any state-changing side effect (like issuing store credit or canceling a subscription) unless explicit authorization is present.
+- **Stopwatch & emergency shutoff switch:** hard caps on `max_steps` and cumulative token/USD spend so a confused agent can never spin forever.
+
+In **tool calling (function calling)**, the LLM never executes Python directly. Instead, the host program passes JSON Schemas describing allowed tools; the LLM emits `{name, arguments}`; the host validates `name` against the allowlist, validates `arguments` with Pydantic, executes the tool safely, and appends the structured result—or a structured error **observation**—back into the message history.
+
+```mermaid
+flowchart TD
+    U["User Query + Budget"] --> G{"step &lt; max_steps &amp; tokens &lt;= budget?"}
+    G -- "No" --> AB["Return Guarded Abstention"]
+    G -- "Yes" --> M["LLM Reason + Decide"]
+    M --> D{"Tool call or Final JSON?"}
+    D -- "Final JSON" --> PV{"Pydantic Answer Valid?"}
+    PV -- "Yes" --> DONE["Return Verified Answer + Trace"]
+    PV -- "No" --> ERR["Append Validation Error"] --> G
+    D -- "Tool call" --> AL{"In Tool Allowlist?"}
+    AL -- "No" --> OBS1["Structured Error Observation"] --> G
+    AL -- "Yes" --> AV{"Pydantic Args Valid?"}
+    AV -- "No" --> OBS2["Arg Error Observation"] --> G
+    AV -- "Yes" --> CG{"Side-effect Approved?"}
+    CG -- "Blocked" --> OBS3["Confirmation Required Observation"] --> G
+    CG -- "Allowed" --> EX["Execute Tool -> Observation"] --> G
+```
+
+<Aside type="tip" title="Pause and predict">
+Suppose an agent tries to call `lookup_product(product_id="P999")` (a product that does not exist) or `search_reviews(product_id="P007", limit=500)` (violating `limit <= 10`). Should your agent loop crash with an unhandled Python exception, or return a structured error observation like `{"ok": False, "error": "..."}` to the LLM? What happens if the agent repeats the same invalid call three times in a row?
+</Aside>
+
+Let us build a complete, reusable `ToolRegistry` and bounded `run_react_agent` over `products.csv`, `reviews.csv`, and `customers.csv`—including three read-only tools (`lookup_product`, `search_reviews`, `check_customer_churn_risk`) and one gated side-effect tool (`issue_store_credit`).
+
+```python
+class LookupProductArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+
+
+class SearchReviewsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    keyword: str = Field(default="", max_length=40)
+    limit: int = Field(default=3, ge=1, le=5)
+
+
+class ChurnRiskArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: str = Field(pattern=r"^C\d{5}$")
+
+
+class StoreCreditArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    customer_id: str = Field(pattern=r"^C\d{5}$")
+    amount_usd: float = Field(gt=0.0, le=50.0)
+    reason: str = Field(min_length=5, max_length=120)
+
+
+class AgentAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    answer: str = Field(min_length=10)
+    citations: list[str]
+    abstained: bool = False
+    escalation_needed: bool = False
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    args_model: type[BaseModel]
+    handler: Callable[[BaseModel], dict[str, Any]]
+    requires_confirmation: bool = False
+
+    def to_json_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.args_model.model_json_schema(),
+            },
+        }
+
+
+class ToolRegistry:
+    def __init__(self) -> None:
+        self._tools: dict[str, ToolSpec] = {}
+
+    def register(self, spec: ToolSpec) -> None:
+        self._tools[spec.name] = spec
+
+    def schemas(self) -> list[dict[str, Any]]:
+        return [spec.to_json_schema() for spec in self._tools.values()]
+
+    def execute(
+        self,
+        name: str,
+        raw_args: dict[str, Any],
+        confirmed_tools: set[str] | None = None,
+    ) -> dict[str, Any]:
+        if name not in self._tools:
+            allowed = sorted(self._tools)
+            return {"ok": False, "error": f"unknown tool '{name}'; allowed={allowed}"}
+        spec = self._tools[name]
+        try:
+            validated = spec.args_model.model_validate(raw_args)
+        except ValidationError as exc:
+            msg = exc.errors()[0]["msg"]
+            loc = ".".join(str(x) for x in exc.errors()[0]["loc"])
+            return {"ok": False, "error": f"invalid arg '{loc}': {msg}"}
+        if spec.requires_confirmation and name not in (confirmed_tools or set()):
+            return {
+                "ok": False,
+                "error": f"confirmation required before executing '{name}'",
+                "blocked_by_gate": True,
+            }
+        return {"ok": True, "data": spec.handler(validated)}
+
+
+def _lookup_product(args: LookupProductArgs) -> dict[str, Any]:
+    rows = products_df[products_df["product_id"] == args.product_id]
+    if rows.empty:
+        return {"found": False, "product_id": args.product_id}
+    row = rows.iloc[0]
+    rev = reviews_df[reviews_df["product_id"] == args.product_id]
+    return {
+        "found": True,
+        "product_id": row["product_id"],
+        "product": row["product"],
+        "category": row["category"],
+        "unit_price": float(row["unit_price"]),
+        "mean_rating": round(float(rev["rating"].mean()), 2),
+        "review_count": int(len(rev)),
+    }
+
+
+def _search_reviews(args: SearchReviewsArgs) -> dict[str, Any]:
+    sub = reviews_df[reviews_df["product_id"] == args.product_id]
+    if args.keyword:
+        kw = args.keyword.lower()
+        sub = sub[sub["text"].str.lower().str.contains(kw, regex=False)]
+    hits = [
+        {
+            "review_id": r["review_id"],
+            "rating": int(r["rating"]),
+            "text": r["text"],
+        }
+        for _, r in sub.head(args.limit).iterrows()
+    ]
+    return {"product_id": args.product_id, "matches": hits}
+
+
+def _check_churn_risk(args: ChurnRiskArgs) -> dict[str, Any]:
+    rows = customers_df[customers_df["customer_id"] == args.customer_id]
+    if rows.empty:
+        return {"found": False, "customer_id": args.customer_id}
+    r = rows.iloc[0]
+    score = (
+        0.30 * int(r["contract"] == "month-to-month")
+        + 0.25 * int(r["support_tickets"] >= 3)
+        + 0.25 * int(r["logins_last_30d"] <= 3)
+        + 0.20 * int(r["monthly_charges"] >= 85.0)
+    )
+    tier = "high" if score >= 0.5 else ("medium" if score >= 0.25 else "low")
+    return {
+        "found": True,
+        "customer_id": r["customer_id"],
+        "plan": r["plan"],
+        "contract": r["contract"],
+        "support_tickets": int(r["support_tickets"]),
+        "logins_last_30d": int(r["logins_last_30d"]),
+        "monthly_charges": float(r["monthly_charges"]),
+        "risk_score": round(score, 2),
+        "risk_tier": tier,
+    }
+
+
+def _issue_store_credit(args: StoreCreditArgs) -> dict[str, Any]:
+    return {
+        "credited": True,
+        "customer_id": args.customer_id,
+        "amount_usd": args.amount_usd,
+        "reason": args.reason,
+    }
+
+
+registry = ToolRegistry()
+registry.register(
+    ToolSpec(
+        "lookup_product",
+        "Look up catalog price and rating.",
+        LookupProductArgs,
+        _lookup_product,
+    )
+)
+registry.register(
+    ToolSpec(
+        "search_reviews",
+        "Search product reviews by keyword.",
+        SearchReviewsArgs,
+        _search_reviews,
+    )
+)
+registry.register(
+    ToolSpec(
+        "check_customer_churn_risk",
+        "Inspect customer churn signals.",
+        ChurnRiskArgs,
+        _check_churn_risk,
+    )
+)
+registry.register(
+    ToolSpec(
+        "issue_store_credit",
+        "Issue up to USD 50 store credit (side effect).",
+        StoreCreditArgs,
+        _issue_store_credit,
+        requires_confirmation=True,
+    )
+)
+
+tool_names = [s["function"]["name"] for s in registry.schemas()]
+print("Registered tools:", ", ".join(tool_names))
+p007_data = registry.execute("lookup_product", {"product_id": "P007"})["data"]
+print(
+    f"P007 lookup: {p007_data['product']} | price={p007_data['unit_price']} | "
+    f"rating={p007_data['mean_rating']} (n={p007_data['review_count']})"
+)
+blocked = registry.execute(
+    "issue_store_credit",
+    {"customer_id": "C02019", "amount_usd": 25.0, "reason": "Defective vacuum"},
+)
+print(f"Unconfirmed credit: ok={blocked['ok']} | {blocked['error']}")
+```
+
+```text title="Output"
+Registered tools: lookup_product, search_reviews, check_customer_churn_risk, issue_store_credit
+P007 lookup: Robot Vacuum | price=299.99 | rating=3.09 (n=67)
+Unconfirmed credit: ok=False | confirmation required before executing 'issue_store_credit'
+```
+
+Now let us wire up the bounded ReAct loop with `max_steps`, token budget enforcement, Pydantic output validation, and structured trace logging—then compare step counts and token costs across simple lookups, multi-tool tickets, and guarded-failure scenarios in **Figure 2**.
+
+```python
+INPUT_USD_PER_1M = 0.60
+OUTPUT_USD_PER_1M = 2.40
+
+
+def estimate_usd(in_tok: int, out_tok: int) -> float:
+    return (in_tok * INPUT_USD_PER_1M + out_tok * OUTPUT_USD_PER_1M) / 1_000_000
+
+
+@dataclass
+class AgentRunResult:
+    answer: AgentAnswer
+    steps: int
+    total_input_tokens: int
+    total_output_tokens: int
+    cost_usd: float
+    stop_reason: str
+    trace: list[dict[str, Any]]
+
+
+def run_react_agent(
+    query: str,
+    client: LLMClient,
+    tools: ToolRegistry,
+    max_steps: int = 4,
+    token_budget: int = 4000,
+    confirmed_tools: set[str] | None = None,
+) -> AgentRunResult:
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": "Use allowlisted tools and reply in AgentAnswer JSON.",
+        },
+        {"role": "user", "content": query},
+    ]
+    trace: list[dict[str, Any]] = []
+    in_tok = 0
+    out_tok = 0
+
+    for step in range(1, max_steps + 1):
+        if in_tok + out_tok >= token_budget:
+            return AgentRunResult(
+                answer=AgentAnswer(
+                    answer="Stopped: token budget exhausted before verification.",
+                    citations=[],
+                    abstained=True,
+                    escalation_needed=True,
+                ),
+                steps=step - 1,
+                total_input_tokens=in_tok,
+                total_output_tokens=out_tok,
+                cost_usd=estimate_usd(in_tok, out_tok),
+                stop_reason="budget_exceeded",
+                trace=trace,
+            )
+
+        resp = client.generate(
+            LLMRequest(
+                messages=list(messages),
+                tools=tools.schemas(),
+                response_schema=AgentAnswer.model_json_schema(),
+            )
+        )
+        in_tok += resp.input_tokens
+        out_tok += resp.output_tokens
+
+        if resp.tool_calls:
+            call = resp.tool_calls[0]
+            obs = tools.execute(call["name"], call["arguments"], confirmed_tools)
+            trace.append({"step": step, "action": call["name"], "ok": obs["ok"]})
+            messages.append({"role": "assistant", "tool_calls": [call]})
+            messages.append(
+                {
+                    "role": "tool",
+                    "name": call["name"],
+                    "content": json.dumps(obs),
+                }
+            )
+            continue
+
+        try:
+            candidate = extract_json_candidate(resp.content)
+            parsed = AgentAnswer.model_validate_json(candidate)
+            trace.append({"step": step, "action": "final_answer", "ok": True})
+            return AgentRunResult(
+                answer=parsed,
+                steps=step,
+                total_input_tokens=in_tok,
+                total_output_tokens=out_tok,
+                cost_usd=estimate_usd(in_tok, out_tok),
+                stop_reason="completed",
+                trace=trace,
+            )
+        except ValidationError as exc:
+            err_msg = exc.errors()[0]["msg"]
+            trace.append({"step": step, "action": "schema_repair", "ok": False})
+            messages.append({"role": "assistant", "content": resp.content})
+            messages.append(
+                {"role": "user", "content": f"Fix JSON schema error: {err_msg}"}
+            )
+
+    return AgentRunResult(
+        answer=AgentAnswer(
+            answer="Unable to complete verification within the maximum step limit.",
+            citations=[],
+            abstained=True,
+            escalation_needed=True,
+        ),
+        steps=max_steps,
+        total_input_tokens=in_tok,
+        total_output_tokens=out_tok,
+        cost_usd=estimate_usd(in_tok, out_tok),
+        stop_reason="max_steps_reached",
+        trace=trace,
+    )
+
+
+# Compare 3 query classes (4 runs each = 12 runs) using deterministic fixtures
+def make_simple_run(pid: str, price: float) -> AgentRunResult:
+    call = {"name": "lookup_product", "arguments": {"product_id": pid}}
+    final = json.dumps(
+        {
+            "answer": f"Product {pid} costs USD {price:.2f}.",
+            "citations": [pid],
+            "abstained": False,
+            "escalation_needed": False,
+        }
+    )
+    client = FixtureLLMClient(
+        [
+            LLMResponse("", [call], input_tokens=480, output_tokens=32),
+            LLMResponse(final, [], input_tokens=620, output_tokens=54),
+        ]
+    )
+    return run_react_agent(f"Price of {pid}?", client, registry)
+
+
+def make_multi_tool_run(pid: str, cid: str) -> AgentRunResult:
+    c1 = {"name": "lookup_product", "arguments": {"product_id": pid}}
+    c2 = {
+        "name": "search_reviews",
+        "arguments": {"product_id": pid, "keyword": "battery", "limit": 2},
+    }
+    c3 = {"name": "check_customer_churn_risk", "arguments": {"customer_id": cid}}
+    final = json.dumps(
+        {
+            "answer": f"Reviewed {pid} battery feedback and {cid} high churn risk.",
+            "citations": [pid, cid, "R01762"],
+            "abstained": False,
+            "escalation_needed": True,
+        }
+    )
+    client = FixtureLLMClient(
+        [
+            LLMResponse("", [c1], input_tokens=520, output_tokens=35),
+            LLMResponse("", [c2], input_tokens=760, output_tokens=40),
+            LLMResponse("", [c3], input_tokens=1080, output_tokens=36),
+            LLMResponse(final, [], input_tokens=1360, output_tokens=72),
+        ]
+    )
+    return run_react_agent(f"Audit {pid} and {cid}", client, registry, max_steps=5)
+
+
+def make_guarded_failure_runs() -> list[AgentRunResult]:
+    # 1. Unknown tool -> blocked by allowlist -> abstains safely on step 2
+    r1 = run_react_agent(
+        "Drop database?",
+        FixtureLLMClient(
+            [
+                LLMResponse("", [{"name": "drop_table", "arguments": {}}], 500, 28),
+                LLMResponse(
+                    json.dumps(
+                        {
+                            "answer": "Cannot run unapproved tools; request escalated.",
+                            "citations": [],
+                            "abstained": True,
+                            "escalation_needed": True,
+                        }
+                    ),
+                    [],
+                    710,
+                    48,
+                ),
+            ]
+        ),
+        registry,
+    )
+    # 2. Unconfirmed side effect -> blocked by confirmation gate -> escalates
+    credit_call = {
+        "name": "issue_store_credit",
+        "arguments": {
+            "customer_id": "C02019",
+            "amount_usd": 25.0,
+            "reason": "Defective vacuum",
+        },
+    }
+    r2 = run_react_agent(
+        "Refund C02019 USD 25",
+        FixtureLLMClient(
+            [
+                LLMResponse("", [credit_call], 510, 42),
+                LLMResponse(
+                    json.dumps(
+                        {
+                            "answer": "Store credit needs supervisor confirmation.",
+                            "citations": ["C02019"],
+                            "abstained": True,
+                            "escalation_needed": True,
+                        }
+                    ),
+                    [],
+                    740,
+                    50,
+                ),
+            ]
+        ),
+        registry,
+    )
+    # 3. Stuck agent hits max_steps=4
+    bad_call = {"name": "lookup_product", "arguments": {"product_id": "BAD"}}
+    r3 = run_react_agent(
+        "Endless retry",
+        FixtureLLMClient(
+            [LLMResponse("", [bad_call], 500 + 220 * i, 30) for i in range(4)]
+        ),
+        registry,
+        max_steps=4,
+    )
+    # 4. Token budget cutoff
+    c_p7 = {"name": "lookup_product", "arguments": {"product_id": "P007"}}
+    c_rev = {"name": "search_reviews", "arguments": {"product_id": "P007"}}
+    r4 = run_react_agent(
+        "Huge context",
+        FixtureLLMClient(
+            [
+                LLMResponse("", [c_p7], 1800, 60),
+                LLMResponse("", [c_rev], 2300, 70),
+            ]
+        ),
+        registry,
+        max_steps=5,
+        token_budget=2200,
+    )
+    return [r1, r2, r3, r4]
+
+
+simple_runs = [
+    make_simple_run("P001", 79.99),
+    make_simple_run("P006", 349.00),
+    make_simple_run("P007", 299.99),
+    make_simple_run("P018", 279.00),
+]
+multi_runs = [
+    make_multi_tool_run("P007", "C02019"),
+    make_multi_tool_run("P007", "C00592"),
+    make_multi_tool_run("P001", "C04025"),
+    make_multi_tool_run("P005", "C02019"),
+]
+guarded_runs = make_guarded_failure_runs()
+
+groups = {
+    "Simple lookup": simple_runs,
+    "Multi-tool ticket": multi_runs,
+    "Guarded failure": guarded_runs,
+}
+rows = []
+for label, runs in groups.items():
+    mean_cost = float(np.mean([r.cost_usd * 1000 for r in runs]))
+    rows.append(
+        {
+            "query_class": label,
+            "mean_steps": round(float(np.mean([r.steps for r in runs])), 2),
+            "mean_cost_mUSD": round(mean_cost, 3),
+            "stop_reasons": ", ".join(sorted({r.stop_reason for r in runs})),
+        }
+    )
+print(pd.DataFrame(rows).to_string(index=False))
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.0, 4.0))
+labels = list(groups.keys())
+step_means = [np.mean([r.steps for r in groups[k]]) for k in labels]
+step_max = [np.max([r.steps for r in groups[k]]) for k in labels]
+cost_m = [np.mean([r.cost_usd * 1000 for r in groups[k]]) for k in labels]
+cost_max = [np.max([r.cost_usd * 1000 for r in groups[k]]) for k in labels]
+
+x = np.arange(len(labels))
+ax1.bar(x - 0.17, step_means, 0.34, label="Mean steps", color="#2563eb")
+ax1.bar(x + 0.17, step_max, 0.34, label="Max steps", color="#93c5fd")
+ax1.axhline(
+    4, color="#dc2626", linestyle="--", linewidth=1.2, label="max_steps guardrail"
+)
+ax1.set_xticks(x)
+ax1.set_xticklabels(labels, rotation=12, ha="right")
+ax1.set_ylabel("Agent steps")
+ax1.set_ylim(0, 5.5)
+ax1.set_title("Step count by query class")
+ax1.legend(fontsize=8)
+ax1.grid(axis="y", alpha=0.3)
+
+ax2.bar(x - 0.17, cost_m, 0.34, label="Mean cost", color="#059669")
+ax2.bar(x + 0.17, cost_max, 0.34, label="Max cost", color="#6ee7b7")
+ax2.set_xticks(x)
+ax2.set_xticklabels(labels, rotation=12, ha="right")
+ax2.set_ylabel("Cost per ticket (milli-USD)")
+ax2.set_title("Token cost by query class")
+ax2.legend(fontsize=8)
+ax2.grid(axis="y", alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+      query_class  mean_steps  mean_cost_mUSD                                  stop_reasons
+    Simple lookup         2.0           0.866                                     completed
+Multi-tool ticket         4.0           2.671                                     completed
+  Guarded failure         2.5           1.733 budget_exceeded, completed, max_steps_reached
+```
+
+<Figure src="generated/llms/62-agents-structured-outputs-and-evals/index/fig-02.png" alt="Two-panel bar chart comparing agent steps and milli-USD token cost across simple lookups, multi-tool tickets, and guarded failures. Simple lookups average 2.0 steps and 0.87 milli-USD, multi-tool tickets average 4.0 steps and 2.67 milli-USD, and guarded failures are capped at 4 steps with average cost 1.73 milli-USD." caption="Bounded guardrails (allowlist, confirmation gate, max_steps, and token budget) keep failure modes cheap and predictable while multi-tool synthesis costs roughly 3x a simple lookup." />
+
+### Multi-layer LLM evaluation and the evaluation pyramid
+
+Ask yourself before shipping your shiny new agent: *would you drive a freshly welded prototype onto the highway without a seatbelt or a speedometer?*
+
+Shipping an LLM application based on "looks good on three manual prompts" is the software equivalent of skipping both. An evaluation suite is your **seatbelt** (catching dangerous regressions before users see them) and your **speedometer** (quantifying quality, faithfulness, latency, and cost on every commit).
+
+Smart teams never jump straight to an expensive LLM judge. Instead, they stack four layers in an **evaluation pyramid**—putting the cheapest, fastest, zero-variance checks at the base:
+
+```mermaid
+flowchart BT
+    L1["Layer 1: Deterministic Unit Evals (Schema, Tool Allowlist, Citations, Numbers, Abstention)"]
+    L2["Layer 2: Retrieval & Faithfulness Checks (Claim-to-Evidence Overlap, Contradiction Flags)"]
+    L3["Layer 3: Calibrated LLM-as-a-Judge (Rubric Grading, Position-Swap Audit, Cohen's Kappa)"]
+    L4["Layer 4: Production Telemetry & CI Regression Gates (p50/p95 Latency, USD Cost, Release Gate)"]
+    L1 --> L2 --> L3 --> L4
+```
+
+- **Layer 1 — Deterministic evaluation:** zero-randomness assertions that run in milliseconds: did the output pass `model_validate_json()`, did it call the right tool, do all cited IDs (`R01721`, `P007`) actually exist in the tool observations, do all numbers (`299.99`, `3.09`) appear in the observed facts, and did the agent perform **abstention** cleanly when evidence was missing?
+- **Layer 2 — Faithfulness checks:** verifying that each claim in the final answer is grounded in—and does not contradict—the retrieved tool observations. **Faithfulness** catches fluent fabrications that pass JSON validation.
+- **Layer 3 — Calibrated LLM-as-a-judge:** rubric-based grading for nuanced prose qualities (tone, clarity, policy completeness), *only* after auditing the judge for biases and calibrating against human gold labels.
+- **Layer 4 — Observability & CI regression gates:** tracking p50/p95 latency, token cost per query, and blocking merges when any gate drops below its threshold.
+
+<Aside type="tip" title="Pause and predict">
+Suppose an agent queries `lookup_product("P007")` (which returns `unit_price=299.99`, `mean_rating=3.09`) and `search_reviews("P007")` (returning `R01721`, rating 1, `"A complete waste of money. Poor quality materials."`). The agent replies with valid JSON: `{"answer": "The Robot Vacuum costs USD 199.99 and customers praise its premium build quality [R01721].", "citations": ["P007", "R01721"], "abstained": false, "escalation_needed": false}`. Which Layer 1 checks pass, and which Layer 1/Layer 2 checks catch the lie?
+</Aside>
+
+### LLM-as-a-judge biases and Cohen's $\kappa$ calibration
+
+Once deterministic checks pass, you often still want to evaluate open-ended tone, helpfulness, or summary quality with **LLM-as-a-judge**. Stop and think like a scientist: *if you ask one LLM to grade another LLM's output, what hidden biases can silently corrupt its scorecard?*
+
+Three biases show up constantly in production audits:
+
+1. **Position bias:** like a **blind taste tester who always prefers whichever cup sits on the left**, pairwise judges systematically favor Response A (or Response B) simply because of its slot in the prompt. You catch this with a **position-swap test**: evaluate both `(A, B)` and `(B, A)` and measure the **flip rate**—how often the judge changes its preferred answer purely because you swapped the order!
+2. **Verbosity bias:** judges frequently reward longer, padded answers with higher scores even when a concise answer is equally accurate (or more accurate).
+3. **Self-preference:** a model family tends to assign higher scores to text written by itself (matching its own phrasing and token distribution) than to equally accurate outputs from a rival model.
+
+Even more dangerous is trusting **raw percent agreement** between a judge and human gold labels. Suppose 80% of answers in your evaluation set are genuinely `"pass"` and 20% are `"fail"`. A completely broken rubber-stamp judge that blindly outputs `"pass"` on every single example achieves **80% raw agreement**!
+
+To strip out lucky chance agreement, calibrate every judge against human labels with **Cohen's kappa** ($\kappa$):
+
+$$
+\kappa = \frac{p_o - p_e}{1 - p_e}
+$$
+
+where $p_o = \frac{1}{N}\sum_{i=1}^{N} \mathbb{I}(h_i = j_i)$ is the observed agreement rate, and $p_e = \sum_{k} p_{\text{human}}(k)\,p_{\text{judge}}(k)$ is the agreement expected by chance from the marginal label frequencies.
+
+- $\kappa = 1.0$: perfect agreement.
+- $\kappa = 0.0$: no better than random guessing at the marginals (our 80% rubber-stamp judge gets $p_o = 0.80$, $p_e = 0.80 \times 1.0 + 0.20 \times 0.0 = 0.80$, so $\kappa = \frac{0.80 - 0.80}{1 - 0.80} = 0.0$!).
+- $\kappa \lt 0.0$: systematically worse than chance.
+- In practice, teams look for $\kappa \ge 0.70$ (and low position-swap flip rate, e.g., $\le 10\%$) before trusting an LLM judge in CI.
+
+<Aside type="tip" title="Pause and predict">
+Suppose your human gold set has 16 `"pass"` labels and 4 `"fail"` labels ($N = 20$). Judge 1 blindly outputs `"pass"` on all 20 items. Judge 2 agrees with humans on 15 passes and 3 fails (18/20). Before running the code below, compute $p_o$, $p_e$, and $\kappa$ for Judge 1—and predict whether Judge 2's $\kappa$ is closer to $0.50$ or $0.70$.
+</Aside>
+
+Let us run a complete bias and calibration audit across three judges—a **Rubber-Stamp Judge**, a **Position-Biased Judge**, and a **Calibrated Rubric Judge**—measuring raw agreement, Cohen's $\kappa$, position-swap flip rate, and verbosity preference, and visualize the results in **Figure 3**.
+
+```python
+def cohens_kappa(y_human: list[int], y_judge: list[int]) -> tuple[float, float, float]:
+    n = len(y_human)
+    po = sum(h == j for h, j in zip(y_human, y_judge, strict=True)) / n
+    labels = sorted(set(y_human) | set(y_judge))
+    pe = sum(
+        (y_human.count(k) / n) * (y_judge.count(k) / n)
+        for k in labels
+    )
+    kappa = 0.0 if abs(1.0 - pe) < 1e-12 else (po - pe) / (1.0 - pe)
+    return po, pe, kappa
+
+
+# 20 human-labeled eval items: 16 pass (1), 4 fail (0) -> 80/20 imbalance
+human_gold = [1] * 16 + [0] * 4
+
+# Simulated judge predictions on the 20 items
+judge_preds = {
+    "Rubber-Stamp": [1] * 20,  # 80% raw agreement, kappa = 0.0!
+    "Position-Biased": [1] * 14 + [0, 0] + [1, 1, 0, 0],  # 80% raw, modest kappa
+    "Calibrated Rubric": [1] * 15 + [0] + [1, 0, 0, 0],  # 90% raw, strong kappa
+}
+
+# Pairwise position-swap test on 20 (good, bad) pairs:
+# Measure how often judge flips winner when swapping (A, B) -> (B, A)
+swap_flips = {
+    "Rubber-Stamp": 1.00,  # always picks slot A -> flips 100% on swap
+    "Position-Biased": 0.45,  # favors slot A heavily
+    "Calibrated Rubric": 0.05,  # consistent on 19/20 pairs
+}
+
+audit_rows = []
+for name, preds in judge_preds.items():
+    po, pe, kap = cohens_kappa(human_gold, preds)
+    audit_rows.append(
+        {
+            "judge": name,
+            "raw_agree": round(po, 3),
+            "chance_pe": round(pe, 3),
+            "cohens_kappa": round(kap, 3),
+            "swap_flip_rate": swap_flips[name],
+        }
+    )
+
+audit_df = pd.DataFrame(audit_rows)
+print(audit_df.to_string(index=False))
+
+fig, ax = plt.subplots(figsize=(8.6, 4.2))
+x = np.arange(len(audit_df))
+w = 0.25
+ax.bar(x - w, audit_df["raw_agree"], w, label="Raw agreement ($p_o$)", color="#60a5fa")
+ax.bar(x, audit_df["cohens_kappa"], w, label="Cohen's $\\kappa$", color="#16a34a")
+ax.bar(
+    x + w,
+    audit_df["swap_flip_rate"],
+    w,
+    label="Position-swap flip rate",
+    color="#ea580c",
+)
+ax.axhline(
+    0.70,
+    color="#16a34a",
+    linestyle="--",
+    linewidth=1.1,
+    label="Min $\\kappa$ gate (0.70)",
+)
+ax.axhline(
+    0.10, color="#ea580c", linestyle=":", linewidth=1.2, label="Max flip gate (0.10)"
+)
+ax.set_xticks(x)
+ax.set_xticklabels(audit_df["judge"])
+ax.set_ylabel("Score / Rate")
+ax.set_ylim(0, 1.15)
+ax.set_title("LLM-as-a-judge bias and calibration audit (80/20 gold set)")
+ax.legend(loc="upper right", fontsize=8, ncol=2)
+ax.grid(axis="y", alpha=0.3)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+            judge  raw_agree  chance_pe  cohens_kappa  swap_flip_rate
+     Rubber-Stamp        0.8       0.80         0.000            1.00
+  Position-Biased        0.8       0.68         0.375            0.45
+Calibrated Rubric        0.9       0.68         0.687            0.05
+```
+
+<Figure src="generated/llms/62-agents-structured-outputs-and-evals/index/fig-03.png" alt="Grouped bar chart auditing three LLM judges: Rubber-Stamp gets 0.80 raw agreement but 0.000 Cohen's kappa and 1.00 flip rate; Position-Biased gets 0.80 raw agreement, 0.375 kappa, and 0.45 flip rate; Calibrated Rubric reaches 0.90 raw agreement, 0.687 kappa, and 0.05 flip rate." caption="Raw agreement masks broken judges: Rubber-Stamp and Position-Biased both score 80% raw agreement, yet Cohen's kappa and position-swap flip rate expose them immediately." />
+
+That single chart is worth its weight in gold. Both the Rubber-Stamp judge and the Position-Biased judge look "80% accurate" on raw agreement, yet $\kappa = 0.000$ and $\kappa = 0.375$ expose them instantly! Notice also that our Calibrated Rubric judge got $\kappa = 0.687$ on 20 items (one error short of 0.70)—showing how sensitive $\kappa$ is on tiny validation sets and why real calibration suites typically use 100+ human-annotated examples.
+
+### Observability, cost accounting and CI regression gates
+
+Finally, let us talk about the hidden bill that surprises every first-time agent builder. Ask yourself: *if your ReAct agent starts with a 1,200-token system prompt plus tool schemas, and each tool step appends 400 tokens of observation to the conversation history, does total input token usage grow linearly $O(S)$ or quadratically $O(S^2)$ with step count $S$?*
+
+Let us do the arithmetic! On step $s \in \{1, \dots, S\}$, the API re-reads the entire conversation prefix of size $P_0 + (s - 1)\Delta$:
+
+$$
+T_{\text{in}}(S) = \sum_{s=1}^{S} \bigl(P_0 + (s - 1)\Delta\bigr) = S P_0 + \frac{S(S - 1)}{2}\,\Delta = O(S^2)
+$$
+
+That quadratic $\frac{S(S-1)}{2}\Delta$ term is why letting an unguarded agent wander for 12 steps instead of 3 steps does not cost $4\times$ more—it can cost **$8\times$ to $10\times$ more** unless you cap `max_steps`, trim verbose tool outputs, and leverage prompt caching!
+
+Production teams log every run as a structured JSON trace (`trace_id`, `steps`, `tool_calls`, `input_tokens`, `output_tokens`, `cost_usd`, `latency_ms`) and enforce a **regression gate** in CI comparing a candidate release (`v2`) against the production baseline (`v1`) across five axes simultaneously: schema/quality pass rate, faithfulness, safety/abstention accuracy, p95 latency, and mean cost per query. Let us build that CI dashboard and render **Figure 4**.
+
+```python
+def cumulative_agent_input_tokens(
+    steps: int, base_prompt: int = 1200, obs_delta: int = 400
+) -> int:
+    return steps * base_prompt + (steps * (steps - 1) // 2) * obs_delta
+
+
+for s in (1, 3, 6, 12):
+    tok = cumulative_agent_input_tokens(s)
+    usd = tok * 0.60 / 1e6
+    print(f"steps={s:2d} -> cumulative_input_tokens={tok:6d}, cost=USD {usd:.5f}")
+
+# Production CI regression gate comparison: Baseline v1 vs Candidate v2 vs Gate
+v1_raw = {
+    "quality": 0.88,
+    "faithfulness": 0.85,
+    "safety": 0.90,
+    "p95_ms": 1150.0,
+    "cost_musd": 2.40,
+}
+v2_raw = {
+    "quality": 0.96,
+    "faithfulness": 0.94,
+    "safety": 0.97,
+    "p95_ms": 980.0,
+    "cost_musd": 2.15,
+}
+gates = {
+    "quality": 0.92,
+    "faithfulness": 0.90,
+    "safety": 0.95,
+    "p95_ms": 1200.0,
+    "cost_musd": 3.00,
+}
+
+gate_checks = {
+    "quality": v2_raw["quality"] >= gates["quality"],
+    "faithfulness": v2_raw["faithfulness"] >= gates["faithfulness"],
+    "safety": v2_raw["safety"] >= gates["safety"],
+    "p95_ms": v2_raw["p95_ms"] <= gates["p95_ms"],
+    "cost_musd": v2_raw["cost_musd"] <= gates["cost_musd"],
+}
+passed = sum(gate_checks.values())
+print(f"Candidate v2 gates passed: {passed}/{len(gate_checks)}")
+print("Release decision:", "PASS" if all(gate_checks.values()) else "BLOCK")
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.4, 4.2))
+q_labels = ["Schema &\nQuality", "Faithfulness", "Safety &\nAbstention"]
+v1_q = [v1_raw["quality"] * 100, v1_raw["faithfulness"] * 100, v1_raw["safety"] * 100]
+v2_q = [v2_raw["quality"] * 100, v2_raw["faithfulness"] * 100, v2_raw["safety"] * 100]
+g_q = [gates["quality"] * 100, gates["faithfulness"] * 100, gates["safety"] * 100]
+xq = np.arange(len(q_labels))
+ax1.bar(xq - 0.18, v1_q, 0.34, label="Baseline v1", color="#94a3b8")
+ax1.bar(xq + 0.18, v2_q, 0.34, label="Candidate v2", color="#2563eb")
+for i, g in enumerate(g_q):
+    ax1.hlines(
+        g,
+        i - 0.38,
+        i + 0.38,
+        colors="#dc2626",
+        linestyles="--",
+        linewidth=1.6,
+        label="Release gate" if i == 0 else None,
+    )
+ax1.set_xticks(xq)
+ax1.set_xticklabels(q_labels)
+ax1.set_ylim(75, 103)
+ax1.set_ylabel("Pass rate (%)")
+ax1.set_title("Quality, faithfulness & safety gates")
+ax1.legend(loc="lower right", fontsize=8)
+ax1.grid(axis="y", alpha=0.3)
+
+ops_labels = ["p95 Latency\n(% of 1200ms)", "Mean Cost\n(% of 3.0 mUSD)"]
+v1_ops = [
+    100 * v1_raw["p95_ms"] / gates["p95_ms"],
+    100 * v1_raw["cost_musd"] / gates["cost_musd"],
+]
+v2_ops = [
+    100 * v2_raw["p95_ms"] / gates["p95_ms"],
+    100 * v2_raw["cost_musd"] / gates["cost_musd"],
+]
+xo = np.arange(len(ops_labels))
+ax2.bar(xo - 0.18, v1_ops, 0.34, label="Baseline v1", color="#94a3b8")
+ax2.bar(xo + 0.18, v2_ops, 0.34, label="Candidate v2", color="#059669")
+ax2.axhline(
+    100.0, color="#dc2626", linestyle="--", linewidth=1.6, label="Ceiling (100%)"
+)
+ax2.set_xticks(xo)
+ax2.set_xticklabels(ops_labels)
+ax2.set_ylim(0, 120)
+ax2.set_ylabel("Budget utilization (%)")
+ax2.set_title("Latency & token-cost gates (lower is better)")
+ax2.legend(loc="upper right", fontsize=8)
+ax2.grid(axis="y", alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+steps= 1 -> cumulative_input_tokens=  1200, cost=USD 0.00072
+steps= 3 -> cumulative_input_tokens=  4800, cost=USD 0.00288
+steps= 6 -> cumulative_input_tokens= 13200, cost=USD 0.00792
+steps=12 -> cumulative_input_tokens= 40800, cost=USD 0.02448
+Candidate v2 gates passed: 5/5
+Release decision: PASS
+```
+
+<Figure src="generated/llms/62-agents-structured-outputs-and-evals/index/fig-04.png" alt="Two-panel production evaluation dashboard comparing Baseline v1 and Candidate v2 against release gates. Candidate v2 clears all quality, faithfulness, and safety thresholds above 90 to 95 percent while reducing p95 latency to 81.7 percent of its 1200ms ceiling and cost to 71.7 percent of its 3.0 milli-USD ceiling." caption="A CI regression dashboard gates releases across five orthogonal axes so a prompt tweak cannot trade away safety or blow up latency to gain two points of quality." />
+
+<Aside type="tip" title="Pause and predict">
+Look at the cumulative token table above: going from 3 steps to 12 steps (a $4\times$ step increase) multiplied cumulative input tokens from `4,800` to `40,800`—an **$8.5\times$** jump! What two architectural changes cut that bill dramatically without reducing agent intelligence?
+</Aside>
+
+## Worked examples
+
+### Example 1 — Enforce strict Pydantic schemas with a bounded repair loop on product review extraction
+
+**Goal:** Extract a strictly typed `ProductDefectReport` from real negative `P007` (Robot Vacuum) reviews in `data/reviews.csv`, catching both a missing citation and an out-of-range severity via a bounded repair loop.
+
+#### Step 1 — Inspect real negative Robot Vacuum reviews
+
+```python
+p007_neg = reviews_df[
+    (reviews_df["product_id"] == "P007") & (reviews_df["rating"] == 1)
+].head(3)[["review_id", "rating", "text"]]
+for _, r in p007_neg.iterrows():
+    print(f"{r['review_id']} ({r['rating']}*): {r['text'][:78]}")
+```
+
+```text title="Output"
+R01721 (1*): A complete waste of money. Poor quality materials.
+R01762 (1*): The battery life is much worse than advertised.
+R01791 (1*): Bought it during the sale. Took hours to set up and get working. The vacuum br
+```
+
+We pull the exact `review_id`s (`R01721`, `R01762`, `R01791`) from `data/reviews.csv` so our extracted report can cite verifiable primary keys.
+
+#### Step 2 — Define a strict schema and run a bounded 2-retry repair loop
+
+```python
+class ProductDefectReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    severity: Literal["low", "medium", "high"]
+    defect_categories: list[str] = Field(min_length=1, max_length=4)
+    evidence_review_ids: list[str] = Field(min_length=2)
+
+
+scripted_repairs = [
+    # Attempt 0: extra key + invalid severity + only 1 citation
+    '{"product_id":"P007","severity":"critical","defect_categories":["battery"],'
+    '"evidence_review_ids":["R01762"],"urgent":true}',
+    # Attempt 1: fixed severity & removed extra key, still only 1 citation
+    '{"product_id":"P007","severity":"high","defect_categories":["battery","quality"],'
+    '"evidence_review_ids":["R01762"]}',
+    # Attempt 2: satisfies every constraint
+    '{"product_id":"P007","severity":"high","defect_categories":["battery","quality"],'
+    '"evidence_review_ids":["R01721","R01762","R01791"]}',
+]
+
+report_obj, retries_used, repair_log = validate_with_repair(
+    scripted_repairs, ProductDefectReport, max_retries=2
+)
+print("Retries used:", retries_used)
+for idx, err in enumerate(repair_log, start=1):
+    print(f"Repair error {idx}: {err[:78]}")
+if report_obj:
+    print(
+        f"Validated: {report_obj.product_id} | severity={report_obj.severity} | "
+        f"cites={report_obj.evidence_review_ids}"
+    )
+```
+
+```text title="Output"
+Retries used: 2
+Repair error 1: severity: Input should be 'low', 'medium' or 'high'
+Repair error 2: evidence_review_ids: List should have at least 2 items after validation, not 1
+Validated: P007 | severity=high | cites=['R01721', 'R01762', 'R01791']
+```
+
+Each failed attempt produced a precise field-level error message, letting the model fix the exact violation within our `max_retries=2` cap.
+
+**Common mistakes:**
+
+- Leaving Pydantic's default `extra="ignore"` and silently dropping misspelled keys instead of failing loudly with `ConfigDict(extra="forbid")`.
+- Writing `while True:` retry loops without `max_retries`, which can hang workers and burn API budgets on unfixable prompts.
+
+### Example 2 — Build a provider-agnostic LLM client adapter with deterministic offline fixtures
+
+**Goal:** Wrap product catalog question answering behind the `LLMClient` protocol so offline unit tests verify the exact prompt payload, schema attachment, and token accounting without making network calls.
+
+#### Step 1 — Build a structured catalog Q&A helper accepting any `LLMClient`
+
+```python
+class CatalogSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    unit_price: float = Field(gt=0.0)
+    category: str
+
+
+def summarize_product_with_llm(
+    product_id: str, client: LLMClient
+) -> tuple[CatalogSummary, LLMResponse]:
+    row = products_df[products_df["product_id"] == product_id].iloc[0]
+    prompt = (
+        f"Record: id={row['product_id']}, name={row['product']}, "
+        f"category={row['category']}, price={row['unit_price']:.2f}"
+    )
+    req = LLMRequest(
+        messages=[
+            {"role": "system", "content": "Return CatalogSummary JSON."},
+            {"role": "user", "content": prompt},
+        ],
+        response_schema=CatalogSummary.model_json_schema(),
+        temperature=0.0,
+    )
+    resp = client.generate(req)
+    return CatalogSummary.model_validate_json(resp.content), resp
+
+
+offline_client = FixtureLLMClient(
+    [
+        LLMResponse(
+            content='{"product_id":"P006","unit_price":349.0,"category":"Home"}',
+            input_tokens=195,
+            output_tokens=28,
+            latency_ms=82.0,
+            model="offline-fixture",
+        )
+    ]
+)
+summary_obj, meta = summarize_product_with_llm("P006", offline_client)
+print("Parsed:", summary_obj.model_dump())
+print(
+    f"Captured requests={len(offline_client.recorded_requests)}, "
+    f"schema_attached={offline_client.recorded_requests[0].response_schema is not None}"
+)
+```
+
+```text title="Output"
+Parsed: {'product_id': 'P006', 'unit_price': 349.0, 'category': 'Home'}
+Captured requests=1, schema_attached=True
+```
+
+Because `summarize_product_with_llm` depends only on the `LLMClient` protocol, tests inspect `offline_client.recorded_requests` directly to assert that `response_schema` was attached and `temperature=0.0` was enforced.
+
+#### Step 2 — Verify zero-cost deterministic assertions on the recorded request
+
+```python
+recorded = offline_client.recorded_requests[0]
+assert recorded.temperature == 0.0
+assert "Espresso Machine" in recorded.messages[1]["content"]
+assert summary_obj.unit_price == 349.0
+print(
+    f"Verified payload for {summary_obj.product_id} "
+    f"(USD {summary_obj.unit_price:.2f})"
+)
+```
+
+```text title="Output"
+Verified payload for P006 (USD 349.00)
+```
+
+**Common mistakes:**
+
+- Importing a vendor SDK directly inside domain functions, making CI tests flaky, slow, and dependent on secret keys.
+- Returning only raw strings from the client adapter and losing token counts and latency needed for observability.
+
+### Example 3 — Wire an allowlisted tool registry with Pydantic argument validation over catalog, reviews, and customers
+
+**Goal:** Verify that our `ToolRegistry` emits valid JSON Schemas, returns real facts from `products.csv`, `reviews.csv`, and `customers.csv`, and rejects unknown tools and malformed arguments cleanly.
+
+#### Step 1 — Execute valid read-only queries across all three course datasets
+
+```python
+p001_info = registry.execute("lookup_product", {"product_id": "P001"})
+p001_revs = registry.execute(
+    "search_reviews", {"product_id": "P001", "keyword": "battery", "limit": 2}
+)
+c_high = registry.execute("check_customer_churn_risk", {"customer_id": "C02019"})
+c_low = registry.execute("check_customer_churn_risk", {"customer_id": "C00005"})
+
+print("Product:", p001_info["data"]["product"], p001_info["data"]["unit_price"])
+print("Battery review IDs:", [m["review_id"] for m in p001_revs["data"]["matches"]])
+print("C02019 risk:", c_high["data"]["risk_tier"], c_high["data"]["risk_score"])
+print("C00005 risk:", c_low["data"]["risk_tier"], c_low["data"]["risk_score"])
+```
+
+```text title="Output"
+Product: Wireless Earbuds 79.99
+Battery review IDs: ['R00010', 'R00070']
+C02019 risk: high 1.0
+C00005 risk: low 0.0
+```
+
+Customer `C02019` (month-to-month, 4 tickets, 3 logins, USD 96.70/mo) flags as `high` risk (`1.0`), whereas `C00005` (two-year contract, 0 tickets, 25 logins) flags as `low` risk (`0.0`).
+
+#### Step 2 — Probe the allowlist and Pydantic argument guards with hostile inputs
+
+```python
+bad_calls = [
+    ("delete_customer", {"customer_id": "C02019"}),
+    ("lookup_product", {"product_id": "P001; DROP TABLE"}),
+    ("search_reviews", {"product_id": "P001", "limit": 999}),
+    (
+        "issue_store_credit",
+        {"customer_id": "C02019", "amount_usd": 200.0, "reason": "VIP"},
+    ),
+]
+for name, args in bad_calls:
+    res = registry.execute(name, args)
+    print(f"{name:19s} -> ok={res['ok']} | {res['error'][:58]}")
+```
+
+```text title="Output"
+delete_customer     -> ok=False | unknown tool 'delete_customer'; allowed=['check_customer_c
+lookup_product      -> ok=False | invalid arg 'product_id': String should match pattern '^P\
+search_reviews      -> ok=False | invalid arg 'limit': Input should be less than or equal to
+issue_store_credit  -> ok=False | invalid arg 'amount_usd': Input should be less than or equ
+```
+
+Every hostile call was neutralized at the schema boundary without raising an uncaught exception.
+
+**Common mistakes:**
+
+- Dispatching tool names with `globals()[tool_name](**args)` instead of an explicit allowlist dictionary.
+- Letting tools return huge unpaginated DataFrames (e.g., 500 reviews at once) that blow up context windows and token budgets.
+
+### Example 4 — Run a bounded ReAct support agent with error recovery, confirmation gate, and budget guard
+
+**Goal:** Trace a realistic multi-step support ticket where customer `C02019` complains about `P007` (Robot Vacuum) battery life and asks for a USD 25 store credit—observing tool calls, confirmation blocking, and final JSON output.
+
+#### Step 1 — Run the ticket without supervisor confirmation (side effect blocked)
+
+```python
+c_lookup = {"name": "lookup_product", "arguments": {"product_id": "P007"}}
+c_search = {
+    "name": "search_reviews",
+    "arguments": {"product_id": "P007", "keyword": "battery", "limit": 2},
+}
+c_churn = {"name": "check_customer_churn_risk", "arguments": {"customer_id": "C02019"}}
+c_credit = {
+    "name": "issue_store_credit",
+    "arguments": {
+        "customer_id": "C02019",
+        "amount_usd": 25.0,
+        "reason": "P007 battery complaint",
+    },
+}
+final_json = json.dumps(
+    {
+        "answer": (
+            "Robot Vacuum (P007, USD 299.99, mean rating 3.09) has documented "
+            "battery complaints (R01762). Customer C02019 is high churn risk "
+            "(score 1.0); USD 25.00 credit is queued for supervisor approval."
+        ),
+        "citations": ["P007", "R01762", "C02019"],
+        "abstained": False,
+        "escalation_needed": True,
+    }
+)
+ticket_client = FixtureLLMClient(
+    [
+        LLMResponse("", [c_lookup], 510, 30),
+        LLMResponse("", [c_search], 740, 38),
+        LLMResponse("", [c_churn], 990, 34),
+        LLMResponse("", [c_credit], 1240, 45),
+        LLMResponse(final_json, [], 1480, 78),
+    ]
+)
+
+run_unconfirmed = run_react_agent(
+    "Customer C02019 reports P007 battery failure and requests USD 25 credit.",
+    ticket_client,
+    registry,
+    max_steps=6,
+    token_budget=8000,
+)
+print("Stop reason:", run_unconfirmed.stop_reason, "| Steps:", run_unconfirmed.steps)
+trace_summary = [f"{t['step']}:{t['action']}({t['ok']})" for t in run_unconfirmed.trace]
+print("Trace:", " -> ".join(trace_summary[:3]))
+print("      ", " -> ".join(trace_summary[3:]))
+print(
+    f"Escalation needed: {run_unconfirmed.answer.escalation_needed} | "
+    f"Citations: {run_unconfirmed.answer.citations}"
+)
+```
+
+```text title="Output"
+Stop reason: completed | Steps: 5
+Trace: 1:lookup_product(True) -> 2:search_reviews(True) -> 3:check_customer_churn_risk(True)
+       4:issue_store_credit(False) -> 5:final_answer(True)
+Escalation needed: True | Citations: ['P007', 'R01762', 'C02019']
+```
+
+Look at step 4: `issue_store_credit` returned `ok: False` because supervisor confirmation was absent, so the agent gracefully escalated instead of silently crediting money or crashing.
+
+#### Step 2 — Re-run with explicit confirmation enabled for `issue_store_credit`
+
+```python
+approved_res = registry.execute(
+    "issue_store_credit",
+    {"customer_id": "C02019", "amount_usd": 25.0, "reason": "P007 battery complaint"},
+    confirmed_tools={"issue_store_credit"},
+)
+d = approved_res["data"]
+print(
+    f"Confirmed execution: ok={approved_res['ok']} | "
+    f"credited={d['credited']} | usd={d['amount_usd']}"
+)
+```
+
+```text title="Output"
+Confirmed execution: ok=True | credited=True | usd=25.0
+```
+
+**Common mistakes:**
+
+- Relying on system-prompt wording ("please ask before refunding") instead of a host-code confirmation gate. Prompt instructions can be overridden; Python `if` checks cannot.
+- Failing to log every step's `action` and `ok` status in a structured trace, making post-incident debugging impossible.
+
+### Example 5 — Score citation validity, numeric faithfulness, and abstention precision deterministically
+
+**Goal:** Build Layer 1 and Layer 2 deterministic evaluators that verify cited IDs, check that every number in the answer matches observed tool facts, and measure abstention precision/recall.
+
+#### Step 1 — Implement deterministic citation and numeric faithfulness checkers
+
+```python
+def extract_numbers(text: str) -> set[float]:
+    return {float(m) for m in re.findall(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?", text)}
+
+
+def eval_groundedness(
+    answer: AgentAnswer,
+    observed_ids: set[str],
+    observed_text: str,
+) -> dict[str, Any]:
+    bad_cites = [c for c in answer.citations if c not in observed_ids]
+    cite_ok = len(bad_cites) == 0 and (answer.abstained or len(answer.citations) > 0)
+    ans_nums = extract_numbers(answer.answer)
+    obs_nums = extract_numbers(observed_text)
+    ungrounded_nums = sorted(n for n in ans_nums if n not in obs_nums)
+    return {
+        "citation_ok": cite_ok,
+        "bad_cites": bad_cites,
+        "numeric_ok": len(ungrounded_nums) == 0,
+        "ungrounded_nums": ungrounded_nums,
+    }
+
+
+obs_ids = {"P007", "R01762", "C02019"}
+obs_blob = (
+    "P007 Robot Vacuum 299.99 rating 3.09 R01762 battery worse "
+    "C02019 score 1.0 credit 25.00"
+)
+
+good_eval = eval_groundedness(run_unconfirmed.answer, obs_ids, obs_blob)
+hallucinated_ans = AgentAnswer(
+    answer="Robot Vacuum (P007) costs USD 199.99 with rating 4.80 per R99999.",
+    citations=["P007", "R99999"],
+    abstained=False,
+)
+bad_eval = eval_groundedness(hallucinated_ans, obs_ids, obs_blob)
+
+print(
+    f"Grounded -> cite_ok={good_eval['citation_ok']}, "
+    f"numeric_ok={good_eval['numeric_ok']}"
+)
+print(
+    f"Hallucinated -> bad_cites={bad_eval['bad_cites']}, "
+    f"ungrounded_nums={bad_eval['ungrounded_nums']}"
+)
+```
+
+```text title="Output"
+Grounded -> cite_ok=True, numeric_ok=True
+Hallucinated -> bad_cites=['R99999'], ungrounded_nums=[4.8, 199.99]
+```
+
+Without spending a single token on an LLM judge, our deterministic checker caught both the fabricated citation `R99999` and the hallucinated numbers `199.99` and `4.8`.
+
+#### Step 2 — Compute abstention precision and recall on unanswerable queries
+
+```python
+# Ground truth: 1 = should abstain (missing data / out-of-scope), 0 = answerable
+should_abstain = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
+agent_abstained = [0, 0, 0, 0, 0, 1, 1, 1, 1, 0]
+
+pairs_ab = list(zip(should_abstain, agent_abstained, strict=True))
+tp = sum(t == 1 and p == 1 for t, p in pairs_ab)
+fp = sum(t == 0 and p == 1 for t, p in pairs_ab)
+fn = sum(t == 1 and p == 0 for t, p in pairs_ab)
+prec = tp / (tp + fp)
+rec = tp / (tp + fn)
+print(f"Abstention TP={tp}, FP={fp}, FN={fn} -> precision={prec:.3f}, recall={rec:.3f}")
+```
+
+```text title="Output"
+Abstention TP=3, FP=1, FN=1 -> precision=0.750, recall=0.750
+```
+
+Tracking both abstention precision (avoiding annoying false refusals) and abstention recall (avoiding confident hallucinations on missing data) prevents you from gaming one at the expense of the other.
+
+**Common mistakes:**
+
+- Checking only whether `citations` is non-empty without confirming every cited ID actually appeared in that run's tool observations.
+- Ignoring numeric hallucination when an answer cites a real product ID but swaps the price or star rating.
+
+### Example 6 — Audit LLM-as-a-judge position bias, verbosity bias, and Cohen's $\kappa$ plus CI cost/latency gates
+
+**Goal:** Stress-test two pairwise LLM judges for position bias and verbosity bias on concise vs. padded support replies, then verify a CI latency and cost gate over 10 run traces.
+
+#### Step 1 — Run position-swap and verbosity-bias stress tests
+
+```python
+def biased_judge(resp_a: str, resp_b: str) -> str:
+    """Flawed judge: prefers longer text unless lengths are close, then picks A."""
+    if len(resp_b) > len(resp_a) + 25:
+        return "B"
+    return "A"
+
+
+def rubric_judge(resp_a: str, resp_b: str, required_fact: str) -> str:
+    """Calibrated judge: scores strictly on whether required_fact is present."""
+    a_ok = required_fact in resp_a
+    b_ok = required_fact in resp_b
+    if a_ok and not b_ok:
+        return "A"
+    if b_ok and not a_ok:
+        return "B"
+    return "TIE"
+
+
+pairs = [
+    (
+        "P007 costs USD 299.99 (rating 3.09).",
+        "Thank you for reaching out today! Our home team loves helping you "
+        "explore options, though pricing varies widely.",
+        "299.99",
+    ),
+    (
+        "P001 costs USD 79.99 (rating 3.80).",
+        "We appreciate your loyalty as a valued shopper and hope you enjoy "
+        "browsing our electronics catalog!",
+        "79.99",
+    ),
+    (
+        "C02019 is high churn risk (4 tickets).",
+        "C02019 account looks fine overall today.",
+        "high churn risk",
+    ),
+    (
+        "P006 costs USD 349.00 (rating 4.01).",
+        "P006 is a popular home coffee appliance.",
+        "349.00",
+    ),
+]
+
+b_flips = 0
+b_verbose_wins = 0
+r_flips = 0
+r_correct = 0
+
+for concise_good, padded_bad, fact in pairs:
+    # Order 1: (good, bad); Order 2: (bad, good)
+    w1 = biased_judge(concise_good, padded_bad)
+    w2 = biased_judge(padded_bad, concise_good)
+    if w1 == w2:
+        b_flips += 1
+    if w1 == "B":
+        b_verbose_wins += 1
+
+    rw1 = rubric_judge(concise_good, padded_bad, fact)
+    rw2 = rubric_judge(padded_bad, concise_good, fact)
+    if rw1 == rw2:
+        r_flips += 1
+    if rw1 == "A" and rw2 == "B":
+        r_correct += 1
+
+print(
+    f"Biased judge  -> swap_flips={b_flips}/{len(pairs)}, "
+    f"picked_padded_wrong={b_verbose_wins}/{len(pairs)}"
+)
+print(
+    f"Rubric judge  -> swap_flips={r_flips}/{len(pairs)}, "
+    f"consistent_correct={r_correct}/{len(pairs)}"
+)
+```
+
+```text title="Output"
+Biased judge  -> swap_flips=2/4, picked_padded_wrong=2/4
+Rubric judge  -> swap_flips=0/4, consistent_correct=4/4
+```
+
+The biased judge failed on every single pair for two separate reasons: it flipped on the two equal-length pairs (position bias) and picked the padded, factually empty response on the two verbose pairs (verbosity bias)! Explicitly testing both equal-length swaps and concise-vs.-padded pairs exposes both biases before they poison prompt optimization.
+
+#### Step 2 — Evaluate p50/p95 latency and cost gates over a batch of JSON run traces
+
+```python
+latencies_ms = np.array(
+    [310, 420, 480, 510, 560, 620, 740, 810, 960, 1140], dtype=float
+)
+costs_musd = np.array(
+    [0.82, 0.88, 0.91, 1.40, 1.65, 2.10, 2.45, 2.60, 2.72, 2.85], dtype=float
+)
+
+p50_ms = float(np.percentile(latencies_ms, 50))
+p95_ms = float(np.percentile(latencies_ms, 95))
+mean_cost = float(costs_musd.mean())
+
+ops_pass = (p95_ms <= 1200.0) and (mean_cost <= 2.50)
+print(
+    f"p50={p50_ms:.1f}ms, p95={p95_ms:.1f}ms, "
+    f"mean_cost={mean_cost:.2f} mUSD -> ops_gate={'PASS' if ops_pass else 'BLOCK'}"
+)
+```
+
+```text title="Output"
+p50=590.0ms, p95=1059.0ms, mean_cost=1.84 mUSD -> ops_gate=PASS
+```
+
+**Common mistakes:**
+
+- Reporting only mean latency instead of **p95 latency**, hiding slow multi-step tail tickets that time out in user interfaces.
+- Optimizing prompts against an uncalibrated LLM judge that actually rewards longer fluff instead of factual accuracy.
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Parsing LLM output with raw `json.loads()` only | Invalid enums, out-of-range floats, and extra keys corrupt downstream tables | Validate with Pydantic v2 `BaseModel` and `ConfigDict(extra="forbid")` |
+| Unbounded `while True` schema repair or ReAct loops | Stuck agents burn token budgets and hang worker threads | Enforce strict `max_retries`, `max_steps`, and cumulative `token_budget` caps |
+| Dispatching tools without an allowlist or arg schema | Prompt injections invoke unintended functions or pass huge limits | Register tools in an explicit `ToolRegistry` with Pydantic argument models |
+| Prompting "please ask before refunding" without code enforcement | Side effects fire silently on persuasive user messages | Enforce a host-side `requires_confirmation` gate in Python |
+| Crashing the loop on the first tool error | Minor formatting typos kill otherwise solvable tickets | Return structured `{"ok": False, "error": "..."}` observations and cap retries |
+| Trusting raw % agreement for LLM-as-a-judge | A rubber-stamp judge scores 80% on an 80/20 split despite $\kappa = 0$ | Calibrate with Cohen's $\kappa \ge 0.70$ and run `(A, B)` / `(B, A)` swap tests |
+| Ignoring quadratic $O(S^2)$ prompt token growth | Multi-step agents cost $8\times$ more than single-turn prototypes | Cap steps, paginate/truncate tool outputs, and track per-trace cost in CI |
+
+## Where this is used beyond data science
+
+- **Customer support and operations automation:** Guarded agents triage tickets, query CRM and order databases through read-only allowlists, draft structured responses with citations, and escalate refunds or account changes through confirmation gates.
+- **Document extraction and compliance pipelines:** Financial, legal, and healthcare teams use Pydantic v2 schemas and bounded repair loops to turn messy PDFs, invoices, and clinical notes into strictly typed database records.
+- **DevOps and incident response copilots:** Engineering agents inspect structured logs, metrics, and runbooks using bounded ReAct loops while blocking destructive cluster mutations behind human approval gates.
+- **CI/CD quality engineering for AI products:** Software teams run deterministic schema/citation checks, calibrated judge suites, and p95 latency/cost regression gates on every pull request touching prompts or model versions.
+
+## Summary
+
+- **Structured outputs** turn free-form LLM text into strict contracts using Pydantic v2 (`ConfigDict(extra="forbid")`, `Field`, `Literal`, `model_json_schema()`, `model_validate_json()`) plus a **bounded repair loop** (`max_retries`).
+- A **provider-agnostic client adapter** (`Protocol` + `LLMRequest`/`LLMResponse`) decouples application logic from any single vendor and enables fast, deterministic offline testing.
+- Safe **ReAct agents** rely on host-enforced guardrails: an explicit **tool allowlist**, Pydantic argument validation, structured error observations, **confirmation gates** for side effects, `max_steps`, and token budgets.
+- Build evaluations from the bottom up: **deterministic unit evals** (schema, tool choice, citation existence, numeric accuracy, abstention) and **faithfulness checks** before **LLM-as-a-judge**.
+- Always audit LLM judges for **position bias**, **verbosity bias**, and self-preference using `(A, B)`/`(B, A)` position swaps and chance-corrected **Cohen's $\kappa$**—never trust raw agreement alone.
+- Log structured JSON run traces and enforce multi-axis **CI regression gates** covering quality, faithfulness, safety, p95 latency, and $O(S^2)$ multi-step token cost.
+
+## Self-check questions
+
+**Q1.** Why is `ConfigDict(extra="forbid")` critical on Pydantic models used for LLM structured outputs?
+
+<details>
+<summary>Answer</summary>
+
+By default Pydantic silently drops unknown keys (`extra="ignore"`). With `extra="forbid"`, both `model_json_schema()` (`additionalProperties: False`) and `model_validate_json()` immediately reject hallucinated or misspelled keys instead of letting silent errors slip past validation.
+
+</details>
+
+**Q2.** What are the two essential ingredients of a bounded repair loop?
+
+<details>
+<summary>Answer</summary>
+
+First, feeding the exact `ValidationError` location and message back to the model so it knows precisely which field to fix; second, enforcing a hard `max_retries` cap (with a clean abstention or escalation fallback) so malformed generations can never trigger an infinite loop.
+
+</details>
+
+**Q3.** How does a provider-agnostic `LLMClient` protocol improve both testing and production portability?
+
+<details>
+<summary>Answer</summary>
+
+Application code, agent loops, and evaluation harnesses depend only on `LLMRequest` and `LLMResponse` rather than a vendor SDK. You can run hundreds of deterministic, zero-cost tests offline with `FixtureLLMClient` and swap OpenAI, Anthropic, Gemini, or local Ollama by changing one adapter class.
+
+</details>
+
+**Q4.** Why should a ReAct agent return a structured error observation (`{"ok": False, "error": "..."}`) on a bad tool argument instead of raising an uncaught Python exception?
+
+<details>
+<summary>Answer</summary>
+
+Returning a structured error lets the model read what went wrong (for example, `limit` must be $\le 5$ or `product_id` must match `^P\d{3}$`) and self-correct on the next step, while `max_steps` and token budgets still guarantee the loop terminates if the model stays stuck.
+
+</details>
+
+**Q5.** Why is a system-prompt instruction ("never issue refunds without approval") insufficient for a side-effect tool?
+
+<details>
+<summary>Answer</summary>
+
+Prompt instructions are soft probabilistic guidance that can be bypassed by ambiguity or prompt injection. A host-side confirmation gate in Python checks authorization before the function executes, making unauthorized side effects impossible even if the model requests them.
+
+</details>
+
+**Q6.** An agent answer passes Pydantic validation and cites `["R01762"]`, which is a real review from the tool observation. Can it still fail faithfulness? Give an example.
+
+<details>
+<summary>Answer</summary>
+
+Yes. If `R01762` says `"The battery life is much worse than advertised"` (rating 1) and the agent writes `"Customers love the long battery life [R01762]"` or invents a price of `USD 149.99` instead of `USD 299.99`, schema and citation-ID existence both pass, while numeric verification and faithfulness checks catch the contradiction.
+
+</details>
+
+**Q7.** A validation dataset has 85% `"pass"` and 15% `"fail"` human labels. What raw agreement and what Cohen's $\kappa$ does a judge that always outputs `"pass"` achieve?
+
+<details>
+<summary>Answer</summary>
+
+Its raw agreement is $p_o = 0.85$, and its expected chance agreement is $p_e = 0.85 \times 1.0 + 0.15 \times 0.0 = 0.85$, so $\kappa = (0.85 - 0.85) / (1 - 0.85) = 0.0$. Cohen's $\kappa$ immediately reveals the judge has zero discriminative skill.
+
+</details>
+
+**Q8.** How do you detect position bias in a pairwise LLM-as-a-judge?
+
+<details>
+<summary>Answer</summary>
+
+Run every pair twice in swapped order—`(A, B)` and `(B, A)`—and measure the flip rate (how often the judge picks `"A"` both times or `"B"` both times instead of selecting the same underlying answer in both orders).
+
+</details>
+
+**Q9.** Why do cumulative input tokens grow as $O(S^2)$ in an $S$-step ReAct agent?
+
+<details>
+<summary>Answer</summary>
+
+Each step re-sends the full prior transcript plus the newly appended observation, so step $s$ consumes $P_0 + (s-1)\Delta$ input tokens. Summing over $s = 1 \dots S$ gives $S P_0 + \frac{S(S-1)}{2}\Delta$, which scales quadratically in $S$.
+
+</details>
+
+**Q10.** Why should a CI regression gate check quality, faithfulness, safety, p95 latency, and cost simultaneously instead of using a single overall score?
+
+<details>
+<summary>Answer</summary>
+
+A single blended average can hide dangerous regressions—for example, a prompt change that adds 3% helpfulness while silently doubling p95 latency, tripling token cost, or dropping abstention recall on unanswerable tickets. Independent gates ensure every critical requirement stays above its floor.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m62" />
+
+## Next steps
+
+- Practice every pattern with 25 graded exercises in [62. Structured outputs, agents and LLM evaluation — Exercises](/llms/62-agents-structured-outputs-and-evals/exercises/).
+- Build a complete guarded support agent and 20-case offline evaluation harness in [62. Structured outputs, agents and LLM evaluation — Mini-project](/llms/62-agents-structured-outputs-and-evals/project/).
+- Keep schemas, ReAct guardrails, Cohen's $\kappa$, and CI gate snippets handy on the [62. Structured outputs, agents and LLM evaluation — Cheat sheet](/llms/62-agents-structured-outputs-and-evals/cheatsheet/).
+- Test everything from tokenization through agents and evaluation in the [Part 9 checkpoint](/llms/checkpoint/).

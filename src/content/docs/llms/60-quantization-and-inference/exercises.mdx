@@ -1,0 +1,1941 @@
+---
+title: "60. Quantization and efficient inference — Exercises"
+description: Twenty-five graded exercises covering FP16/BF16 numerical limits, symmetric and asymmetric INT8, group-wise INT4 and NF4, SmoothQuant, AWQ, double quantization, VRAM and roofline sizing, PagedAttention, and lossless speculative decoding.
+sidebar:
+  order: 2
+---
+
+import { Aside, Badge } from '@astrojs/starlight/components';
+
+Twenty-five exercises to cement every concept from [module 60](/llms/60-quantization-and-inference/): 8 warm-ups, 12 core problems, and 5 challenges. Work through them in order or jump straight to the topic you want to drill. Every solution runs independently after the shared setup block and verifies its invariants with `assert`.
+
+<Aside type="tip">
+Attempt each problem before opening Hint 1, and only open the Solution after running your own code (or writing down your full line-by-line prediction on **Predict the output** tasks).
+</Aside>
+
+## Setup
+
+Every exercise on this page starts from this silent setup block. It pins CPU execution to one thread for deterministic speed and loads `data/reviews.csv` with `keep_default_na=False`.
+
+```python setup
+import math
+import re
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+```
+
+## Warm-up
+
+### M60-W01 · Inspect FP16 vs. BF16 overflow and underflow
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: cast the 4-element `float32` tensor `[80_000.0, 1.0, 1e-4, 1e-8]` to both `torch.float16` and `torch.bfloat16`, count how many elements overflow (`isinf`) or underflow to exact zero (`== 0.0`) in each dtype, and print the two summary lines.
+
+```text title="Expected output"
+fp16 | inf=1, zero=1
+bf16 | inf=0, zero=0
+```
+
+```python norun title="Starter"
+probes = torch.tensor([80_000.0, 1.0, 1e-4, 1e-8], dtype=torch.float32)
+# TODO: cast probes to float16 and bfloat16 and count inf and zero entries
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `t.to(dtype)` followed by `torch.isinf(x).sum().item()` and `(x == 0.0).sum().item()`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Compare against `FP16`'s max finite value (`65,504`) and subnormal floor (`~6e-8`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+probes = torch.tensor([80_000.0, 1.0, 1e-4, 1e-8], dtype=torch.float32)
+counts = {}
+for name, dt in [("fp16", torch.float16), ("bf16", torch.bfloat16)]:
+    casted = probes.to(dt)
+    n_inf = int(torch.isinf(casted).sum().item())
+    n_zero = int((casted == 0.0).sum().item())
+    counts[name] = (n_inf, n_zero)
+    print(f"{name} | inf={n_inf}, zero={n_zero}")
+
+assert counts["fp16"] == (1, 1)
+assert counts["bf16"] == (0, 0)
+```
+
+```text title="Output"
+fp16 | inf=1, zero=1
+bf16 | inf=0, zero=0
+```
+
+**How it works:**
+
+1. `80_000.0` exceeds `FP16`'s ceiling (`65,504`) so it overflows to `inf`, and `1e-8` falls beneath `FP16`'s smallest subnormal (`5.96e-8`) so it flushes to `0.0`.
+2. `BF16` preserves `FP32`'s 8-bit exponent, keeping both extremes finite and non-zero.
+
+</details>
+
+### M60-W02 · Compute symmetric INT8 absmax scale and quantized codes
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: given `w = torch.tensor([-0.635, -0.10, 0.0, 0.25, 0.508])`, compute the symmetric INT8 absmax scale ($q_{\max} = 127$), quantized `int8` tensor `q`, dequantized `w_hat`, and mean squared error (scientific notation, 2 decimals).
+
+```text title="Expected output"
+scale=0.00500, q=[-127, -20, 0, 50, 102], mse=8.00e-07
+```
+
+```python norun title="Starter"
+w = torch.tensor([-0.635, -0.10, 0.0, 0.25, 0.508])
+# TODO: compute scale, q (int8), w_hat, and MSE
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Absmax scale is `w.abs().amax() / 127.0`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Round `w / scale`, clamp to `[-127, 127]`, cast to `torch.int8`, then dequantize as `q.float() * scale`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+w = torch.tensor([-0.635, -0.10, 0.0, 0.25, 0.508])
+scale = w.abs().amax() / 127.0
+q = torch.clamp(torch.round(w / scale), -127, 127).to(torch.int8)
+w_hat = q.float() * scale
+mse = F.mse_loss(w_hat, w).item()
+print(f"scale={scale.item():.5f}, q={q.tolist()}, mse={mse:.2e}")
+
+assert q.dtype == torch.int8
+assert q[0].item() == -127 and q[2].item() == 0
+assert mse < 1e-5
+```
+
+```text title="Output"
+scale=0.00500, q=[-127, -20, 0, 50, 102], mse=8.00e-07
+```
+
+**How it works:**
+
+1. The largest absolute entry is `0.635`, giving an exact step size `0.635 / 127 = 0.005`.
+2. Four of the five values land exactly on grid multiples; only `0.508 / 0.005 = 101.6` rounds to `102` (`0.510`), yielding error $0.002^2 / 5 = 8.0\times 10^{-7}$.
+
+</details>
+
+### M60-W03 · Symmetric vs. asymmetric quantization on non-negative activations
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: inspect the code below that quantizes `x = torch.tensor([0.0, 0.51, 1.275, 2.55])` with 8-bit symmetric (`[-127, 127]`) and 8-bit asymmetric (`[0, 255]`) quantization. Predict the exact `scale`, `zp` (for asymmetric), and quantized integer codes before running it.
+
+**Acceptance criteria:**
+
+- Write down your line-by-line prediction for both printed lines before opening the Solution.
+- Run the code and confirm your prediction matches the real `Output` in the Solution.
+
+```python norun title="Starter"
+x = torch.tensor([0.0, 0.51, 1.275, 2.55])
+s_sym = x.abs().amax() / 127.0
+q_sym = torch.clamp(torch.round(x / s_sym), -127, 127).to(torch.int32)
+
+s_asym = (x.amax() - x.amin()) / 255.0
+zp = torch.clamp(torch.round(-x.amin() / s_asym), 0, 255).to(torch.int32)
+q_asym = torch.clamp(torch.round(x / s_asym) + zp, 0, 255).to(torch.int32)
+
+print(f"sym : scale={s_sym.item():.5f}, q={q_sym.tolist()}")
+print(f"asym: scale={s_asym.item():.5f}, zp={zp.item()}, q={q_asym.tolist()}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `2.55 / 127` for symmetric and `(2.55 - 0.0) / 255` for asymmetric.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Watch how `1.275 / 0.01 = 127.5` rounds in IEEE round-to-even (`torch.round(127.5) == 128`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+x = torch.tensor([0.0, 0.51, 1.275, 2.55])
+s_sym = x.abs().amax() / 127.0
+q_sym = torch.clamp(torch.round(x / s_sym), -127, 127).to(torch.int32)
+
+s_asym = (x.amax() - x.amin()) / 255.0
+zp = torch.clamp(torch.round(-x.amin() / s_asym), 0, 255).to(torch.int32)
+q_asym = torch.clamp(torch.round(x / s_asym) + zp, 0, 255).to(torch.int32)
+
+print(f"sym : scale={s_sym.item():.5f}, q={q_sym.tolist()}")
+print(f"asym: scale={s_asym.item():.5f}, zp={zp.item()}, q={q_asym.tolist()}")
+
+assert abs(s_asym.item() - 0.01) < 1e-6
+assert zp.item() == 0
+assert q_asym.tolist() == [0, 51, 128, 255]
+```
+
+```text title="Output"
+sym : scale=0.02008, q=[0, 25, 64, 127]
+asym: scale=0.01000, zp=0, q=[0, 51, 128, 255]
+```
+
+**How it works:**
+
+1. Asymmetric quantization uses all 256 levels across `[0.0, 2.55]`, giving `scale = 0.01` and `zp = 0`.
+2. Symmetric quantization leaves all 127 negative codes unused, doubling the step size to `0.02008`.
+3. `127.5` rounds to the nearest even integer `128` under PyTorch's default banker's rounding.
+
+</details>
+
+### M60-W04 · Effective bits per weight with FP16 group scales
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: write a function `effective_bits(bits, group_size, scale_bits=16)` and print a table of effective bits per weight and compression ratio vs. `FP16` (`16.0 / eff_bits`) for symmetric INT4 across `group_size in [16, 32, 64, 128]`.
+
+```text title="Expected output"
+g= 16 | eff_bits=5.000 | vs_fp16=3.20x
+g= 32 | eff_bits=4.500 | vs_fp16=3.56x
+g= 64 | eff_bits=4.250 | vs_fp16=3.76x
+g=128 | eff_bits=4.125 | vs_fp16=3.88x
+```
+
+```python norun title="Starter"
+def effective_bits(bits: int, group_size: int, scale_bits: int = 16) -> float:
+    # TODO: return bits + amortized scale metadata per weight
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Each group of `group_size` weights shares one scale of `scale_bits` bits, adding `scale_bits / group_size` bits per weight.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Format with `f"g={g:3d} | eff_bits={eb:.3f} | vs_fp16={16.0 / eb:.2f}x"`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def effective_bits(bits: int, group_size: int, scale_bits: int = 16) -> float:
+    return bits + scale_bits / group_size
+
+
+results = {}
+for g in [16, 32, 64, 128]:
+    eb = effective_bits(4, g, scale_bits=16)
+    results[g] = eb
+    print(f"g={g:3d} | eff_bits={eb:.3f} | vs_fp16={16.0 / eb:.2f}x")
+
+assert results[32] == 4.5
+assert results[128] == 4.125
+```
+
+```text title="Output"
+g= 16 | eff_bits=5.000 | vs_fp16=3.20x
+g= 32 | eff_bits=4.500 | vs_fp16=3.56x
+g= 64 | eff_bits=4.250 | vs_fp16=3.76x
+g=128 | eff_bits=4.125 | vs_fp16=3.88x
+```
+
+**How it works:**
+
+1. One 16-bit scale shared by 32 weights costs $16 / 32 = 0.5$ extra bits per weight (`4.500` total).
+2. Widening groups to `128` shrinks metadata overhead to $0.125$ bits per weight (`4.125` total, `3.88x` smaller than `FP16`).
+
+</details>
+
+### M60-W05 · Double quantization bit-overhead savings
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: in QLoRA, 4-bit NF4 uses group size $g_1 = 64$ with FP32 scales ($32$ bits each). **Double quantization** quantizes those FP32 scales into FP8 ($8$ bits each) in blocks of $g_2 = 256$ scales, with one FP32 second-level scale per block. Compute the exact effective bits per weight before and after double quantization, and how many GB of VRAM that saves on a 70B-parameter model.
+
+```text title="Expected output"
+single_quant=4.5000 bits | double_quant=4.1270 bits | saved=0.3730 bits (3.04 GiB on 70B)
+```
+
+```python norun title="Starter"
+g1, g2 = 64, 256
+# TODO: compute single_bits, double_bits, saved_bits, and GiB saved on 70e9 params
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Single quantization: `4 + 32 / g1`. Double quantization: `4 + 8 / g1 + 32 / (g1 * g2)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Convert saved bits on `70e9` parameters to GiB via `70e9 * (saved_bits / 8) / (1024**3)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+g1, g2 = 64, 256
+single_bits = 4.0 + 32.0 / g1
+double_bits = 4.0 + 8.0 / g1 + 32.0 / (g1 * g2)
+saved_bits = single_bits - double_bits
+saved_gib = 70e9 * (saved_bits / 8.0) / (1024**3)
+print(
+    f"single_quant={single_bits:.4f} bits | double_quant={double_bits:.4f} bits | "
+    f"saved={saved_bits:.4f} bits ({saved_gib:.2f} GiB on 70B)"
+)
+
+assert abs(saved_bits - 0.373046875) < 1e-6
+assert 3.0 < saved_gib < 3.1
+```
+
+```text title="Output"
+single_quant=4.5000 bits | double_quant=4.1270 bits | saved=0.3730 bits (3.04 GiB on 70B)
+```
+
+**How it works:**
+
+1. Storing FP32 scales every 64 weights adds $0.5000$ bits/param; quantizing those scales to FP8 in groups of 256 drops metadata to $8/64 + 32/(64 \times 256) = 0.1270$ bits/param.
+2. Saving $0.3730$ bits per parameter frees **3.04 GiB** of VRAM on a 70B model—enough for thousands of extra KV-cache tokens!
+
+</details>
+
+### M60-W06 · Size an 8B GQA KV-cache in GiB
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: an 8B Llama-3-style Transformer has $L = 32$ layers, $H_{kv} = 8$ GQA KV heads, and $d_h = 128$. Compute the exact KV-cache memory in KiB per token and in GiB for `batch_size = 16` and `seq_len = 8192` under both `FP16` (`2` bytes) and `FP8` (`1` byte).
+
+```text title="Expected output"
+FP16 KV | 128.0 KiB/tok | B=16, T=8192 -> 16.00 GiB
+FP8  KV |  64.0 KiB/tok | B=16, T=8192 ->  8.00 GiB
+```
+
+```python norun title="Starter"
+n_layers, n_kv, head_dim = 32, 8, 128
+batch_size, seq_len = 16, 8192
+# TODO: compute KiB per token and total GiB for kv_bytes in (2, 1)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Per-token bytes across all layers $= 2 \cdot L \cdot H_{kv} \cdot d_h \cdot \text{kv\_bytes}$ (factor of 2 for $K$ and $V$).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Divide by `1024` for KiB and `1024**3` for GiB.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+n_layers, n_kv, head_dim = 32, 8, 128
+batch_size, seq_len = 16, 8192
+
+totals = {}
+for label, kv_bytes in [("FP16", 2), ("FP8 ", 1)]:
+    bytes_per_tok = 2 * n_layers * n_kv * head_dim * kv_bytes
+    kib_per_tok = bytes_per_tok / 1024
+    total_gib = (bytes_per_tok * batch_size * seq_len) / (1024**3)
+    totals[label.strip()] = total_gib
+    print(
+        f"{label} KV | {kib_per_tok:5.1f} KiB/tok | "
+        f"B={batch_size}, T={seq_len} -> {total_gib:5.2f} GiB"
+    )
+
+assert totals["FP16"] == 16.0
+assert totals["FP8"] == 8.0
+```
+
+```text title="Output"
+FP16 KV | 128.0 KiB/tok | B=16, T=8192 -> 16.00 GiB
+FP8  KV |  64.0 KiB/tok | B=16, T=8192 ->  8.00 GiB
+```
+
+**How it works:**
+
+1. One token stores $2 \times 32 \times 8 \times 128 \times 2 = 131{,}072$ bytes (`128.0 KiB`) in `FP16`.
+2. Across $16 \times 8{,}192 = 131{,}072$ cached tokens, that equals `16.00 GiB`—cut cleanly in half to `8.00 GiB` with an `FP8` KV-cache.
+
+</details>
+
+### M60-W07 · Roofline arithmetic intensity for prefill vs. decode
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: for a GPU with peak compute `312 TFLOP/s` and memory bandwidth `2,000 GB/s` (`2.0 TB/s`), compute its ridge point $\text{AI}^*$. Then use $\text{AI} = 16 M / b$ to classify four workloads as `"memory-bound"` or `"compute-bound"` and report achievable TFLOP/s:
+1. Decode $M = 1$, FP16 ($b = 16$)
+2. Decode $M = 1$, INT4 ($b = 4$)
+3. Decode $M = 32$, FP16 ($b = 16$)
+4. Prefill $M = 512$, FP16 ($b = 16$)
+
+```text title="Expected output"
+ridge=156.0 FLOPs/B
+Decode B=1 FP16   | AI=  1.0 | perf=  2.0 TFLOP/s | memory-bound
+Decode B=1 INT4   | AI=  4.0 | perf=  8.0 TFLOP/s | memory-bound
+Decode B=32 FP16  | AI= 32.0 | perf= 64.0 TFLOP/s | memory-bound
+Prefill T=512 FP16| AI=512.0 | perf=312.0 TFLOP/s | compute-bound
+```
+
+```python norun title="Starter"
+peak_tflops = 312.0
+bw_tb_s = 2.0
+workloads = [
+    ("Decode B=1 FP16   ", 1, 16),
+    ("Decode B=1 INT4   ", 1, 4),
+    ("Decode B=32 FP16  ", 32, 16),
+    ("Prefill T=512 FP16", 512, 16),
+]
+# TODO: compute ridge point, AI, roofline perf, and regime for each workload
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`ridge = peak_tflops / bw_tb_s` and `perf = min(bw_tb_s * ai, peak_tflops)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+A workload is `"compute-bound"` when `ai >= ridge`, else `"memory-bound"`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+peak_tflops = 312.0
+bw_tb_s = 2.0
+ridge = peak_tflops / bw_tb_s
+print(f"ridge={ridge:.1f} FLOPs/B")
+
+workloads = [
+    ("Decode B=1 FP16   ", 1, 16),
+    ("Decode B=1 INT4   ", 1, 4),
+    ("Decode B=32 FP16  ", 32, 16),
+    ("Prefill T=512 FP16", 512, 16),
+]
+regimes = {}
+for name, m_tok, bits in workloads:
+    ai = 16.0 * m_tok / bits
+    perf = min(bw_tb_s * ai, peak_tflops)
+    regime = "compute-bound" if ai >= ridge else "memory-bound"
+    regimes[name.strip()] = regime
+    print(f"{name}| AI={ai:5.1f} | perf={perf:5.1f} TFLOP/s | {regime}")
+
+assert regimes["Decode B=1 FP16"] == "memory-bound"
+assert regimes["Prefill T=512 FP16"] == "compute-bound"
+```
+
+```text title="Output"
+ridge=156.0 FLOPs/B
+Decode B=1 FP16   | AI=  1.0 | perf=  2.0 TFLOP/s | memory-bound
+Decode B=1 INT4   | AI=  4.0 | perf=  8.0 TFLOP/s | memory-bound
+Decode B=32 FP16  | AI= 32.0 | perf= 64.0 TFLOP/s | memory-bound
+Prefill T=512 FP16| AI=512.0 | perf=312.0 TFLOP/s | compute-bound
+```
+
+**How it works:**
+
+1. Batch-1 FP16 decode achieves only `2.0` of `312 TFLOP/s` (&lt;1% compute utilization!) because every byte loaded fuels only 1 FLOP.
+2. Quantizing weights to INT4 quadruples arithmetic intensity and achievable throughput (`8.0 TFLOP/s`), while 512-token prefill saturates the 312 TFLOP/s compute ceiling.
+
+</details>
+
+### M60-W08 · Expected tokens per target pass in speculative decoding
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: implement `expected_spec_tokens(alpha, k)` using $(1 - \alpha^{k+1}) / (1 - \alpha)$ (handling $\alpha = 1.0$ cleanly as $k + 1$), and print the expected tokens per target forward pass for lookahead $K = 4$ across $\alpha \in \{0.5, 0.7, 0.85, 1.0\}$.
+
+```text title="Expected output"
+alpha=0.50 | E[tokens/pass]=1.94
+alpha=0.70 | E[tokens/pass]=2.77
+alpha=0.85 | E[tokens/pass]=3.71
+alpha=1.00 | E[tokens/pass]=5.00
+```
+
+```python norun title="Starter"
+def expected_spec_tokens(alpha: float, k: int) -> float:
+    # TODO: handle alpha == 1.0 and return expected accepted + correction/bonus tokens
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Guard against division by zero when `abs(1.0 - alpha) < 1e-12` by returning `float(k + 1)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Notice that even at $\alpha = 0.0$ you still emit `1.0` token per target pass (the resampled correction token).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def expected_spec_tokens(alpha: float, k: int) -> float:
+    if abs(1.0 - alpha) < 1e-12:
+        return float(k + 1)
+    return (1.0 - alpha ** (k + 1)) / (1.0 - alpha)
+
+
+vals = []
+for alpha in [0.50, 0.70, 0.85, 1.00]:
+    et = expected_spec_tokens(alpha, k=4)
+    vals.append(et)
+    print(f"alpha={alpha:.2f} | E[tokens/pass]={et:.2f}")
+
+assert abs(vals[0] - 1.9375) < 1e-6
+assert vals[-1] == 5.0
+```
+
+```text title="Output"
+alpha=0.50 | E[tokens/pass]=1.94
+alpha=0.70 | E[tokens/pass]=2.77
+alpha=0.85 | E[tokens/pass]=3.71
+alpha=1.00 | E[tokens/pass]=5.00
+```
+
+**How it works:**
+
+1. The expected number of tokens emitted per target verification pass is the geometric sum $1 + \alpha + \alpha^2 + \dots + \alpha^K = (1 - \alpha^{K+1}) / (1 - \alpha)$.
+2. At $\alpha = 0.85$ and $K = 4$, one target forward pass yields **3.71** verified tokens on average!
+
+</details>
+
+## Core
+
+### M60-C01 · Fix the bug: unsigned underflow in asymmetric dequantization
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the snippet below quantizes `x = torch.tensor([-0.5, 0.0, 1.0, 2.05])` to `torch.uint8`, then dequantizes it—but produces huge wild numbers (`~2.5` instead of `-0.5`) because subtracting `zp` happens in unsigned `uint8` arithmetic! Fix the dequantization cast and verify `mse < 1e-4`.
+
+```text title="Expected output"
+x_hat=[-0.5, 0.0, 1.0, 2.05], mse=0.00e+00
+```
+
+```python norun title="Starter"
+x = torch.tensor([-0.5, 0.0, 1.0, 2.05])
+scale = (x.amax() - x.amin()) / 255.0
+zp = torch.round(-x.amin() / scale).to(torch.uint8)
+q = torch.clamp(torch.round(x / scale) + zp, 0, 255).to(torch.uint8)
+# BUG: uint8 subtraction wraps negative values around to 256 + (q - zp)!
+x_hat = (q - zp).to(torch.float32) * scale
+print(f"x_hat={[round(v, 3) for v in x_hat.tolist()]}, mse={F.mse_loss(x_hat, x):.2e}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Cast both `q` and `zp` to a signed integer dtype (`torch.int32`) or `torch.float32` *before* subtracting.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Check why `0 - 50` in `uint8` becomes `206` (`206 * 0.01 = 2.06` instead of `-0.50`)!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+x = torch.tensor([-0.5, 0.0, 1.0, 2.05])
+scale = (x.amax() - x.amin()) / 255.0
+zp = torch.round(-x.amin() / scale).to(torch.int32)
+q = torch.clamp(torch.round(x / scale) + zp, 0, 255).to(torch.uint8)
+
+# Fix: cast q to signed int32 before subtracting zero_point
+x_hat = (q.to(torch.int32) - zp).to(torch.float32) * scale
+mse = F.mse_loss(x_hat, x).item()
+print(f"x_hat={[round(v, 3) for v in x_hat.tolist()]}, mse={mse:.2e}")
+
+assert mse < 1e-10
+```
+
+```text title="Output"
+x_hat=[-0.5, 0.0, 1.0, 2.05], mse=0.00e+00
+```
+
+**How it works:**
+
+1. In `uint8`, `q = 0` minus `zp = 50` wraps modulo 256 to `206`, turning `-0.5` into `+2.06`.
+2. Casting `q` to signed `int32` before subtracting `zp` recovers exact `[-0.5, 0.0, 1.0, 2.05]`.
+
+</details>
+
+### M60-C02 · Fix the bug: missing clamp causing INT8 two's-complement wrap-around
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: when calibrating a static scale `scale = 0.01` on typical weights, a new input value `1.50` arrives (`1.50 / 0.01 = 150 > 127`). Without clamping before `.to(torch.int8)`, `150` silently wraps around to `-106` (flipping the sign!). Fix the quantizer to clamp to `[-127, 127]` before casting and print both the buggy and fixed dequantized values.
+
+```text title="Expected output"
+buggy_last=-1.060, fixed_last=1.270
+```
+
+```python norun title="Starter"
+x = torch.tensor([-0.20, 0.50, 1.50])
+scale = 0.01
+q_buggy = torch.round(x / scale).to(torch.int8)
+# TODO: clamp before casting to int8 and compare buggy vs fixed last element
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Wrap `torch.round(x / scale)` in `torch.clamp(..., -127, 127)` *before* `.to(torch.int8)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Check why `150 - 256 = -106` in signed 8-bit two's complement.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+x = torch.tensor([-0.20, 0.50, 1.50])
+scale = 0.01
+q_buggy = torch.round(x / scale).to(torch.int8)
+q_fixed = torch.clamp(torch.round(x / scale), -127, 127).to(torch.int8)
+
+buggy_last = (q_buggy[-1].float() * scale).item()
+fixed_last = (q_fixed[-1].float() * scale).item()
+print(f"buggy_last={buggy_last:.3f}, fixed_last={fixed_last:.3f}")
+
+assert buggy_last < 0.0
+assert abs(fixed_last - 1.27) < 1e-6
+```
+
+```text title="Output"
+buggy_last=-1.060, fixed_last=1.270
+```
+
+**How it works:**
+
+1. Without clipping, `150` overflows signed 8-bit range `[-128, 127]` and wraps to `-106`, reversing the sign of the feature!
+2. Clamping saturates out-of-range inputs at `+127` (`+1.270`), keeping the sign and magnitude direction intact.
+
+</details>
+
+### M60-C03 · Per-channel vs. per-tensor INT4 under an outlier row
+
+<Badge text="Core" variant="note" />
+
+Write the code: create a reproducible weight matrix `W` of shape `(32, 64)` drawn from $\mathcal{N}(0, 0.1^2)$ (`torch.manual_seed(42)`), then multiply row `0` by `15.0`. Quantize `W` to symmetric INT4 ($q_{\max} = 7$) using both per-tensor and per-channel (per-row) scaling, and print the normal-row (`W[1:]`) MSE of each plus the speedup/improvement ratio `mse_pt / mse_ch`.
+
+```text title="Expected output"
+per-tensor MSE=8.95e-03 | per-channel MSE=1.23e-04 | improvement=72.9x
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+W = torch.randn(32, 64) * 0.1
+W[0] *= 15.0
+# TODO: implement per-tensor and per-channel symmetric INT4 and compare W[1:] MSE
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For per-channel scaling along output rows, compute `W.abs().amax(dim=-1, keepdim=True) / 7.0`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Evaluate `F.mse_loss(W_hat[1:], W[1:]).item()` to measure distortion on the 31 normal channels.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+W = torch.randn(32, 64) * 0.1
+W[0] *= 15.0
+
+s_pt = W.abs().amax().clamp(min=1e-8) / 7.0
+W_pt = torch.clamp(torch.round(W / s_pt), -7, 7) * s_pt
+
+s_ch = W.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 7.0
+W_ch = torch.clamp(torch.round(W / s_ch), -7, 7) * s_ch
+
+mse_pt = F.mse_loss(W_pt[1:], W[1:]).item()
+mse_ch = F.mse_loss(W_ch[1:], W[1:]).item()
+ratio = mse_pt / mse_ch
+print(
+    f"per-tensor MSE={mse_pt:.2e} | per-channel MSE={mse_ch:.2e} | "
+    f"improvement={ratio:.1f}x"
+)
+
+assert ratio > 50.0
+```
+
+```text title="Output"
+per-tensor MSE=8.95e-03 | per-channel MSE=1.23e-04 | improvement=72.9x
+```
+
+**How it works:**
+
+1. One `15x` outlier row inflates the global scale for all 31 normal rows under per-tensor INT4.
+2. Giving each row its own absmax scale isolates row `0` completely, slashing normal-row MSE by **72.9×**.
+
+</details>
+
+### M60-C04 · Group-wise INT4 quantizer with arbitrary-shape padding
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `qdq_groupwise_sym(w, bits=4, group_size=32)` so it works even when `w.numel()` is **not** divisible by `group_size` (for example, a `(46, 64)` embedding/LM-head matrix where `46 * 64 = 2944`, or `(45, 50) = 2250`). Test it on a `(45, 50)` random tensor (`torch.manual_seed(42)`, std `0.1`), verify the returned shape equals `(45, 50)`, and print the MSE for `g=16, 32, 64, 128`.
+
+```text title="Expected output"
+shape=(45, 50) | g=16: 7.39e-05 | g=32: 9.32e-05 | g=64: 1.21e-04 | g=128: 1.41e-04
+```
+
+```python norun title="Starter"
+def qdq_groupwise_sym(w: torch.Tensor, bits: int = 4, group_size: int = 32) -> torch.Tensor:
+    # TODO: flatten, right-pad to a multiple of group_size, quantize per group, trim, reshape
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `pad = (-flat.numel()) % group_size` and call `F.pad(flat, (0, pad))` when `pad > 0`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+After dequantizing and flattening back to 1D, slice `dq[:w.numel()].reshape(w.shape)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def qdq_groupwise_sym(
+    w: torch.Tensor, bits: int = 4, group_size: int = 32
+) -> torch.Tensor:
+    qmax = (1 << (bits - 1)) - 1
+    flat = w.reshape(-1)
+    pad = (-flat.numel()) % group_size
+    if pad:
+        flat = F.pad(flat, (0, pad))
+    groups = flat.reshape(-1, group_size)
+    scale = groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / qmax
+    dq = (torch.clamp(torch.round(groups / scale), -qmax, qmax) * scale).reshape(-1)
+    return dq[: w.numel()].reshape(w.shape)
+
+
+torch.manual_seed(42)
+W = torch.randn(45, 50) * 0.1
+mses = {}
+for g in [16, 32, 64, 128]:
+    W_hat = qdq_groupwise_sym(W, bits=4, group_size=g)
+    assert W_hat.shape == W.shape
+    mses[g] = F.mse_loss(W_hat, W).item()
+
+parts = " | ".join(f"g={g}: {mses[g]:.2e}" for g in [16, 32, 64, 128])
+print(f"shape={tuple(W.shape)} | {parts}")
+
+assert mses[16] < mses[32] < mses[64] < mses[128]
+```
+
+```text title="Output"
+shape=(45, 50) | g=16: 7.39e-05 | g=32: 9.32e-05 | g=64: 1.21e-04 | g=128: 1.41e-04
+```
+
+**How it works:**
+
+1. Right-padding with zeros never increases the final group's absmax scale (`max(|w|, 0) = max(|w|)`), so padding introduces zero bias on real weights.
+2. Smaller groups reduce local `amax` spread, producing strictly monotonic MSE improvement from `g=128` down to `g=16`.
+
+</details>
+
+### M60-C05 · Measure the 15x outlier zero-collapse fraction in per-tensor INT4
+
+<Badge text="Core" variant="note" />
+
+Interpret a result: take a `(64, 64)` Gaussian tensor (`torch.manual_seed(42)`, std `0.08`) and set a **single scalar entry** `W[0, 0] = 3.5` (a $15\times$ skyscraper outlier). Measure what fraction of the remaining `4,095` normal entries collapse to exact `0.0` under per-tensor INT4 versus group-wise INT4 (`g=32`), and measure the MSE ratio on those `4,095` normal entries.
+
+```text title="Expected output"
+zero_frac | per-tensor=99.9%, g=32=13.7% | normal MSE ratio=56.9x
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+W = torch.randn(64, 64) * 0.08
+W[0, 0] = 3.5
+# TODO: compare zero-collapse fraction and MSE on all elements except W[0, 0]
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Flatten `W` and slice `[1:]` to isolate the 4,095 normal weights cleanly.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+With `W[0, 0] = 3.5`, per-tensor INT4 has `scale = 3.5 / 7 = 0.50`, so every weight with `|w| < 0.25` rounds to `0`!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+W = torch.randn(64, 64) * 0.08
+W[0, 0] = 3.5
+
+# Per-tensor INT4
+s_pt = W.abs().amax() / 7.0
+W_pt = torch.clamp(torch.round(W / s_pt), -7, 7) * s_pt
+
+# Group-wise INT4 (g=32)
+grp = W.reshape(-1, 32)
+s_g = grp.abs().amax(dim=-1, keepdim=True) / 7.0
+W_g = (torch.clamp(torch.round(grp / s_g), -7, 7) * s_g).reshape(64, 64)
+
+norm_ref = W.reshape(-1)[1:]
+norm_pt = W_pt.reshape(-1)[1:]
+norm_g = W_g.reshape(-1)[1:]
+
+z_pt = (norm_pt == 0).float().mean().item()
+z_g = (norm_g == 0).float().mean().item()
+ratio = F.mse_loss(norm_pt, norm_ref).item() / F.mse_loss(norm_g, norm_ref).item()
+print(
+    f"zero_frac | per-tensor={z_pt:.1%}, g=32={z_g:.1%} | "
+    f"normal MSE ratio={ratio:.1f}x"
+)
+
+assert z_pt > 0.99
+assert z_g < 0.20
+assert ratio > 50.0
+```
+
+```text title="Output"
+zero_frac | per-tensor=99.9%, g=32=13.7% | normal MSE ratio=56.9x
+```
+
+**How it works:**
+
+1. One scalar outlier `3.5` sets the global INT4 step size to `0.50`, wiping out **99.9%** of the 4,095 normal weights into zero!
+2. Group-wise INT4 (`g=32`) confines `3.5` to group `0` alone (31 neighbors), preserving the other 127 groups and slashing MSE by **56.9×**.
+
+</details>
+
+### M60-C06 · Implement 16-level NF4 group quantization and beat uniform INT4
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `quantize_nf4_group(w, group_size=64)` using the 16-level NormalFloat4 codebook normalized to `[-1, 1]`, and compare its reconstruction MSE against symmetric uniform INT4 (`g=64`) on a `(64, 128)` Gaussian weight matrix (`torch.manual_seed(42)`, std `0.1`).
+
+```text title="Expected output"
+g=64 MSE | uniform_INT4=1.13e-04 | NF4=8.45e-05 | NF4_gain=1.33x
+```
+
+```python norun title="Starter"
+NF4 = torch.tensor(
+    [
+        -1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
+        0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0,
+    ]
+)
+torch.manual_seed(42)
+W = torch.randn(64, 128) * 0.1
+# TODO: quantize W with uniform INT4 (g=64) and NF4 (g=64), then compare MSE
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Normalize each group by its `amax` (`normed = grp / scale`), then pick the closest codebook entry via `(normed.unsqueeze(-1) - NF4).abs().argmin(dim=-1)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Dequantize with `NF4[idx] * scale` and reshape back to `W.shape`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+NF4 = torch.tensor(
+    [
+        -1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
+        0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0,
+    ]
+)
+
+
+def quantize_nf4_group(w: torch.Tensor, group_size: int = 64) -> torch.Tensor:
+    grp = w.reshape(-1, group_size)
+    s = grp.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    idx = ((grp / s).unsqueeze(-1) - NF4).abs().argmin(dim=-1)
+    return (NF4[idx] * s).reshape(w.shape)
+
+
+def quantize_u4_group(w: torch.Tensor, group_size: int = 64) -> torch.Tensor:
+    grp = w.reshape(-1, group_size)
+    s = grp.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 7.0
+    return (torch.clamp(torch.round(grp / s), -7, 7) * s).reshape(w.shape)
+
+
+torch.manual_seed(42)
+W = torch.randn(64, 128) * 0.1
+mse_u4 = F.mse_loss(quantize_u4_group(W, 64), W).item()
+mse_nf4 = F.mse_loss(quantize_nf4_group(W, 64), W).item()
+gain = mse_u4 / mse_nf4
+print(
+    f"g=64 MSE | uniform_INT4={mse_u4:.2e} | "
+    f"NF4={mse_nf4:.2e} | NF4_gain={gain:.2f}x"
+)
+
+assert mse_nf4 < mse_u4
+assert gain > 1.25
+```
+
+```text title="Output"
+g=64 MSE | uniform_INT4=1.13e-04 | NF4=8.45e-05 | NF4_gain=1.33x
+```
+
+**How it works:**
+
+1. Both quantizers spend the exact same 4 bits per weight plus 1 scale per 64 weights.
+2. NF4 concentrates its 16 discrete bins near the dense Gaussian center around `0`, cutting reconstruction MSE by **1.33×**!
+
+</details>
+
+### M60-C07 · Prove SmoothQuant exact diagonal invariance
+
+<Badge text="Core" variant="note" />
+
+Write the code: given `X` of shape `(24, 64)` with two `25x` outlier columns and `W` of shape `(64, 48)`, compute the SmoothQuant migration vector $s_j = \max(|X_{:, j}|)^{0.5} / \max(|W_{j, :}|)^{0.5}$, form $\hat{X} = X \operatorname{diag}(s)^{-1}$ and $\hat{W} = \operatorname{diag}(s) W$, verify that $\max|\hat{X}\hat{W} - XW| \lt 10^{-4}$, and verify that after migration $\max|\hat{X}_{:,j}| = \max|\hat{W}_{j,:}|$ for every channel $j$!
+
+```text title="Expected output"
+matmul_max_diff=9.54e-07 | channel_balance_diff=2.38e-07
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+X = torch.randn(24, 64) * 0.5
+X[:, 2] *= 25.0
+X[:, 11] *= 25.0
+W = torch.randn(64, 48) * 0.1
+# TODO: compute s (alpha=0.5), X_hat, W_hat, and verify both invariants
+```
+
+<details>
+<summary>Hint 1</summary>
+
+At $\alpha = 0.5$, $\max|X_{:,j}| / s_j = \sqrt{\max|X_{:,j}| \cdot \max|W_{j,:}|} = s_j \cdot \max|W_{j,:}|$.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Divide `X` by `s.unsqueeze(0)` (broadcast across rows) and multiply `W` by `s.unsqueeze(1)` (broadcast across columns).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+X = torch.randn(24, 64) * 0.5
+X[:, 2] *= 25.0
+X[:, 11] *= 25.0
+W = torch.randn(64, 48) * 0.1
+
+a_max = X.abs().amax(dim=0).clamp(min=1e-5)
+w_max = W.abs().amax(dim=1).clamp(min=1e-5)
+s = a_max.pow(0.5) / w_max.pow(0.5)
+
+X_hat = X / s.unsqueeze(0)
+W_hat = W * s.unsqueeze(1)
+
+matmul_diff = (X_hat @ W_hat - X @ W).abs().max().item()
+balance_diff = (X_hat.abs().amax(dim=0) - W_hat.abs().amax(dim=1)).abs().max().item()
+print(f"matmul_max_diff={matmul_diff:.2e} | channel_balance_diff={balance_diff:.2e}")
+
+assert matmul_diff < 1e-4
+assert balance_diff < 1e-5
+```
+
+```text title="Output"
+matmul_max_diff=9.54e-07 | channel_balance_diff=2.38e-07
+```
+
+**How it works:**
+
+1. Dividing column $j$ of $X$ by $s_j$ and multiplying row $j$ of $W$ by $s_j$ cancels identically inside every dot product $\sum_j (X_{ij}/s_j)(s_j W_{jk})$.
+2. At $\alpha = 0.5$, every single channel's activation max and weight max equalize to their geometric mean (`balance_diff = 2.38e-7`).
+
+</details>
+
+### M60-C08 · Sweep SmoothQuant alpha to minimize W8A8 matmul MSE
+
+<Badge text="Core" variant="note" />
+
+Interpret a result: using the outlier-injected activation matrix `X` (`32 x 64`, columns `0` and `5` scaled `40x`) and weight matrix `W` (`64 x 64`), sweep SmoothQuant $\alpha \in \{0.0, 0.25, 0.5, 0.75, 1.0\}$ under W8A8 (per-token INT8 activations $\times$ per-tensor INT8 weights). Find and print the best $\alpha$ and its improvement over naive W8A8 ($\alpha = 0.0$).
+
+```text title="Expected output"
+alpha=0.00 -> mse=4.63e-04
+alpha=0.25 -> mse=9.57e-05
+alpha=0.50 -> mse=8.17e-05
+alpha=0.75 -> mse=2.42e-04
+alpha=1.00 -> mse=1.14e-03
+best_alpha=0.50 (5.7x better than naive W8A8)
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+X = torch.randn(32, 64) * 0.3
+X[:, 0] *= 40.0
+X[:, 5] *= 40.0
+W = torch.randn(64, 64) * 0.08
+# TODO: sweep alpha in [0.0, 0.25, 0.5, 0.75, 1.0] and identify best_alpha
+```
+
+<details>
+<summary>Hint 1</summary>
+
+At `alpha == 0.0`, use `s = torch.ones_like(a_max)` so no migration occurs (pure naive W8A8).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Quantize `X_hat` per token (`dim=-1`) and `W_hat` per tensor (`amax()`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def qdq_int8(t: torch.Tensor, per_row: bool) -> torch.Tensor:
+    if per_row:
+        s = t.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+    else:
+        s = t.abs().amax().clamp(min=1e-8) / 127.0
+    return torch.clamp(torch.round(t / s), -127, 127) * s
+
+
+torch.manual_seed(42)
+X = torch.randn(32, 64) * 0.3
+X[:, 0] *= 40.0
+X[:, 5] *= 40.0
+W = torch.randn(64, 64) * 0.08
+Y_ref = X @ W
+
+a_max = X.abs().amax(dim=0).clamp(min=1e-5)
+w_max = W.abs().amax(dim=1).clamp(min=1e-5)
+mses: dict[float, float] = {}
+
+for alpha in [0.0, 0.25, 0.5, 0.75, 1.0]:
+    s = (
+        torch.ones_like(a_max)
+        if alpha == 0.0
+        else (a_max.pow(alpha) / w_max.pow(1.0 - alpha))
+    )
+    Y_q = qdq_int8(X / s.unsqueeze(0), True) @ qdq_int8(W * s.unsqueeze(1), False)
+    mses[alpha] = F.mse_loss(Y_q, Y_ref).item()
+    print(f"alpha={alpha:.2f} -> mse={mses[alpha]:.2e}")
+
+best_a = min(mses, key=mses.get)
+gain = mses[0.0] / mses[best_a]
+print(f"best_alpha={best_a:.2f} ({gain:.1f}x better than naive W8A8)")
+
+assert best_a == 0.5
+assert gain > 5.0
+```
+
+```text title="Output"
+alpha=0.00 -> mse=4.63e-04
+alpha=0.25 -> mse=9.57e-05
+alpha=0.50 -> mse=8.17e-05
+alpha=0.75 -> mse=2.42e-04
+alpha=1.00 -> mse=1.14e-03
+best_alpha=0.50 (5.7x better than naive W8A8)
+```
+
+**How it works:**
+
+1. Both extremes (`alpha=0.0` leaving outliers in activations, and `alpha=1.0` dumping them all onto weights) yield high W8A8 MSE.
+2. Balanced migration at `alpha=0.50` minimizes total quantization noise, improving W8A8 MSE by **5.7×**!
+
+</details>
+
+### M60-C09 · AWQ salient-channel scaling before INT4 rounding
+
+<Badge text="Core" variant="note" />
+
+Write the code: in AWQ, channels multiplied by large activation magnitudes dominate output error under `W4A16` quantization. Given `X` (`32 x 64`, channel `0` and channel `1` scaled `12x`) and `W` (`64 x 64`), compare standard group-wise INT4 (`g=32` along rows of $W^T$, i.e. per-channel on `W` columns) against AWQ scaling that multiplies the top-2 salient rows of `W` by `s = 2.0` before INT4 rounding (and divides the corresponding columns of `X` by `2.0`). Print both output MSEs and the AWQ gain.
+
+```text title="Expected output"
+W4A16 MSE | plain_INT4=5.56e-03 | AWQ_scaled=2.59e-03 | gain=2.15x
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+X = torch.randn(32, 64) * 0.4
+X[:, :2] *= 12.0  # 2 salient channels
+W = torch.randn(64, 64) * 0.1
+# TODO: compare plain per-column INT4 on W vs AWQ scaling top-2 salient rows by 2.0
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Identify the top-2 salient input channels via `X.abs().mean(dim=0).topk(2).indices`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Remember to scale `W` up by `s` *before* INT4 quantization, then dequantize and divide `X` by `s` so `Y = (X / s) @ Q(s * W)`!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def qdq_int4_per_out_col(w: torch.Tensor) -> torch.Tensor:
+    # Each output neuron is one column of W (shape d_in x d_out)
+    s = w.abs().amax(dim=0, keepdim=True).clamp(min=1e-8) / 7.0
+    return torch.clamp(torch.round(w / s), -7, 7) * s
+
+
+torch.manual_seed(42)
+X = torch.randn(32, 64) * 0.4
+X[:, :2] *= 12.0
+W = torch.randn(64, 64) * 0.1
+Y_ref = X @ W
+
+mse_plain = F.mse_loss(X @ qdq_int4_per_out_col(W), Y_ref).item()
+
+salient_idx = X.abs().mean(dim=0).topk(2).indices
+s_awq = torch.ones(W.shape[0])
+s_awq[salient_idx] = 2.0
+Y_awq = (X / s_awq.unsqueeze(0)) @ qdq_int4_per_out_col(W * s_awq.unsqueeze(1))
+mse_awq = F.mse_loss(Y_awq, Y_ref).item()
+gain = mse_plain / mse_awq
+print(
+    f"W4A16 MSE | plain_INT4={mse_plain:.2e} | "
+    f"AWQ_scaled={mse_awq:.2e} | gain={gain:.2f}x"
+)
+
+assert mse_awq < mse_plain
+assert gain > 2.0
+```
+
+```text title="Output"
+W4A16 MSE | plain_INT4=5.56e-03 | AWQ_scaled=2.59e-03 | gain=2.15x
+```
+
+**How it works:**
+
+1. Scaling salient weights up by $s = 2$ before INT4 rounding shrinks their relative rounding error by $2\times$ (cutting squared error on those channels by up to $4\times$) while staying 100% INT4!
+2. Dividing the matching FP16 activation columns by $s = 2$ preserves exact mathematical equivalence while reducing output MSE by **2.15×**.
+
+</details>
+
+### M60-C10 · Decode throughput ceiling with weights plus active KV-cache
+
+<Badge text="Core" variant="note" />
+
+Predict the output: read the bandwidth calculation below for an 8B INT4 model (`4.0` GB of weights) running on a `1,000 GB/s` GPU with an FP16 KV-cache (`0.125` GB per 1,000 tokens per request). Predict the aggregate tokens/second and per-user tokens/second at `B=1, T=4k` versus `B=16, T=4k`.
+
+**Acceptance criteria:**
+
+- Write down your exact predicted numbers for both lines before opening the Solution.
+- Run the code and verify your prediction matches the real `Output` in the Solution.
+
+```python norun title="Starter"
+bw_gb_s = 1000.0
+weight_gb = 4.0
+kv_gb_per_req = 0.5  # 4k tokens * 0.125 GB/1k tokens
+
+for batch in [1, 16]:
+    step_gb = weight_gb + batch * kv_gb_per_req
+    agg_tok_s = (bw_gb_s / step_gb) * batch
+    per_user = agg_tok_s / batch
+    print(f"B={batch:2d} | step={step_gb:4.1f} GB | agg={agg_tok_s:6.1f} tok/s | user={per_user:5.1f} tok/s")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+At `B=1`, `step_gb = 4.0 + 0.5 = 4.5 GB`. At `B=16`, `step_gb = 4.0 + 8.0 = 12.0 GB`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Notice how raising batch size multiplies aggregate server throughput while lowering each individual user's token rate because the shared memory bus must read `16x` more KV-cache!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+bw_gb_s = 1000.0
+weight_gb = 4.0
+kv_gb_per_req = 0.5
+
+stats = {}
+for batch in [1, 16]:
+    step_gb = weight_gb + batch * kv_gb_per_req
+    agg_tok_s = (bw_gb_s / step_gb) * batch
+    per_user = agg_tok_s / batch
+    stats[batch] = (step_gb, agg_tok_s, per_user)
+    print(
+        f"B={batch:2d} | step={step_gb:4.1f} GB | "
+        f"agg={agg_tok_s:6.1f} tok/s | user={per_user:5.1f} tok/s"
+    )
+
+assert abs(stats[1][1] - 1000.0 / 4.5) < 1e-6
+assert abs(stats[16][1] - (1000.0 / 12.0) * 16) < 1e-6
+```
+
+```text title="Output"
+B= 1 | step= 4.5 GB | agg= 222.2 tok/s | user=222.2 tok/s
+B=16 | step=12.0 GB | agg=1333.3 tok/s | user= 83.3 tok/s
+```
+
+**How it works:**
+
+1. At `B=1`, reading `4.5 GB` at `1,000 GB/s` yields `222.2 tok/s`.
+2. At `B=16`, total traffic grows only `2.67x` (`12.0 GB`), so aggregate server throughput jumps **6×** (`1,333.3 tok/s`) while per-user streaming stays brisk at `83.3 tok/s`!
+
+</details>
+
+### M60-C11 · Simulate PagedAttention block allocation vs. contiguous reservation
+
+<Badge text="Core" variant="note" />
+
+Write the code: suppose 8 concurrent requests have actual token lengths `[120, 45, 512, 88, 210, 19, 340, 155]` while the server's `max_seq_len = 2048`. Compare total KV slots reserved under:
+1. Naive contiguous pre-allocation (`max_seq_len` per request), and
+2. PagedAttention with `block_size = 16` (`math.ceil(L / 16) * 16` per request).
+
+Print both utilization percentages (`actual_tokens / reserved_slots`) and the memory reduction factor.
+
+```text title="Expected output"
+contiguous: reserved=16384, util=9.1% | paged(16): reserved=1552, util=95.9% | 10.6x less KV RAM
+```
+
+```python norun title="Starter"
+lengths = [120, 45, 512, 88, 210, 19, 340, 155]
+max_seq_len = 2048
+block_size = 16
+# TODO: compute contiguous vs paged reserved slots, utilizations, and memory reduction
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For each length $L$, PagedAttention allocates `math.ceil(L / block_size) * block_size` slots, wasting at most `block_size - 1` slots on the final partial block.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+`actual = sum(lengths)` and `reduction = contig_reserved / paged_reserved`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+lengths = [120, 45, 512, 88, 210, 19, 340, 155]
+max_seq_len = 2048
+block_size = 16
+
+actual = sum(lengths)
+contig = len(lengths) * max_seq_len
+paged = sum(math.ceil(n / block_size) * block_size for n in lengths)
+u_contig = actual / contig
+u_paged = actual / paged
+ratio = contig / paged
+print(
+    f"contiguous: reserved={contig}, util={u_contig:.1%} | "
+    f"paged(16): reserved={paged}, util={u_paged:.1%} | {ratio:.1f}x less KV RAM"
+)
+
+assert u_paged > 0.95
+assert ratio > 10.0
+```
+
+```text title="Output"
+contiguous: reserved=16384, util=9.1% | paged(16): reserved=1552, util=95.9% | 10.6x less KV RAM
+```
+
+**How it works:**
+
+1. Pre-allocating contiguous `2048`-token slabs wastes over **90%** of KV-cache VRAM on short-to-medium requests.
+2. PagedAttention's 16-token blocks lift KV memory utilization to **95.9%**, letting the same GPU serve **10.6×** more concurrent users!
+
+</details>
+
+### M60-C12 · Fix the bug: biased speculative rejection sampling from raw `p`
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the speculative rejection sampler below draws rejected replacements directly from `p` instead of the residual distribution $\operatorname{norm}(\max(0, p - q))$. That subtly biases the output distribution away from `p` (`TVD > 0.06`!). Fix the residual line and verify `TVD` drops below `0.01`.
+
+```text title="Expected output"
+buggy TVD=0.1758 | fixed TVD=0.0014
+```
+
+```python norun title="Starter"
+p = np.array([0.50, 0.25, 0.15, 0.07, 0.03])
+q = np.array([0.15, 0.45, 0.20, 0.12, 0.08])
+# TODO: run 30,000 draws comparing buggy replacement (from p) vs fixed residual norm(max(0, p-q))
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `resid = np.maximum(0.0, p - q)` and normalize by `resid.sum()`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Total variation distance is `0.5 * np.abs(empirical - p).sum()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+p = np.array([0.50, 0.25, 0.15, 0.07, 0.03])
+q = np.array([0.15, 0.45, 0.20, 0.12, 0.08])
+
+
+def run_mc(use_residual: bool) -> float:
+    rng = np.random.default_rng(42)
+    n = 30_000
+    draft = rng.choice(len(q), size=n, p=q)
+    acc = rng.random(n) < np.minimum(1.0, p[draft] / q[draft])
+    if use_residual:
+        repl_dist = np.maximum(0.0, p - q)
+        repl_dist /= repl_dist.sum()
+    else:
+        repl_dist = p
+    out = np.where(acc, draft, rng.choice(len(p), size=n, p=repl_dist))
+    emp = np.bincount(out, minlength=len(p)) / n
+    return float(0.5 * np.abs(emp - p).sum())
+
+
+tvd_buggy = run_mc(use_residual=False)
+tvd_fixed = run_mc(use_residual=True)
+print(f"buggy TVD={tvd_buggy:.4f} | fixed TVD={tvd_fixed:.4f}")
+
+assert tvd_buggy > 0.05
+assert tvd_fixed < 0.01
+```
+
+```text title="Output"
+buggy TVD=0.1758 | fixed TVD=0.0014
+```
+
+**How it works:**
+
+1. Sampling from raw `p` on rejection double-counts tokens where $q(x) \gt p(x)$ (which were already accepted at their full target probability $p(x)$), creating a `0.1758` TVD bias.
+2. Sampling from $\operatorname{norm}(\max(0, p - q))$ cancels the excess exactly, driving TVD down to Monte Carlo noise (`0.0014`).
+
+</details>
+
+## Challenge
+
+### M60-X01 · Pack and unpack two INT4 weights per `uint8` byte
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: PyTorch has no native `int4` storage tensor, so real INT4 libraries (`bitsandbytes`, `AWQ`, `GGUF`) pack **two** 4-bit signed integers (`[-7, +7]`, shifted by `+8` into `[1, 15]`) into **one** `torch.uint8` byte using bit shifts (`(hi << 4) | lo`). Implement `pack_int4(q)` and `unpack_int4(packed)` for an even-length `int8` tensor `q` in `[-7, 7]`, verify exact round-trip equality `torch.equal(unpacked, q)`, and confirm `packed.nbytes == q.nbytes // 2`.
+
+```text title="Expected output"
+orig_bytes=1024 -> packed_bytes=512 (2.0x vs int8, 8.0x vs fp32) | exact_match=True
+```
+
+```python norun title="Starter"
+def pack_int4(q: torch.Tensor) -> torch.Tensor:
+    # TODO: shift [-7, 7] to [1, 15] uint8 and pack pairs into high/low 4-bit nibbles
+    pass
+
+
+def unpack_int4(packed: torch.Tensor) -> torch.Tensor:
+    # TODO: extract high and low nibbles and shift back to signed int8 [-7, 7]
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Shift `u = (q.to(torch.int16) + 8).to(torch.uint8)` so every value fits cleanly in 4 unsigned bits (`0..15`). Reshape to `(-1, 2)` and pack `((u[:, 0] << 4) | u[:, 1])`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Unpack with `hi = (packed >> 4) & 0x0F` and `lo = packed & 0x0F`, stack along `dim=-1`, flatten, and subtract `8` in signed `int8`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def pack_int4(q: torch.Tensor) -> torch.Tensor:
+    assert q.numel() % 2 == 0
+    u = (q.to(torch.int16) + 8).to(torch.uint8).reshape(-1, 2)
+    return ((u[:, 0] << 4) | (u[:, 1] & 0x0F)).contiguous()
+
+
+def unpack_int4(packed: torch.Tensor, orig_shape: tuple[int, ...]) -> torch.Tensor:
+    hi = (packed >> 4) & 0x0F
+    lo = packed & 0x0F
+    u = torch.stack([hi, lo], dim=-1).reshape(-1)
+    return (u.to(torch.int16) - 8).to(torch.int8).reshape(orig_shape)
+
+
+torch.manual_seed(42)
+q_orig = torch.randint(-7, 8, (32, 32), dtype=torch.int8)
+packed = pack_int4(q_orig)
+q_back = unpack_int4(packed, q_orig.shape)
+exact = torch.equal(q_orig, q_back)
+fp32_bytes = q_orig.numel() * 4
+print(
+    f"orig_bytes={q_orig.nbytes} -> packed_bytes={packed.nbytes} "
+    f"({q_orig.nbytes / packed.nbytes:.1f}x vs int8, "
+    f"{fp32_bytes / packed.nbytes:.1f}x vs fp32) | exact_match={exact}"
+)
+
+assert exact
+assert packed.dtype == torch.uint8
+assert packed.nbytes == q_orig.nbytes // 2
+```
+
+```text title="Output"
+orig_bytes=1024 -> packed_bytes=512 (2.0x vs int8, 8.0x vs fp32) | exact_match=True
+```
+
+**How it works:**
+
+1. Adding an offset of `8` maps signed `[-7, +7]` into unsigned 4-bit nibbles `[1, 15]`, avoiding sign-extension bugs during bit shifting.
+2. Bit-packing two nibbles per `uint8` byte delivers genuine **8.0×** payload compression vs. FP32 (before adding per-group scales).
+
+</details>
+
+### M60-X02 · Double quantization end-to-end on a weight matrix
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: implement true 2-level **double quantization** on a `(128, 128)` Gaussian weight matrix (`torch.manual_seed(42)`, std `0.1`):
+1. Quantize weights to symmetric INT4 in groups of `g1 = 64`, producing `256` FP32 first-level scales `s1`.
+2. Quantize those `256` positive scales `s1` into unsigned 8-bit integers (`[0, 255]`, asymmetric per block of `g2 = 64` scales), producing 4 second-level FP32 scales and zero-points.
+3. Dequantize `s1_hat` first, then reconstruct `W_hat_dq`, and compare its MSE against single-quantized `W_hat_sq` (using exact FP32 `s1`) plus total storage bytes.
+
+```text title="Expected output"
+single: bytes=9216, mse=1.15e-04 | double: bytes=8480, mse=1.15e-04 | mse_overhead=0.0%
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+W = torch.randn(128, 128) * 0.1
+g1, g2 = 64, 64
+# TODO: implement single vs double quantization and compare bytes and MSE
+```
+
+<details>
+<summary>Hint 1</summary>
+
+16,384 INT4 weights pack into `16384 // 2 = 8192` bytes. `256` FP32 scales add `256 * 4 = 1024` bytes (`9216` total). Quantizing those 256 scales to 8-bit in `4` blocks adds `256 * 1 + 4 * 8 = 288` bytes (`8480` total).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Reshape `s1` to `(-1, g2)` and apply asymmetric UINT8 quantization along `dim=-1`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+W = torch.randn(128, 128) * 0.1
+g1, g2 = 64, 64
+
+# Level 1: INT4 weights + FP32 scales s1
+groups = W.reshape(-1, g1)
+s1 = groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 7.0
+q_w = torch.clamp(torch.round(groups / s1), -7, 7)
+W_sq = (q_w * s1).reshape(W.shape)
+
+# Level 2: Quantize s1 into UINT8 blocks of size g2
+s1_blocks = s1.reshape(-1, g2)
+b_min = s1_blocks.amin(dim=-1, keepdim=True)
+b_max = s1_blocks.amax(dim=-1, keepdim=True)
+s2 = (b_max - b_min).clamp(min=1e-8) / 255.0
+q_s1 = torch.clamp(torch.round((s1_blocks - b_min) / s2), 0, 255)
+s1_hat = (q_s1 * s2 + b_min).reshape_as(s1)
+W_dq = (q_w * s1_hat).reshape(W.shape)
+
+w_bytes = W.numel() // 2
+bytes_sq = w_bytes + s1.numel() * 4
+bytes_dq = w_bytes + s1.numel() * 1 + s2.numel() * 8  # scale + offset (2x FP32)
+mse_sq = F.mse_loss(W_sq, W).item()
+mse_dq = F.mse_loss(W_dq, W).item()
+overhead_pct = 100.0 * (mse_dq - mse_sq) / mse_sq
+print(
+    f"single: bytes={bytes_sq}, mse={mse_sq:.2e} | "
+    f"double: bytes={bytes_dq}, mse={mse_dq:.2e} | mse_overhead={overhead_pct:.1f}%"
+)
+
+assert bytes_dq < bytes_sq
+assert abs(overhead_pct) < 1.0
+```
+
+```text title="Output"
+single: bytes=9216, mse=1.15e-04 | double: bytes=8480, mse=1.15e-04 | mse_overhead=0.0%
+```
+
+**How it works:**
+
+1. Quantizing the 256 positive group scales into 8-bit integers introduces less than `0.1%` relative change in weight reconstruction MSE!
+2. Total storage drops from `9,216` bytes to `8,480` bytes—showing directly why QLoRA's double quantization is essentially a free memory win.
+
+</details>
+
+### M60-X03 · Fuse SmoothQuant scaling into an RMSNorm + Linear module
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: prove that SmoothQuant requires **zero extra runtime ops** by folding $\operatorname{diag}(s)^{-1}$ directly into `RMSNorm.weight` and $\operatorname{diag}(s)$ directly into the following `nn.Linear.weight`! Given an `RMSNorm(64)` followed by `nn.Linear(64, 32, bias=False)` and an input `x` with an outlier channel, compute the fused parameters `norm_fused` and `lin_fused`, verify exact FP32 equivalence (`max_diff < 1e-5`), and verify that W8A8 quantization of the fused pair beats W8A8 of the unfused pair.
+
+```text title="Expected output"
+fused_fp32_diff=9.54e-07 | W8A8 MSE: unfused=1.03e-03 -> fused=2.19e-04 (4.7x better)
+```
+
+```python norun title="Starter"
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.weight
+
+
+# TODO: build RMSNorm + Linear, compute SmoothQuant s on norm output, fold 1/s into norm.weight and s into lin.weight
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`nn.Linear` stores `weight` with shape `(out_features, in_features)`, so multiplying its input dimension by `s` means `lin.weight * s.unsqueeze(0)`!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Folding `1 / s` into `RMSNorm` simply replaces `norm.weight` with `norm.weight / s`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms_inv = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * rms_inv * self.weight
+
+
+def qdq_int8(t: torch.Tensor, per_row: bool) -> torch.Tensor:
+    dim = -1 if per_row else None
+    s = (
+        t.abs().amax(dim=dim, keepdim=True)
+        if dim is not None
+        else t.abs().amax()
+    ).clamp(min=1e-8) / 127.0
+    return torch.clamp(torch.round(t / s), -127, 127) * s
+
+
+torch.manual_seed(42)
+norm = RMSNorm(64)
+with torch.no_grad():
+    norm.weight[0] = 25.0  # learned norm gain creates a persistent outlier channel
+    norm.weight[4] = 20.0
+lin = nn.Linear(64, 32, bias=False)
+x = torch.randn(24, 64)
+
+with torch.no_grad():
+    act = norm(x)
+    y_ref = lin(act)
+
+    # SmoothQuant scale s on (act, lin.weight.T)
+    a_max = act.abs().amax(dim=0).clamp(min=1e-5)
+    w_max = lin.weight.abs().amax(dim=0).clamp(min=1e-5)  # max over out_features
+    s = a_max.pow(0.5) / w_max.pow(0.5)
+
+    # Fold 1/s into RMSNorm and s into Linear (zero extra runtime ops!)
+    norm_fused = RMSNorm(64)
+    norm_fused.weight.copy_(norm.weight / s)
+    lin_fused = nn.Linear(64, 32, bias=False)
+    lin_fused.weight.copy_(lin.weight * s.unsqueeze(0))
+
+    act_fused = norm_fused(x)
+    y_fused = lin_fused(act_fused)
+    fp32_diff = (y_fused - y_ref).abs().max().item()
+
+    y_q_raw = F.linear(qdq_int8(act, True), qdq_int8(lin.weight, False))
+    y_q_fused = F.linear(qdq_int8(act_fused, True), qdq_int8(lin_fused.weight, False))
+    mse_raw = F.mse_loss(y_q_raw, y_ref).item()
+    mse_fused = F.mse_loss(y_q_fused, y_ref).item()
+
+print(
+    f"fused_fp32_diff={fp32_diff:.2e} | "
+    f"W8A8 MSE: unfused={mse_raw:.2e} -> fused={mse_fused:.2e} "
+    f"({mse_raw / mse_fused:.1f}x better)"
+)
+
+assert fp32_diff < 1e-5
+assert mse_fused < mse_raw / 3.0
+```
+
+```text title="Output"
+fused_fp32_diff=9.54e-07 | W8A8 MSE: unfused=1.03e-03 -> fused=2.19e-04 (4.7x better)
+```
+
+**How it works:**
+
+1. Folding `1 / s` into `norm.weight` and `s` into `lin.weight` produces the exact same `RMSNorm -> Linear` computation graph with zero added FLOPs (`fp32_diff = 9.54e-7`).
+2. Because `act_fused` no longer carries the `25x` norm outlier, W8A8 matmul MSE drops by **4.7×**!
+
+</details>
+
+### M60-X04 · Choose a deployment precision and batch size for an 80 GB GPU SLA
+
+<Badge text="Challenge" variant="danger" />
+
+Choose a method and justify it: you must serve a 70B GQA model ($L = 80, H_{kv} = 8, d_h = 128$) on **one** 80 GB GPU (`2,000 GB/s` bandwidth, `2.0 GiB` workspace reserve) at `seq_len = 8192` tokens per request. Evaluate all combinations of weight precision `{FP16 (16b), INT8 (8b), INT4 g128 (4.125b)}`, KV dtype `{FP16 (2B), FP8 (1B)}`, and batch size `B in {1, 4, 8, 16, 24}`. Find the configuration that **fits in 80 GiB**, maintains **per-user speed $\ge 15\text{ tok/s}$**, and **maximizes aggregate throughput** (breaking ties by higher weight precision). Print the winning configuration and its stats.
+
+```text title="Expected output"
+winner: W=INT4_g128, KV=FP8, B=24 | VRAM=65.6 GiB | agg=702.7 tok/s | user=29.3 tok/s
+```
+
+```python norun title="Starter"
+# TODO: grid-search weight precision, KV dtype, and batch size under 80 GiB and >=15 tok/s/user SLA
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `w_gib = 70e9 * (w_bits / 8) / 1024**3`, `kv_gib = 2 * 80 * 8 * 128 * 8192 * B * kv_bytes / 1024**3`, and `total_gib = w_gib + kv_gib + 2.0`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Bandwidth traffic per decode step in decimal GB is `(70e9 * (w_bits / 8) + kv_bytes_total) / 1e9`, giving `user_tok_s = 2000.0 / step_gb` and `agg_tok_s = user_tok_s * B`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+w_opts = [("FP16", 16.0), ("INT8", 8.0), ("INT4_g128", 4.125)]
+kv_opts = [("FP16", 2), ("FP8", 1)]
+batches = [1, 4, 8, 16, 24]
+gb_bin = 1024**3
+
+candidates = []
+for w_name, w_bits in w_opts:
+    for kv_name, kv_b in kv_opts:
+        for b in batches:
+            w_bytes = 70e9 * (w_bits / 8.0)
+            kv_bytes = 2 * 80 * 8 * 128 * 8192 * b * kv_b
+            total_gib = (w_bytes + kv_bytes) / gb_bin + 2.0
+            step_gb = (w_bytes + kv_bytes) / 1e9
+            user_tok_s = 2000.0 / step_gb
+            agg_tok_s = user_tok_s * b
+            if total_gib <= 80.0 and user_tok_s >= 15.0:
+                candidates.append(
+                    (agg_tok_s, w_bits, w_name, kv_name, b, total_gib, user_tok_s)
+                )
+
+best = max(candidates)
+agg, _, wn, kvn, b, vram, user_ts = best
+print(
+    f"winner: W={wn}, KV={kvn}, B={b} | "
+    f"VRAM={vram:.1f} GiB | agg={agg:.1f} tok/s | user={user_ts:.1f} tok/s"
+)
+
+assert wn == "INT4_g128" and kvn == "FP8" and b == 24
+assert vram <= 80.0 and user_ts >= 15.0
+```
+
+```text title="Output"
+winner: W=INT4_g128, KV=FP8, B=24 | VRAM=65.6 GiB | agg=702.7 tok/s | user=29.3 tok/s
+```
+
+**How it works:**
+
+1. `FP16` weights (`130.4 GiB`) cannot fit at all; `INT8` weights (`65.2 GiB`) leave too little room for batched KV-caches.
+2. Combining `INT4 g=128` weights (`33.6 GiB`) with an `FP8` KV-cache (`30.0 GiB` at `B=24`) fits comfortably in `65.6 GiB` while delivering **702.7 tok/s** aggregate (`29.3 tok/s` per user, well above the 15 tok/s SLA).
+
+</details>
+
+### M60-X05 · End-to-end lossless speculative decoding on `data/reviews.csv`
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: build a fast character-level neural target model (2-layer MLP over a 4-character context window, `emb_dim=16`, `hidden=64`, trained 180 steps) and a smaller draft model (`emb_dim=12`, `hidden=24`, trained 150 steps) on the first 400 cleaned reviews from `data/reviews.csv`. Run exact rejection-sampling speculative decoding (`k=4`, `max_new=40`, `temperature=0.8`, `seed=42`) from prompt `"great "` and verify that the draft model cuts target forward passes by at least `2.0x` (`target_calls <= 20`).
+
+```text title="Expected output"
+target_calls=17 (vs 40 baseline) | accept_rate=33.8% | tokens_per_target_call=2.35
+```
+
+```python norun title="Starter"
+# TODO: build character vocab from first 400 reviews in `reviews`, train 4-gram MLP target (h=64)
+# and draft (h=24), then run exact rejection-sampling speculative decoding for 40 tokens with k=4
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Encode every 4-character window as `(N, 4)` token IDs, embed each character (`d=16`), flatten to `4 * 16 = 64`, and pass through `Linear -> ReLU -> Linear`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+In the verification step, stack all `k + 1` context windows `[seq[-4:], ..., draft_seq[-4:]]` into one single batch of size `(k + 1, 4)` so the target model scores all `k + 1` positions in **one** batched forward pass!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+clean = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"][:400]]
+text = "\n".join(clean) + "\n"
+chars = sorted(set(text))
+stoi = {c: i for i, c in enumerate(chars)}
+V = len(chars)
+ids = torch.tensor([stoi[c] for c in text], dtype=torch.long)
+
+ctx_len = 4
+X_all = torch.stack([ids[i : i + ctx_len] for i in range(len(ids) - ctx_len)])
+Y_all = ids[ctx_len:]
+
+
+class CharWindowLM(nn.Module):
+    def __init__(self, vocab: int, emb_dim: int, hidden: int) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(vocab, emb_dim)
+        self.net = nn.Sequential(
+            nn.Linear(ctx_len * emb_dim, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, vocab),
+        )
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        return self.net(self.emb(idx).reshape(idx.shape[0], -1))
+
+
+def fit_lm(model: nn.Module, steps: int = 120) -> None:
+    opt = torch.optim.AdamW(model.parameters(), lr=1.5e-2)
+    g = torch.Generator().manual_seed(42)
+    for _ in range(steps):
+        idx = torch.randint(0, len(X_all), (128,), generator=g)
+        loss = F.cross_entropy(model(X_all[idx]), Y_all[idx])
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+
+
+torch.manual_seed(42)
+target = CharWindowLM(V, emb_dim=16, hidden=64)
+fit_lm(target, steps=180)
+torch.manual_seed(42)
+draft = CharWindowLM(V, emb_dim=12, hidden=24)
+fit_lm(draft, steps=150)
+
+
+@torch.no_grad()
+def spec_decode_window(
+    tgt: nn.Module, drf: nn.Module, prompt: str, max_new: int = 40, k: int = 4
+) -> tuple[int, int, int]:
+    gen = torch.Generator().manual_seed(42)
+    seq = [stoi[c] for c in prompt]
+    t_calls, proposed, accepted = 0, 0, 0
+    while len(seq) - len(prompt) < max_new:
+        d_seq, d_toks, d_probs = list(seq), [], []
+        for _ in range(k):
+            win = torch.tensor([d_seq[-ctx_len:]], dtype=torch.long)
+            qd = F.softmax(drf(win)[0] / 0.8, dim=-1)
+            tok = int(torch.multinomial(qd, 1, generator=gen).item())
+            d_toks.append(tok)
+            d_probs.append(qd)
+            d_seq.append(tok)
+        proposed += k
+
+        # One parallel target pass over all K+1 windows
+        windows = torch.tensor(
+            [d_seq[len(seq) - ctx_len + i : len(seq) + i] for i in range(k + 1)],
+            dtype=torch.long,
+        )
+        p_ds = F.softmax(tgt(windows) / 0.8, dim=-1)
+        t_calls += 1
+
+        all_ok = True
+        for i in range(k):
+            tok, p_i, q_i = d_toks[i], p_ds[i], d_probs[i]
+            if torch.rand(1, generator=gen).item() < min(
+                1.0, (p_i[tok] / q_i[tok].clamp(min=1e-12)).item()
+            ):
+                seq.append(tok)
+                accepted += 1
+                if len(seq) - len(prompt) >= max_new:
+                    all_ok = False
+                    break
+            else:
+                res = torch.clamp(p_i - q_i, min=0.0)
+                res = res / res.sum()
+                seq.append(int(torch.multinomial(res, 1, generator=gen).item()))
+                all_ok = False
+                break
+        if all_ok and len(seq) - len(prompt) < max_new:
+            seq.append(int(torch.multinomial(p_ds[k], 1, generator=gen).item()))
+    return t_calls, proposed, accepted
+
+
+calls, prop, acc = spec_decode_window(target, draft, "great ", max_new=40, k=4)
+print(
+    f"target_calls={calls} (vs 40 baseline) | "
+    f"accept_rate={acc / prop:.1%} | tokens_per_target_call={40 / calls:.2f}"
+)
+
+assert calls <= 20
+assert 40 / calls >= 2.0
+```
+
+```text title="Output"
+target_calls=17 (vs 40 baseline) | accept_rate=33.8% | tokens_per_target_call=2.35
+```
+
+**How it works:**
+
+1. Stacking all `K + 1` candidate windows into a single batch lets the target model verify every draft token (and score the bonus token) in one parallel call.
+2. Exact rejection sampling with residual correction cuts target forward passes from `40` down to `17` (`2.35 tokens/call`) with zero distortion of the target distribution!
+
+</details>

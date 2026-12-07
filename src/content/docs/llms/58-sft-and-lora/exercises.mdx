@@ -1,0 +1,1953 @@
+---
+title: "58. Supervised fine-tuning and LoRA — Exercises"
+description: 25 graded exercises covering chat templates, -100 prompt loss masking, block-diagonal sequence packing, LoRA from scratch, target modules, adapter merging, hot-swapping, DoRA, and QLoRA memory math.
+sidebar:
+  order: 2
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Practice every concept from [module 58](/llms/58-sft-and-lora/) across 8 warm-up, 12 core, and 5 challenge problems. Each exercise runs in a fresh namespace after the shared setup block below.
+
+## Setup
+
+```python setup
+import copy
+import math
+import re
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv", keep_default_na=False)
+```
+
+## Warm-up
+
+### M58-W01 · Format a ChatML turn with role markers
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: build a helper `format_chat_turn(prompt_ids, reply_ids, user_id, asst_id, eos_id)` that wraps `prompt_ids` and `reply_ids` into `[user_id, *prompt_ids, asst_id, *reply_ids, eos_id]`. Test it on `prompt_ids = [10, 11, 12]` and `reply_ids = [20]` with `user_id=1, asst_id=2, eos_id=3`, and print the resulting list and its length.
+
+```text title="Expected output"
+tokens=[1, 10, 11, 12, 2, 20, 3], length=7
+```
+
+```python norun title="Starter"
+def format_chat_turn(
+    prompt_ids: list[int],
+    reply_ids: list[int],
+    user_id: int = 1,
+    asst_id: int = 2,
+    eos_id: int = 3,
+) -> list[int]:
+    # TODO: assemble [user_id, *prompt_ids, asst_id, *reply_ids, eos_id]
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Concatenate lists with `+` so every atomic special token sits at its exact boundary.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Remember that `eos_id` goes at the very end after `reply_ids`, never before `asst_id`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def format_chat_turn(
+    prompt_ids: list[int],
+    reply_ids: list[int],
+    user_id: int = 1,
+    asst_id: int = 2,
+    eos_id: int = 3,
+) -> list[int]:
+    return [user_id] + list(prompt_ids) + [asst_id] + list(reply_ids) + [eos_id]
+
+
+toks = format_chat_turn([10, 11, 12], [20])
+print(f"tokens={toks}, length={len(toks)}")
+assert toks == [1, 10, 11, 12, 2, 20, 3]
+assert toks[-1] == 3
+```
+
+```text title="Output"
+tokens=[1, 10, 11, 12, 2, 20, 3], length=7
+```
+
+**How it works:**
+
+1. Wrapping `prompt_ids` between `user_id` and `asst_id` tells the decoder where user text starts and ends.
+2. Appending `eos_id` after `reply_ids` gives the model an explicit stop target.
+
+</details>
+
+### M58-W02 · Build a `-100` prompt loss mask
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: given `prompt = [1, 10, 11, 12, 2]` (ending in `<|assistant|>`) and `reply = [20, 21, 3]` (ending in `<|eos|>`), form the full sequence `full = prompt + reply`, shift it into `x_in = full[:-1]` and `y_masked` where every prompt position in `y` is `-100` and every reply token (including `<|eos|>`) is kept. Print `x_in`, `y_masked`, and the count of supervised tokens.
+
+```text title="Expected output"
+x_in=[1, 10, 11, 12, 2, 20, 21]
+y_masked=[-100, -100, -100, -100, 20, 21, 3]
+supervised=3
+```
+
+```python norun title="Starter"
+prompt = [1, 10, 11, 12, 2]
+reply = [20, 21, 3]
+# TODO: construct x_in and y_masked with -100 on prompt targets
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Because `y` shifts left by 1 relative to `full`, there are `len(prompt) - 1` masked prompt targets before `reply` begins.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Check alignment: at index `len(prompt) - 1`, `x_in[idx]` should equal `2` (`<|assistant|>`) and `y_masked[idx]` should equal `20` (first reply token).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+prompt = [1, 10, 11, 12, 2]
+reply = [20, 21, 3]
+full = prompt + reply
+x_in = full[:-1]
+y_masked = [-100] * (len(prompt) - 1) + reply
+n_sup = sum(t != -100 for t in y_masked)
+print(f"x_in={x_in}")
+print(f"y_masked={y_masked}")
+print(f"supervised={n_sup}")
+assert len(x_in) == len(y_masked)
+assert x_in[4] == 2 and y_masked[4] == 20
+assert n_sup == 3
+```
+
+```text title="Output"
+x_in=[1, 10, 11, 12, 2, 20, 21]
+y_masked=[-100, -100, -100, -100, 20, 21, 3]
+supervised=3
+```
+
+**How it works:**
+
+1. `full[:-1]` drops only the trailing `<|eos|>` from inputs.
+2. Masking the first `len(prompt) - 1` targets puts `-100` over the prompt words and `<|assistant|>`, aligning `2` in `x_in` with `20` in `y_masked`.
+
+</details>
+
+### M58-W03 · Predict the output: ignored tokens in cross-entropy
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: inspect the code below without running it first. Compute the exact loss value (to 4 decimal places) printed for `unmasked_loss`, `masked_loss`, and `only_reply_loss` when all logits are `0.0` over a vocabulary of size `V = 10` (recall $\ln 10 \approx 2.3026$), and predict whether `masked_loss` equals `only_reply_loss`.
+
+**Acceptance criteria:**
+
+- Write your prediction line by line, then run the code.
+- Your prediction matches the `Output` in the solution.
+
+```python norun title="Starter"
+logits = torch.zeros(4, 10)
+y_full = torch.tensor([1, 2, 3, 4])
+y_masked = torch.tensor([-100, -100, 3, 4])
+# TODO: predict F.cross_entropy(logits, y_full), masked, and logits[2:] vs y_full[2:]
+```
+
+<details>
+<summary>Hint 1</summary>
+
+When every logit is `0.0`, softmax assigns probability $1/10$ to every token, so every non-ignored position contributes $-\ln(1/10) = \ln(10)$.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+`F.cross_entropy(..., ignore_index=-100)` excludes `-100` entries from both the numerator sum and the mean denominator.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+logits = torch.zeros(4, 10)
+y_full = torch.tensor([1, 2, 3, 4])
+y_masked = torch.tensor([-100, -100, 3, 4])
+
+unmasked_loss = F.cross_entropy(logits, y_full).item()
+masked_loss = F.cross_entropy(logits, y_masked, ignore_index=-100).item()
+only_reply_loss = F.cross_entropy(logits[2:], y_full[2:]).item()
+
+eq = math.isclose(masked_loss, only_reply_loss)
+print(f"unmasked={unmasked_loss:.4f}, masked={masked_loss:.4f}")
+print(f"only_reply={only_reply_loss:.4f}, equal={eq}")
+assert math.isclose(masked_loss, only_reply_loss, rel_tol=1e-6)
+assert math.isclose(masked_loss, math.log(10), rel_tol=1e-5)
+```
+
+```text title="Output"
+unmasked=2.3026, masked=2.3026
+only_reply=2.3026, equal=True
+```
+
+**How it works:**
+
+1. Because all logits are zero, every unmasked position has loss $\ln(10) \approx 2.3026$.
+2. `ignore_index=-100` divides by the number of *active* tokens (`2`, not `4`), so `masked_loss` equals `only_reply_loss` exactly rather than being halved!
+
+</details>
+
+### M58-W04 · Fix the bug: missing `<|eos|>` supervision
+
+<Badge text="Warm-up" variant="tip" />
+
+Fix the bug: the snippet below tries to mask a single-turn SFT example, but it accidentally masks the final `<|eos|>` token (`3`) to `-100`. Fix the bug so both the reply tokens `[14, 15]` and `<|eos|>` (`3`) are supervised while every prompt token is `-100`.
+
+```text title="Expected output"
+y_tgt=[-100, -100, -100, 14, 15, 3]
+eos_supervised=True
+```
+
+```python norun title="Starter"
+prompt = [1, 8, 9, 2]
+reply = [14, 15]
+eos_id = 3
+full = prompt + reply + [eos_id]
+# BUG: masks eos_id along with prompt tokens!
+y_tgt = [-100] * (len(prompt) - 1) + reply + [-100]
+# TODO: fix y_tgt so eos_id is supervised
+```
+
+<details>
+<summary>Hint 1</summary>
+
+The assistant must learn to emit `eos_id` immediately after the last reply token `15`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+prompt = [1, 8, 9, 2]
+reply = [14, 15]
+eos_id = 3
+full = prompt + reply + [eos_id]
+y_tgt = [-100] * (len(prompt) - 1) + reply + [eos_id]
+
+print(f"y_tgt={y_tgt}")
+print(f"eos_supervised={y_tgt[-1] == eos_id}")
+assert y_tgt == [-100, -100, -100, 14, 15, 3]
+assert len(y_tgt) == len(full) - 1
+```
+
+```text title="Output"
+y_tgt=[-100, -100, -100, 14, 15, 3]
+eos_supervised=True
+```
+
+**How it works:**
+
+1. Keeping `eos_id` unmasked at the end of `y_tgt` trains the model to stop generating as soon as the answer ends.
+2. Masking `eos_id` causes run-on hallucinations at inference time.
+
+</details>
+
+### M58-W05 · Count LoRA parameters and compression ratio
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: for a square linear weight matrix $W_0 \in \mathbb{R}^{4096 \times 4096}$, compute the LoRA parameter count $r(d_{\text{in}} + d_{\text{out}})$ and percentage of $W_0$ for ranks `r in [4, 8, 16]`. Print one line per rank.
+
+```text title="Expected output"
+r= 4: lora_params=  32,768 (0.195% of W_0)
+r= 8: lora_params=  65,536 (0.391% of W_0)
+r=16: lora_params= 131,072 (0.781% of W_0)
+```
+
+```python norun title="Starter"
+d_in, d_out = 4096, 4096
+# TODO: compute LoRA parameter count and % of base matrix for r in [4, 8, 16]
+```
+
+<details>
+<summary>Hint 1</summary>
+
+$A$ has shape `(r, d_in)` and $B$ has shape `(d_out, r)`, giving `r * (d_in + d_out)` parameters in total.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+d_in, d_out = 4096, 4096
+base_params = d_in * d_out
+counts = {}
+for r in [4, 8, 16]:
+    lora_params = r * (d_in + d_out)
+    pct = 100.0 * lora_params / base_params
+    counts[r] = lora_params
+    print(f"r={r:2d}: lora_params={lora_params:8,d} ({pct:.3f}% of W_0)")
+
+assert counts == {4: 32768, 8: 65536, 16: 131072}
+```
+
+```text title="Output"
+r= 4: lora_params=  32,768 (0.195% of W_0)
+r= 8: lora_params=  65,536 (0.391% of W_0)
+r=16: lora_params= 131,072 (0.781% of W_0)
+```
+
+**How it works:**
+
+1. For a square $d \times d$ matrix, LoRA uses $2rd$ parameters—a fraction $2r/d$ of the original matrix.
+2. At $d = 4096$ and $r = 8$, LoRA shrinks trainable parameters by $256\times$.
+
+</details>
+
+### M58-W06 · Estimate Full FT vs. LoRA optimizer VRAM
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: assume a 7B-parameter base model (`N = 7_000_000_000`) stored in bf16 (2 bytes/param), where every *trainable* parameter under mixed-precision AdamW requires 16 bytes (2B bf16 weight + 2B grad + 4B fp32 master + 8B fp32 moments). Compute total weight+optimizer GB (`1e9` bytes = 1 GB) for Full FT (100% trainable) vs. LoRA (0.5% trainable, where the 99.5% frozen weights take only 2 bytes each).
+
+```text title="Expected output"
+Full FT: 112.00 GB | LoRA (0.5%): 14.56 GB | savings=7.69x
+```
+
+```python norun title="Starter"
+N = 7_000_000_000
+# TODO: compute GB for Full FT vs LoRA (0.5% trainable) and savings ratio
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For LoRA, total memory = frozen base weights (`2 * N` bytes, since `W_0` is kept in bf16) plus trainable adapter weights & states (`16 * 0.005 * N` bytes).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+n_params = 7_000_000_000
+full_gb = (16 * n_params) / 1e9
+lora_frac = 0.005
+lora_gb = (2 * n_params + 16 * (lora_frac * n_params)) / 1e9
+ratio = full_gb / lora_gb
+
+print(
+    f"Full FT: {full_gb:.2f} GB | LoRA (0.5%): {lora_gb:.2f} GB | "
+    f"savings={ratio:.2f}x"
+)
+assert math.isclose(full_gb, 112.0)
+assert math.isclose(lora_gb, 14.56)
+```
+
+```text title="Output"
+Full FT: 112.00 GB | LoRA (0.5%): 14.56 GB | savings=7.69x
+```
+
+**How it works:**
+
+1. Full FT multiplies all 7B parameters by 16 bytes (`112 GB`), exceeding an 80 GB GPU.
+2. Freezing $W_0$ drops base weights to 2 bytes/param (`14.0 GB`) and restricts 16-byte AdamW states to the `0.5%` adapter (`0.56 GB`), cutting static memory by `7.69x`.
+
+</details>
+
+### M58-W07 · Predict the output: step-0 LoRA output with zero-initialized $B$
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: inspect the code below without running it first. A linear layer `base` is wrapped with random `A` (`Kaiming uniform`) and zero-initialized `B` (`torch.zeros`), scaled by `alpha / r = 4.0`. Predict the exact values of `max_diff` and `b_norm` before any gradient step is taken.
+
+**Acceptance criteria:**
+
+- Write your prediction line by line, then run the code.
+- Your prediction matches the `Output` in the solution.
+
+```python norun title="Starter"
+torch.manual_seed(42)
+base = nn.Linear(16, 8, bias=True)
+A = torch.empty(4, 16)
+nn.init.kaiming_uniform_(A, a=math.sqrt(5))
+B = torch.zeros(8, 4)
+x = torch.randn(5, 16)
+# TODO: predict max_diff between base(x) and base(x) + 4.0 * ((x @ A.T) @ B.T)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Multiplying any tensor `(x @ A.T)` by an exact zero matrix `B.T` yields exact zeros.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+base = nn.Linear(16, 8, bias=True)
+A = torch.empty(4, 16)
+nn.init.kaiming_uniform_(A, a=math.sqrt(5))
+B = torch.zeros(8, 4)
+x = torch.randn(5, 16)
+
+y_base = base(x)
+y_lora = y_base + 4.0 * ((x @ A.T) @ B.T)
+max_diff = (y_base - y_lora).abs().max().item()
+b_norm = B.norm().item()
+
+print(f"max_diff={max_diff:.1f}, b_norm={b_norm:.1f}")
+assert max_diff == 0.0
+assert b_norm == 0.0
+```
+
+```text title="Output"
+max_diff=0.0, b_norm=0.0
+```
+
+**How it works:**
+
+1. Because $B = 0$ at initialization, $\frac{\alpha}{r} B(Ax) = 0$ regardless of $A$ or $\alpha/r$.
+2. Thus step 0 reproduces the frozen base model identically with zero perturbation.
+
+</details>
+
+### M58-W08 · Count illegal cross-document cells in naive packing
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: three documents of lengths `lengths = [6, 9, 5]` are packed end-to-end into one length-20 sequence. Compute: (1) total allowed `(query, key)` pairs under a naive causal lower-triangular mask, (2) total allowed pairs under a block-diagonal causal mask, and (3) the number of cross-document leak pairs blocked.
+
+```text title="Expected output"
+naive_allowed=210, block_allowed=81, leaks_blocked=129
+```
+
+```python norun title="Starter"
+lengths = [6, 9, 5]
+# TODO: compute naive_allowed, block_allowed, and leaks_blocked
+```
+
+<details>
+<summary>Hint 1</summary>
+
+A lower-triangular matrix of size $L \times L$ has $L(L + 1) / 2$ `True` entries.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Check your analytical count by also building `doc_ids` and counting `causal & (doc_ids[:, None] == doc_ids[None, :])`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+lengths = [6, 9, 5]
+total_len = sum(lengths)
+naive_allowed = total_len * (total_len + 1) // 2
+block_allowed = sum(n * (n + 1) // 2 for n in lengths)
+leaks_blocked = naive_allowed - block_allowed
+
+# Verify with tensor mask
+doc_ids = torch.tensor([i for i, n in enumerate(lengths) for _ in range(n)])
+causal = torch.tril(torch.ones(total_len, total_len, dtype=torch.bool))
+block = causal & (doc_ids.unsqueeze(1) == doc_ids.unsqueeze(0))
+
+print(
+    f"naive_allowed={naive_allowed}, block_allowed={block_allowed}, "
+    f"leaks_blocked={leaks_blocked}"
+)
+assert int(causal.sum()) == naive_allowed
+assert int(block.sum()) == block_allowed
+assert leaks_blocked == 129
+```
+
+```text title="Output"
+naive_allowed=210, block_allowed=81, leaks_blocked=129
+```
+
+**How it works:**
+
+1. The naive causal triangle allows $20 \times 21 / 2 = 210$ attention pairs.
+2. Restricting attention to within-document triangles allows $21 + 45 + 15 = 81$ pairs, blocking $210 - 81 = 129$ illegal cross-document cells.
+
+</details>
+
+## Core
+
+### M58-C01 · Implement multi-turn `-100` label masking
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `encode_multiturn(turns, user_id=1, asst_id=2, eos_id=3)` taking a list of `(role, token_ids)` tuples and returning `(x_in, y_tgt)` shifted by 1 so every user turn and `<|assistant|>` header is masked with `-100` while every assistant reply token AND its `<|eos|>` are supervised. Run it on `[("user", [10, 11]), ("assistant", [20]), ("user", [12, 13, 14]), ("assistant", [21, 22])]` and print `x_in`, `y_tgt`, and the `(x, y)` pairs at supervised positions.
+
+```text title="Expected output"
+x_in=[1, 10, 11, 2, 20, 3, 1, 12, 13, 14, 2, 21, 22]
+y_tgt=[-100, -100, -100, 20, 3, -100, -100, -100, -100, -100, 21, 22, 3]
+supervised_pairs=[(2, 20), (20, 3), (2, 21), (21, 22), (22, 3)]
+```
+
+```python norun title="Starter"
+def encode_multiturn(
+    turns: list[tuple[str, list[int]]],
+    user_id: int = 1,
+    asst_id: int = 2,
+    eos_id: int = 3,
+) -> tuple[list[int], list[int]]:
+    # TODO: build full token stream + boolean assistant mask, then shift by 1
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Track two parallel lists: `tokens` and `keep` (booleans). For `"user"`, append `[False] * (1 + len(body))`; for `"assistant"`, append `[False] + [True] * (len(body) + 1)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+After the loop, slice `x_in = tokens[:-1]` and build `y_tgt` from `zip(tokens[1:], keep[1:])`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def encode_multiturn(
+    turns: list[tuple[str, list[int]]],
+    user_id: int = 1,
+    asst_id: int = 2,
+    eos_id: int = 3,
+) -> tuple[list[int], list[int]]:
+    tokens: list[int] = []
+    keep: list[bool] = []
+    for role, body in turns:
+        if role == "user":
+            tokens.extend([user_id] + body)
+            keep.extend([False] * (1 + len(body)))
+        else:
+            tokens.extend([asst_id] + body + [eos_id])
+            keep.extend([False] + [True] * (len(body) + 1))
+    x_in = tokens[:-1]
+    y_tgt = [tok if sup else -100 for tok, sup in zip(tokens[1:], keep[1:])]
+    return x_in, y_tgt
+
+
+turns = [
+    ("user", [10, 11]),
+    ("assistant", [20]),
+    ("user", [12, 13, 14]),
+    ("assistant", [21, 22]),
+]
+x_in, y_tgt = encode_multiturn(turns)
+sup_pairs = [(x, y) for x, y in zip(x_in, y_tgt) if y != -100]
+print(f"x_in={x_in}")
+print(f"y_tgt={y_tgt}")
+print(f"supervised_pairs={sup_pairs}")
+assert sup_pairs == [(2, 20), (20, 3), (2, 21), (21, 22), (22, 3)]
+```
+
+```text title="Output"
+x_in=[1, 10, 11, 2, 20, 3, 1, 12, 13, 14, 2, 21, 22]
+y_tgt=[-100, -100, -100, 20, 3, -100, -100, -100, -100, -100, 21, 22, 3]
+supervised_pairs=[(2, 20), (20, 3), (2, 21), (21, 22), (22, 3)]
+```
+
+**How it works:**
+
+1. Building `keep` aligned to `tokens` and slicing `[1:]` together eliminates off-by-one errors across any number of turns.
+2. Every supervised span begins at `asst_id` (`2`) predicting the first answer token and finishes with the final answer token predicting `eos_id` (`3`).
+
+</details>
+
+### M58-C02 · Fix the bug: off-by-one shift in prompt masking
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the function below tries to mask prompt positions using `keep[:-1]` instead of `keep[1:]`, which shifts the mask right by one token—silently dropping the reply token `20` and grading only `<|eos|>` (`3`). Fix the slice and verify that the buggy version grades `[3]` while the fixed version grades `[20, 3]`.
+
+```text title="Expected output"
+buggy_supervised=[3]
+fixed_supervised=[20, 3]
+```
+
+```python norun title="Starter"
+tokens = [1, 10, 11, 2, 20, 3]
+keep = [False, False, False, False, True, True]
+y_raw = tokens[1:]
+# BUG: uses keep[:-1] instead of keep[1:]
+buggy_y = [t if k else -100 for t, k in zip(y_raw, keep[:-1])]
+# TODO: compute fixed_y using the properly aligned mask slice
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`y_raw[i]` corresponds to `tokens[i + 1]`, so its supervision flag must come from `keep[i + 1]`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+tokens = [1, 10, 11, 2, 20, 3]
+keep = [False, False, False, False, True, True]
+y_raw = tokens[1:]
+
+buggy_y = [t if k else -100 for t, k in zip(y_raw, keep[:-1])]
+fixed_y = [t if k else -100 for t, k in zip(y_raw, keep[1:])]
+
+buggy_sup = [t for t in buggy_y if t != -100]
+fixed_sup = [t for t in fixed_y if t != -100]
+print(f"buggy_supervised={buggy_sup}")
+print(f"fixed_supervised={fixed_sup}")
+assert buggy_sup == [3]
+assert fixed_sup == [20, 3]
+```
+
+```text title="Output"
+buggy_supervised=[3]
+fixed_supervised=[20, 3]
+```
+
+**How it works:**
+
+1. `keep[:-1]` aligns target `tokens[i + 1]` with the mask of `tokens[i]`, shifting supervision one token too late so the answer token `20` is masked out!
+2. Slicing `keep[1:]` matches `tokens[1:]` index-for-index so both `20` and `<|eos|>` (`3`) are supervised.
+
+</details>
+
+### M58-C03 · Build a 2D block-diagonal packed causal attention mask
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `build_packed_mask(doc_ids)` where `doc_ids` is a 1D integer tensor containing non-negative document IDs and `-1` for trailing padding tokens. Return a `(T, T)` boolean mask where `mask[i, j]` is `True` iff $j \le i$, `doc_ids[i] == doc_ids[j]`, and `doc_ids[i] >= 0` (except allow padding tokens to attend to themselves on the diagonal so softmax never receives an all-`False` row and outputs `NaN`!). Test on `doc_ids = torch.tensor([0, 0, 0, 1, 1, -1, -1])`.
+
+```text title="Expected output"
+shape=(7, 7), total_true=11, any_empty_row=False, doc1_to_doc0=0
+```
+
+```python norun title="Starter"
+def build_packed_mask(doc_ids: torch.Tensor) -> torch.Tensor:
+    # TODO: causal & same_doc & valid_doc, plus diagonal True for pad rows to avoid NaN
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+First compute `valid = doc_ids >= 0`, then `same_doc = (doc_ids[:, None] == doc_ids[None, :]) & valid[:, None]`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+OR the mask with `torch.eye(T, dtype=torch.bool)` (or diagonal only on pad rows) so every row has at least one `True` entry before softmax.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def build_packed_mask(doc_ids: torch.Tensor) -> torch.Tensor:
+    t_len = doc_ids.shape[0]
+    causal = torch.tril(torch.ones(t_len, t_len, dtype=torch.bool))
+    valid = doc_ids >= 0
+    same_doc = (doc_ids.unsqueeze(1) == doc_ids.unsqueeze(0)) & valid.unsqueeze(1)
+    pad_self = torch.eye(t_len, dtype=torch.bool) & (~valid).unsqueeze(1)
+    return (causal & same_doc) | pad_self
+
+
+doc_ids = torch.tensor([0, 0, 0, 1, 1, -1, -1])
+mask = build_packed_mask(doc_ids)
+empty_rows = bool((mask.sum(dim=-1) == 0).any().item())
+doc1_to_doc0 = int(mask[3:5, 0:3].sum().item())
+
+print(
+    f"shape={tuple(mask.shape)}, total_true={int(mask.sum())}, "
+    f"any_empty_row={empty_rows}, doc1_to_doc0={doc1_to_doc0}"
+)
+assert not empty_rows
+assert doc1_to_doc0 == 0
+assert int(mask.sum()) == 6 + 3 + 2
+```
+
+```text title="Output"
+shape=(7, 7), total_true=11, any_empty_row=False, doc1_to_doc0=0
+```
+
+**How it works:**
+
+1. Doc 0 contributes $3 \times 4 / 2 = 6$ allowed cells, Doc 1 contributes $2 \times 3 / 2 = 3$, and the 2 pad rows get `1` self-attention cell each on the diagonal (`6 + 3 + 2 = 11`).
+2. Keeping one `True` cell on every pad row prevents `softmax([-inf, ..., -inf]) = NaN` during backward passes while pad targets remain masked with `-100`.
+
+</details>
+
+### M58-C04 · Compute sequence-packing token utilization on `data/products.csv`
+
+<Badge text="Core" variant="note" />
+
+Write the code: turn all 30 rows of `data/products.csv` into word-token sequences of the form `"summarize <product> <category>"` plus 3 special tokens (`<|user|>`, `<|assistant|>`, `<|eos|>`), so each sequence has length `len(re.findall(r"[a-z0-9]+", f"summarize {product} {category}".lower())) + 3`. Pack them greedily in order into fixed-length slots of `slot_len = 32` (starting a new slot whenever the next sequence does not fit). Compare total slots and real-token utilization % against naive padding (1 sequence per slot of 32).
+
+```text title="Expected output"
+n_seqs=30, total_tokens=247
+padded_slots=30 (util=25.7%) vs packed_slots=10 (util=77.2%)
+```
+
+```python norun title="Starter"
+# TODO: compute sequence lengths from products, greedily pack into slot_len=32, print stats
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Keep a `current_used` counter; if `current_used + length > slot_len`, start a new slot (`slots += 1; current_used = length`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+slot_len = 32
+lengths = [
+    len(re.findall(r"[a-z0-9]+", f"summarize {r['product']} {r['category']}".lower()))
+    + 3
+    for _, r in products.iterrows()
+]
+
+packed_slots = 1
+used = 0
+for ln in lengths:
+    if used + ln > slot_len:
+        packed_slots += 1
+        used = ln
+    else:
+        used += ln
+
+total_toks = sum(lengths)
+pad_util = 100.0 * total_toks / (len(lengths) * slot_len)
+pack_util = 100.0 * total_toks / (packed_slots * slot_len)
+
+print(f"n_seqs={len(lengths)}, total_tokens={total_toks}")
+print(
+    f"padded_slots={len(lengths)} (util={pad_util:.1f}%) vs "
+    f"packed_slots={packed_slots} (util={pack_util:.1f}%)"
+)
+assert packed_slots == 10
+assert pack_util > 75.0
+```
+
+```text title="Output"
+n_seqs=30, total_tokens=247
+padded_slots=30 (util=25.7%) vs packed_slots=10 (util=77.2%)
+```
+
+**How it works:**
+
+1. Naive padding needs 30 slots (`960` token positions) to carry `247` real tokens (`25.7%` utilization).
+2. Simple greedy packing shrinks the batch to 10 slots (`77.2%` utilization)—cutting forward/backward compute by $3\times$.
+
+</details>
+
+### M58-C05 · Implement `LoRALinear` from scratch with frozen base weights
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `LoRALinear(base, r=4, alpha=8.0)` that freezes `base` (`requires_grad=False`), creates Kaiming-uniform `lora_A` of shape `(r, in_features)` and zero-initialized `lora_B` of shape `(out_features, r)`, and computes `base(x) + (alpha / r) * ((x @ lora_A.T) @ lora_B.T)`. Wrap `nn.Linear(32, 16, bias=True)` and verify: frozen base params count, trainable params count, and exact step-0 equivalence with `base(x)`.
+
+```text title="Expected output"
+frozen=528, trainable=192, step0_diff=0.00e+00
+```
+
+```python norun title="Starter"
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        # TODO: freeze base, init lora_A (Kaiming) and lora_B (zeros)
+        raise NotImplementedError
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # TODO: return base(x) + scaling * ((x @ lora_A.T) @ lora_B.T)
+        raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`nn.Linear(32, 16, bias=True)` has `32 * 16 + 16 = 528` frozen parameters (weight + bias).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Use `nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))` and `nn.Parameter(torch.zeros(base.out_features, r))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        self.base = base
+        self.scaling = alpha / r
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.lora_A = nn.Parameter(torch.empty(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + self.scaling * ((x @ self.lora_A.T) @ self.lora_B.T)
+
+
+torch.manual_seed(42)
+base = nn.Linear(32, 16, bias=True)
+lora = LoRALinear(base, r=4, alpha=8.0)
+x = torch.randn(4, 32)
+step0_diff = (lora(x) - base(x)).abs().max().item()
+
+frozen = sum(p.numel() for p in lora.parameters() if not p.requires_grad)
+trainable = sum(p.numel() for p in lora.parameters() if p.requires_grad)
+print(f"frozen={frozen}, trainable={trainable}, step0_diff={step0_diff:.2e}")
+assert frozen == 528 and trainable == 192
+assert step0_diff == 0.0
+```
+
+```text title="Output"
+frozen=528, trainable=192, step0_diff=0.00e+00
+```
+
+**How it works:**
+
+1. Freezing all parameters of `self.base` locks both `base.weight` (`512`) and `base.bias` (`16`).
+2. `lora_A` (`4 x 32 = 128`) and `lora_B` (`16 x 4 = 64`) add `192` trainable parameters with exact `0.0` initial output drift.
+
+</details>
+
+### M58-C06 · Fix the bug: dead gradients from zero-initializing both $A$ and $B$
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the adapter below initializes both `lora_A` and `lora_B` to zeros, causing training loss to freeze forever. Fix initialization so `lora_A` uses Kaiming uniform while `lora_B` stays zero, run 2 SGD steps (`lr=0.1`), and verify `step1_gB > 0` and `step2_gA > 0`.
+
+```text title="Expected output"
+step1: gA=0.0000, gB>0=True
+step2: gA>0=True, loss_dropped=True
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+base = nn.Linear(12, 12, bias=False)
+for p in base.parameters():
+    p.requires_grad = False
+# BUG: both A and B are zero-initialized!
+lora_A = nn.Parameter(torch.zeros(4, 12))
+lora_B = nn.Parameter(torch.zeros(12, 4))
+# TODO: fix init of lora_A and verify gradients over 2 SGD steps
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Replace `torch.zeros(4, 12)` on `lora_A` with `torch.empty(4, 12)` followed by `nn.init.kaiming_uniform_(lora_A, a=math.sqrt(5))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+base = nn.Linear(12, 12, bias=False)
+for p in base.parameters():
+    p.requires_grad = False
+
+lora_A = nn.Parameter(torch.empty(4, 12))
+nn.init.kaiming_uniform_(lora_A, a=math.sqrt(5))
+lora_B = nn.Parameter(torch.zeros(12, 4))
+
+x = torch.randn(6, 12)
+y = torch.randn(6, 12)
+opt = torch.optim.SGD([lora_A, lora_B], lr=0.1)
+
+losses, norms = [], []
+for _ in range(2):
+    opt.zero_grad()
+    out = base(x) + 2.0 * ((x @ lora_A.T) @ lora_B.T)
+    loss = F.mse_loss(out, y)
+    loss.backward()
+    losses.append(loss.item())
+    norms.append((lora_A.grad.norm().item(), lora_B.grad.norm().item()))
+    opt.step()
+
+print(f"step1: gA={norms[0][0]:.4f}, gB>0={norms[0][1] > 0}")
+print(f"step2: gA>0={norms[1][0] > 0}, loss_dropped={losses[1] < losses[0]}")
+assert norms[0][0] == 0.0 and norms[0][1] > 0.0
+assert norms[1][0] > 0.0 and losses[1] < losses[0]
+```
+
+```text title="Output"
+step1: gA=0.0000, gB>0=True
+step2: gA>0=True, loss_dropped=True
+```
+
+**How it works:**
+
+1. On step 1, $A \ne 0$ gives $B$ a non-zero gradient (`gB > 0`), moving $B$ away from zero.
+2. On step 2, $B \ne 0$ immediately unlocks `gA > 0`, and MSE loss drops.
+
+</details>
+
+### M58-C07 · Inject LoRA selectively into target modules
+
+<Badge text="Core" variant="note" />
+
+Write the code: define a tiny `Block` with `q_proj`, `k_proj`, `v_proj`, `o_proj` (`Linear(32, 32, bias=False)`) and `up_proj` (`Linear(32, 64, bias=False)`), `down_proj` (`Linear(64, 32, bias=False)`). Implement `apply_lora(model, r, alpha, targets)` to freeze all parameters and replace only `nn.Linear` children whose attribute name is in `targets`. Print trainable parameter counts and percentages for `("q_proj", "v_proj")`, `("q_proj", "k_proj", "v_proj", "o_proj")`, and all 6 linear layers at `r=4`.
+
+```text title="Expected output"
+Q/V      : trainable=  512 ( 5.88%)
+Q/K/V/O  : trainable= 1024 (11.11%)
+Attn+MLP : trainable= 1792 (17.95%)
+```
+
+```python norun title="Starter"
+class Block(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.q_proj = nn.Linear(32, 32, bias=False)
+        self.k_proj = nn.Linear(32, 32, bias=False)
+        self.v_proj = nn.Linear(32, 32, bias=False)
+        self.o_proj = nn.Linear(32, 32, bias=False)
+        self.up_proj = nn.Linear(32, 64, bias=False)
+        self.down_proj = nn.Linear(64, 32, bias=False)
+
+# TODO: implement LoRALinear and apply_lora, then audit all 3 target sets
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Iterate `for parent in model.modules(): for name, child in list(parent.named_children()):` and call `setattr(parent, name, LoRALinear(child, r, alpha))` when `isinstance(child, nn.Linear) and name in targets`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        self.base = base
+        self.scaling = alpha / r
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.lora_A = nn.Parameter(torch.empty(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+
+class Block(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.q_proj = nn.Linear(32, 32, bias=False)
+        self.k_proj = nn.Linear(32, 32, bias=False)
+        self.v_proj = nn.Linear(32, 32, bias=False)
+        self.o_proj = nn.Linear(32, 32, bias=False)
+        self.up_proj = nn.Linear(32, 64, bias=False)
+        self.down_proj = nn.Linear(64, 32, bias=False)
+
+
+def apply_lora(
+    model: nn.Module, r: int, alpha: float, targets: tuple[str, ...]
+) -> nn.Module:
+    for p in model.parameters():
+        p.requires_grad = False
+    for parent in model.modules():
+        for name, child in list(parent.named_children()):
+            if isinstance(child, nn.Linear) and name in targets:
+                setattr(parent, name, LoRALinear(child, r=r, alpha=alpha))
+    return model
+
+
+configs = [
+    ("Q/V", ("q_proj", "v_proj")),
+    ("Q/K/V/O", ("q_proj", "k_proj", "v_proj", "o_proj")),
+    ("Attn+MLP", ("q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj")),
+]
+seen = {}
+for label, tgts in configs:
+    m = apply_lora(Block(), r=4, alpha=8.0, targets=tgts)
+    tr = sum(p.numel() for p in m.parameters() if p.requires_grad)
+    tot = sum(p.numel() for p in m.parameters())
+    seen[label] = tr
+    print(f"{label:8s} : trainable={tr:5d} ({100 * tr / tot:5.2f}%)")
+
+assert seen == {"Q/V": 512, "Q/K/V/O": 1024, "Attn+MLP": 1792}
+```
+
+```text title="Output"
+Q/V      : trainable=  512 ( 5.88%)
+Q/K/V/O  : trainable= 1024 (11.11%)
+Attn+MLP : trainable= 1792 (17.95%)
+```
+
+**How it works:**
+
+1. Each `32x32` layer adds $4(32+32)=256$ parameters, while `up_proj` and `down_proj` (`32x64`, `64x32`) each add $4(32+64)=384$.
+2. Converting `list(parent.named_children())` before `setattr` safely mutates the module tree in place.
+
+</details>
+
+### M58-C08 · Implement exact adapter merging with `torch.allclose`
+
+<Badge text="Core" variant="note" />
+
+Write the code: create a `nn.Linear(24, 16, bias=True)` wrapped with LoRA (`r=4, alpha=12.0`), assign random non-zero weights to `lora_B` (simulating a trained adapter), fold the adapter into a plain `nn.Linear` via `W_merged = W_0 + (alpha / r) * (B @ A)` preserving `bias`, and assert `torch.allclose(unmerged(x), merged(x), atol=1e-5)`. Print whether `allclose` passed and `max_diff < 1e-5`.
+
+```text title="Expected output"
+merged_is_linear=True, allclose=True, max_diff_lt_1e5=True
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+base = nn.Linear(24, 16, bias=True)
+# TODO: build LoRA bypass with trained B, merge into fresh nn.Linear, verify allclose
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check the shapes: `lora_B` is `(16, 4)` and `lora_A` is `(4, 24)`, so `lora_B @ lora_A` has shape `(16, 24)`, matching `base.weight`!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+base = nn.Linear(24, 16, bias=True)
+r, alpha = 4, 12.0
+scaling = alpha / r
+lora_A = torch.empty(r, 24)
+nn.init.kaiming_uniform_(lora_A, a=math.sqrt(5))
+lora_B = torch.randn(16, r) * 0.1
+
+x = torch.randn(8, 24)
+unmerged_out = base(x) + scaling * ((x @ lora_A.T) @ lora_B.T)
+
+merged = nn.Linear(24, 16, bias=True)
+with torch.no_grad():
+    merged.weight.copy_(base.weight + scaling * (lora_B @ lora_A))
+    merged.bias.copy_(base.bias)
+
+merged_out = merged(x)
+max_diff = (unmerged_out - merged_out).abs().max().item()
+ok = torch.allclose(unmerged_out, merged_out, atol=1e-5)
+print(
+    f"merged_is_linear={isinstance(merged, nn.Linear)}, "
+    f"allclose={ok}, max_diff_lt_1e5={max_diff < 1e-5}"
+)
+assert ok and max_diff < 1e-5
+```
+
+```text title="Output"
+merged_is_linear=True, allclose=True, max_diff_lt_1e5=True
+```
+
+**How it works:**
+
+1. By linearity of matrix multiplication, $x W_0^\top + b + s (x A^\top) B^\top = x (W_0 + s B A)^\top + b$.
+2. Copying `base.bias` ensures biased linear layers match to floating-point precision.
+
+</details>
+
+### M58-C09 · Refactor: guard against double-merging in place
+
+<Badge text="Core" variant="note" />
+
+Refactor: in-place LoRA merging can silently corrupt weights if `.merge()` is called twice (`W_0 + 2 * s * B @ A`). Implement `SafeLoRALinear` with a boolean `self.merged = False` flag, an idempotent `.merge()` method, an idempotent `.unmerge()` method, and a `.forward(x)` that skips the bypass whenever `self.merged` is `True`. Verify that calling `.merge()` twice gives the exact same output as calling it once, and calling `.unmerge()` restores the original base weights to `1e-5`.
+
+```text title="Expected output"
+merge_once_matches=True, double_merge_idempotent=True, unmerge_restored=True
+```
+
+```python norun title="Starter"
+class SafeLoRALinear(nn.Module):
+    # TODO: add self.merged guard, idempotent merge() and unmerge(), and conditional forward()
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Inside `merge()`, return immediately if `self.merged` is already `True`; otherwise add `self.scaling * (self.lora_B @ self.lora_A)` to `self.base.weight` under `torch.no_grad()` and set `self.merged = True`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Inside `unmerge()`, subtract the same delta only if `self.merged` is `True`, then set `self.merged = False`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class SafeLoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        self.base = base
+        self.scaling = alpha / r
+        self.merged = False
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.lora_A = nn.Parameter(torch.empty(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def merge(self) -> None:
+        if not self.merged:
+            with torch.no_grad():
+                self.base.weight.add_(self.scaling * (self.lora_B @ self.lora_A))
+            self.merged = True
+
+    def unmerge(self) -> None:
+        if self.merged:
+            with torch.no_grad():
+                self.base.weight.sub_(self.scaling * (self.lora_B @ self.lora_A))
+            self.merged = False
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.merged:
+            return self.base(x)
+        return self.base(x) + self.scaling * ((x @ self.lora_A.T) @ self.lora_B.T)
+
+
+torch.manual_seed(42)
+base = nn.Linear(16, 16, bias=False)
+w0_orig = base.weight.detach().clone()
+layer = SafeLoRALinear(base, r=4, alpha=8.0)
+with torch.no_grad():
+    layer.lora_B.normal_(0.0, 0.1)
+
+x = torch.randn(4, 16)
+out_unmerged = layer(x).detach()
+layer.merge()
+out_m1 = layer(x).detach()
+layer.merge()  # Second call must be a no-op!
+out_m2 = layer(x).detach()
+layer.unmerge()
+
+m1_ok = torch.allclose(out_unmerged, out_m1, atol=1e-5)
+m2_ok = torch.allclose(out_m1, out_m2, atol=1e-6)
+un_ok = torch.allclose(layer.base.weight, w0_orig, atol=1e-5)
+print(
+    f"merge_once_matches={m1_ok}, double_merge_idempotent={m2_ok}, "
+    f"unmerge_restored={un_ok}"
+)
+assert m1_ok and m2_ok and un_ok
+```
+
+```text title="Output"
+merge_once_matches=True, double_merge_idempotent=True, unmerge_restored=True
+```
+
+**How it works:**
+
+1. Guarding in-place addition with `self.merged` makes repeated `.merge()` calls safe and prevents `forward()` from double-counting the bypass.
+2. Subtracting the same low-rank product in `.unmerge()` cleanly restores `W_0`.
+
+</details>
+
+### M58-C10 · Extract and hot-swap adapter-only state dicts
+
+<Badge text="Core" variant="note" />
+
+Write the code: build a 2-layer MLP (`fc1: 16->32`, `fc2: 32->8`) wrapped with `LoRALinear(r=4, alpha=8.0)`. Create two distinct adapter payloads (`adapter_a`, `adapter_b`) containing **only** `lora_A` and `lora_B` tensors (simulated with different random seeds), load them sequentially onto one shared frozen model via `load_state_dict(..., strict=False)`, and assert that outputs differ between adapters yet reproduce each adapter's reference output identically.
+
+```text title="Expected output"
+adapter_keys=4, adapter_a_exact=True, adapter_b_exact=True, outputs_differ=True
+```
+
+```python norun title="Starter"
+# TODO: extract lora-only state_dicts for two adapters and hot-swap onto one shared model
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Filter `state_dict()` with `if "lora_A" in k or "lora_B" in k`, and clone tensors so mutating the live model later never overwrites saved payloads.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        self.base = base
+        self.scaling = alpha / r
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.lora_A = nn.Parameter(torch.empty(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + self.scaling * ((x @ self.lora_A.T) @ self.lora_B.T)
+
+
+def make_net() -> nn.Sequential:
+    return nn.Sequential(
+        LoRALinear(nn.Linear(16, 32, bias=False), r=4, alpha=8.0),
+        nn.SiLU(),
+        LoRALinear(nn.Linear(32, 8, bias=False), r=4, alpha=8.0),
+    )
+
+
+def extract_lora(m: nn.Module) -> dict[str, torch.Tensor]:
+    return {
+        k: v.detach().clone()
+        for k, v in m.state_dict().items()
+        if "lora_A" in k or "lora_B" in k
+    }
+
+
+torch.manual_seed(42)
+shared = make_net()
+x = torch.randn(5, 16)
+
+# Create two trained adapter snapshots on top of identical base weights
+net_a = copy.deepcopy(shared)
+net_b = copy.deepcopy(shared)
+with torch.no_grad():
+    for m, seed in [(net_a, 101), (net_b, 202)]:
+        torch.manual_seed(seed)
+        for mod in m.modules():
+            if isinstance(mod, LoRALinear):
+                mod.lora_B.normal_(0.0, 0.1)
+
+ref_a, ref_b = net_a(x).detach(), net_b(x).detach()
+payload_a, payload_b = extract_lora(net_a), extract_lora(net_b)
+
+shared.load_state_dict(payload_a, strict=False)
+out_a = shared(x).detach()
+shared.load_state_dict(payload_b, strict=False)
+out_b = shared(x).detach()
+
+a_ok = torch.allclose(out_a, ref_a, atol=1e-6)
+b_ok = torch.allclose(out_b, ref_b, atol=1e-6)
+diff = not torch.allclose(out_a, out_b, atol=1e-3)
+print(
+    f"adapter_keys={len(payload_a)}, adapter_a_exact={a_ok}, "
+    f"adapter_b_exact={b_ok}, outputs_differ={diff}"
+)
+assert len(payload_a) == 4 and a_ok and b_ok and diff
+```
+
+```text title="Output"
+adapter_keys=4, adapter_a_exact=True, adapter_b_exact=True, outputs_differ=True
+```
+
+**How it works:**
+
+1. Only the 4 LoRA tensors (`lora_A`, `lora_B` across 2 layers) are stored per task, keeping base weights frozen and shared.
+2. `strict=False` loads only the adapter keys without touching frozen `base.weight` tensors.
+
+</details>
+
+### M58-C11 · Compare LoRA scaling conventions ($\alpha / r$ vs. rsLoRA $\alpha / \sqrt{r}$)
+
+<Badge text="Core" variant="note" />
+
+Interpret the result: draw random $A \in \mathbb{R}^{r \times 64}$ (`std=1/sqrt(64)`) and $B \in \mathbb{R}^{64 \times r}$ (`std=0.1`) across `r in [4, 16, 64]` and measure the Frobenius norm $\|s \cdot BA\|_F$ under three scaling rules with fixed `alpha = 16.0`: (1) `standard = alpha / r`, (2) `rslora = alpha / sqrt(r)`, and (3) `constant = 2.0` ($\alpha = 2r$). Observe which scaling keeps $\|s \cdot BA\|_F$ nearly invariant to rank $r$ vs. which shrinks or grows with $r$.
+
+```text title="Expected output"
+r= 4: std_a/r= 6.12 | rslora_a/sqrt(r)=12.25 | const_2= 3.06
+r=16: std_a/r= 3.20 | rslora_a/sqrt(r)=12.80 | const_2= 6.40
+r=64: std_a/r= 1.61 | rslora_a/sqrt(r)=12.92 | const_2=12.92
+rslora_most_stable=True
+```
+
+```python norun title="Starter"
+# TODO: compute Frobenius norms of s * (B @ A) for r in [4, 16, 64] under all 3 scalings
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Each entry of $BA$ is a sum of $r$ independent products, so its standard deviation scales like $\sqrt{r}$. Dividing by $\sqrt{r}$ cancels that factor!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+d = 64
+alpha = 16.0
+rslora_norms, std_norms = [], []
+for r in [4, 16, 64]:
+    A = torch.randn(r, d) / math.sqrt(d)
+    B = torch.randn(d, r) * 0.1
+    ba_norm = (B @ A).norm().item()
+    n_std = (alpha / r) * ba_norm
+    n_rs = (alpha / math.sqrt(r)) * ba_norm
+    n_const = 2.0 * ba_norm
+    std_norms.append(n_std)
+    rslora_norms.append(n_rs)
+    print(
+        f"r={r:2d}: std_a/r={n_std:5.2f} | "
+        f"rslora_a/sqrt(r)={n_rs:5.2f} | const_2={n_const:5.2f}"
+    )
+
+std_spread = max(std_norms) / min(std_norms)
+rs_spread = max(rslora_norms) / min(rslora_norms)
+print(f"rslora_most_stable={rs_spread < std_spread}")
+assert rs_spread < 1.15 and std_spread > 3.0
+```
+
+```text title="Output"
+r= 4: std_a/r= 6.12 | rslora_a/sqrt(r)=12.25 | const_2= 3.06
+r=16: std_a/r= 3.20 | rslora_a/sqrt(r)=12.80 | const_2= 6.40
+r=64: std_a/r= 1.61 | rslora_a/sqrt(r)=12.92 | const_2=12.92
+rslora_most_stable=True
+```
+
+**How it works:**
+
+1. Because $\|BA\|_F$ grows proportionally to $\sqrt{r}$ for independent entries, standard `alpha / r` shrinks updates by $1/\sqrt{r}$ at high ranks (`6.12 -> 1.61`), while `const_2` grows by $\sqrt{r}$ (`3.06 -> 12.92`).
+2. Rank-stabilized LoRA (`rsLoRA`: $\alpha / \sqrt{r}$) keeps update norm almost perfectly constant across a $16\times$ rank range (`12.25 -> 12.92`)!
+
+</details>
+
+### M58-C12 · Choose a method and justify it: multi-tenant serving vs. single-tenant latency
+
+<Badge text="Core" variant="note" />
+
+Choose a method and justify it: your team has an 8B bf16 base model (`16.0 GB`) and must support `K = 40` enterprise tenants, each with a `0.025 GB` (25 MB) rank-8 LoRA adapter. Compute total VRAM for (A) 40 separately merged full checkpoints vs. (B) 1 frozen base model + 40 hot-swapped LoRA adapters, and compute how many 80 GB GPUs each architecture needs (using `math.ceil(gb / 80)`). Print the recommendation string (`"hot_swap"` or `"merged"`) for multi-tenant serving and `"merged"` when `K = 1` with strict latency SLA.
+
+```text title="Expected output"
+merged_40=640.00 GB (8 GPUs) | hot_swap_40=17.00 GB (1 GPUs)
+multi_tenant=hot_swap, single_tenant_low_latency=merged
+```
+
+```python norun title="Starter"
+base_gb, adapter_gb, k_tenants, gpu_gb = 16.0, 0.025, 40, 80.0
+# TODO: compare VRAM & GPU counts and assign recommendations
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Merged checkpoints require $K \times \text{base\_gb}$; hot-swapped serving requires $\text{base\_gb} + K \times \text{adapter\_gb}$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+base_gb, adapter_gb, k_tenants, gpu_gb = 16.0, 0.025, 40, 80.0
+merged_gb = k_tenants * base_gb
+hotswap_gb = base_gb + k_tenants * adapter_gb
+merged_gpus = math.ceil(merged_gb / gpu_gb)
+hotswap_gpus = math.ceil(hotswap_gb / gpu_gb)
+
+multi_tenant = "hot_swap" if hotswap_gb < merged_gb else "merged"
+single_tenant_low_latency = "merged"
+
+print(
+    f"merged_40={merged_gb:.2f} GB ({merged_gpus} GPUs) | "
+    f"hot_swap_40={hotswap_gb:.2f} GB ({hotswap_gpus} GPUs)"
+)
+print(
+    f"multi_tenant={multi_tenant}, "
+    f"single_tenant_low_latency={single_tenant_low_latency}"
+)
+assert merged_gpus == 8 and hotswap_gpus == 1
+assert multi_tenant == "hot_swap"
+```
+
+```text title="Output"
+merged_40=640.00 GB (8 GPUs) | hot_swap_40=17.00 GB (1 GPUs)
+multi_tenant=hot_swap, single_tenant_low_latency=merged
+```
+
+**How it works:**
+
+1. For 40 tenants, hot-swapping cuts VRAM from `640 GB` (8 GPUs) down to `17 GB` (1 GPU)—an $8\times$ hardware saving.
+2. For a single tenant (`K = 1`), merging eliminates every LoRA bypass matmul at zero extra VRAM cost.
+
+</details>
+
+## Challenge
+
+### M58-X01 · Batched 4D block-diagonal attention with zero cross-doc leak proof
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: implement `batched_packed_mask(doc_ids)` taking `(B, T)` document IDs and returning a `(B, 1, T, T)` boolean causal block-diagonal mask, plus a 1-layer multi-head self-attention block (`d_model=32, n_heads=4`) with learned positional embeddings `pos_emb`. Pack two pairs of sequences (`B = 2, T = 10`, Doc 0 length 5 and Doc 1 length 5 with reset `pos_ids = [0..4, 0..4]`). Mutate Doc 0's tokens completely and prove: (1) naive causal attention drifts substantially on Doc 1 (`> 1e-2`), while (2) block-diagonal attention has `< 1e-6` drift on Doc 1!
+
+```text title="Expected output"
+mask_shape=(2, 1, 10, 10), naive_drift_gt_1e2=True, block_drift_lt_1e6=True
+```
+
+```python norun title="Starter"
+def batched_packed_mask(doc_ids: torch.Tensor) -> torch.Tensor:
+    # TODO: return bool (B, 1, T, T) causal & same_doc mask
+    raise NotImplementedError
+
+# TODO: run attention on original vs Doc-0-mutated packed batch and verify zero leak
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)` produces `(B, T, T)`; intersect with `causal.unsqueeze(0)` and call `.unsqueeze(1)` to broadcast over `n_heads`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Apply `scores = scores.masked_fill(~mask, float("-inf"))` before `F.softmax(scores, dim=-1)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def batched_packed_mask(doc_ids: torch.Tensor) -> torch.Tensor:
+    _, t_len = doc_ids.shape
+    causal = torch.tril(torch.ones(t_len, t_len, dtype=torch.bool))
+    same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)
+    return (causal.unsqueeze(0) & same_doc).unsqueeze(1)
+
+
+class TinyAttn(nn.Module):
+    def __init__(self, vocab: int = 50, d_model: int = 32, n_heads: int = 4) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.dh = d_model // n_heads
+        self.tok = nn.Embedding(vocab, d_model)
+        self.pos = nn.Embedding(16, d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.proj = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self, idx: torch.Tensor, pos_ids: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        bsz, t_len = idx.shape
+        x = self.tok(idx) + self.pos(pos_ids)
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        q = q.view(bsz, t_len, self.n_heads, self.dh).transpose(1, 2)
+        k = k.view(bsz, t_len, self.n_heads, self.dh).transpose(1, 2)
+        v = v.view(bsz, t_len, self.n_heads, self.dh).transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.dh)
+        scores = scores.masked_fill(~mask, float("-inf"))
+        out = (F.softmax(scores, dim=-1) @ v).transpose(1, 2).contiguous()
+        return self.proj(out.view(bsz, t_len, -1))
+
+
+torch.manual_seed(42)
+model = TinyAttn()
+idx = torch.randint(0, 50, (2, 10))
+idx_mut = idx.clone()
+idx_mut[:, :5] = (idx_mut[:, :5] + 7) % 50  # Mutate Doc 0 completely
+
+doc_ids = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1, 1, 1]] * 2)
+pos_ids = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]] * 2)
+b_mask = batched_packed_mask(doc_ids)
+n_mask = torch.tril(torch.ones(10, 10, dtype=torch.bool)).view(1, 1, 10, 10)
+
+with torch.no_grad():
+    naive_drift = (
+        (model(idx, pos_ids, n_mask)[:, 5:] - model(idx_mut, pos_ids, n_mask)[:, 5:])
+        .abs()
+        .max()
+        .item()
+    )
+    block_drift = (
+        (model(idx, pos_ids, b_mask)[:, 5:] - model(idx_mut, pos_ids, b_mask)[:, 5:])
+        .abs()
+        .max()
+        .item()
+    )
+
+print(
+    f"mask_shape={tuple(b_mask.shape)}, "
+    f"naive_drift_gt_1e2={naive_drift > 1e-2}, "
+    f"block_drift_lt_1e6={block_drift < 1e-6}"
+)
+assert tuple(b_mask.shape) == (2, 1, 10, 10)
+assert naive_drift > 1e-2 and block_drift < 1e-6
+```
+
+```text title="Output"
+mask_shape=(2, 1, 10, 10), naive_drift_gt_1e2=True, block_drift_lt_1e6=True
+```
+
+**How it works:**
+
+1. Broadcasting `(B, 1, T, T)` across all 4 attention heads cleanly supports heterogeneous document boundaries in every row of a batch.
+2. Mutating Doc 0 causes zero numerical leakage into Doc 1 (`< 1e-6`), whereas naive causal attention leaks across the boundary.
+
+</details>
+
+### M58-X02 · End-to-end prompt-masked vs. unmasked SFT comparison on `data/reviews.csv`
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: sample 120 positive and 120 negative reviews from `data/reviews.csv`, format each as `[USER] + words[:12] + [ASST] + [label, EOS]` using a 120-word vocabulary, and train two identical copies of a tiny 1-layer causal sequence model (`d_model=32`, 60 AdamW steps, `lr=8e-3`)—one with unmasked cross-entropy and one with `-100` prompt masking. Evaluate both on the same held-out masked response cross-entropy and assert that prompt-masked SFT reaches lower validation response loss than unmasked SFT.
+
+```text title="Expected output"
+masked_beats_unmasked=True, both_below_1_nat=True
+```
+
+```python norun title="Starter"
+# TODO: build tiny review SFT dataset, train unmasked vs -100 masked, compare val response CE
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `ignore_index=-100` for both training (with `y_masked` vs. `y_unmasked`) and validation (always using `val_y_masked` so both models are graded fairly on assistant responses!).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+from collections import Counter
+
+pos_df = reviews[reviews["sentiment"] == "positive"].iloc[:120]
+neg_df = reviews[reviews["sentiment"] == "negative"].iloc[:120]
+df = (
+    pd.concat([pos_df, neg_df])
+    .sample(frac=1.0, random_state=42)
+    .reset_index(drop=True)
+)
+
+cnt: Counter[str] = Counter()
+for t in df["text"]:
+    cnt.update(re.findall(r"[a-z]+", t.lower()))
+for w in ["positive", "negative"]:
+    cnt[w] += 1000
+vocab = ["<pad>", "<unk>", "<usr>", "<ast>", "<eos>"] + [
+    w for w, _ in cnt.most_common(120)
+]
+st = {w: i for i, w in enumerate(vocab)}
+V_ex = len(vocab)
+
+xs, ym, yu = [], [], []
+for _, r in df.iterrows():
+    ws = [st.get(w, 1) for w in re.findall(r"[a-z]+", r["text"].lower())][:12]
+    prompt = [2] + ws + [3]
+    resp = [st[r["sentiment"]], 4]
+    full = prompt + resp
+    pad = 16 - len(full[:-1])
+    xs.append(full[:-1] + [0] * pad)
+    ym.append([-100] * (len(prompt) - 1) + resp + [-100] * pad)
+    yu.append(full[1:] + [-100] * pad)
+
+X = torch.tensor(xs, dtype=torch.long)
+Ym = torch.tensor(ym, dtype=torch.long)
+Yu = torch.tensor(yu, dtype=torch.long)
+tr_X, va_X = X[:180], X[180:]
+tr_Ym, va_Ym = Ym[:180], Ym[180:]
+tr_Yu = Yu[:180]
+
+
+class MiniSeq(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(V_ex, 32)
+        self.pos = nn.Embedding(16, 32)
+        self.qkv = nn.Linear(32, 96, bias=False)
+        self.o = nn.Linear(32, 32, bias=False)
+        self.head = nn.Linear(32, V_ex, bias=False)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        _, t = idx.shape
+        x = self.emb(idx) + self.pos(torch.arange(t))
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        sc = (q @ k.transpose(-2, -1)) / math.sqrt(32)
+        causal = torch.tril(torch.ones(t, t, dtype=torch.bool))
+        sc = sc.masked_fill(~causal, float("-inf"))
+        x = x + self.o(F.softmax(sc, dim=-1) @ v)
+        return self.head(x)
+
+
+torch.manual_seed(42)
+init_m = MiniSeq()
+val_losses = {}
+for name, tr_Y in [("unmasked", tr_Yu), ("masked", tr_Ym)]:
+    torch.manual_seed(42)
+    m = copy.deepcopy(init_m)
+    opt = torch.optim.AdamW(m.parameters(), lr=8e-3)
+    for _ in range(60):
+        opt.zero_grad()
+        loss = F.cross_entropy(
+            m(tr_X).reshape(-1, V_ex), tr_Y.reshape(-1), ignore_index=-100
+        )
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        val_losses[name] = F.cross_entropy(
+            m(va_X).reshape(-1, V_ex), va_Ym.reshape(-1), ignore_index=-100
+        ).item()
+
+beats = val_losses["masked"] < val_losses["unmasked"]
+below = val_losses["masked"] < 1.0 and val_losses["unmasked"] < 1.0
+print(f"masked_beats_unmasked={beats}, both_below_1_nat={below}")
+assert beats and below
+```
+
+```text title="Output"
+masked_beats_unmasked=True, both_below_1_nat=True
+```
+
+**How it works:**
+
+1. Both models start from identical weights `init_m` and are evaluated on the exact same masked validation response targets `va_Ym`.
+2. Concentrating 100% of gradient updates on the response tokens allows masked SFT to converge faster and reach lower response cross-entropy.
+
+</details>
+
+### M58-X03 · Implement `DoRALinear` from scratch with merge support
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: implement `DoRALinear(base, r=4, alpha=8.0)` computing $W' = m \odot \frac{W_0 + \frac{\alpha}{r}BA}{\|W_0 + \frac{\alpha}{r}BA\|_c}$ (where row norms are computed across `dim=1`), initialized with $m = \|W_0\|_c$, Kaiming $A$, and zero $B$. Add a `.merge()` method that returns a plain `nn.Linear` containing the folded weight $W'$ and copied bias. Verify step-0 exact equivalence (`< 1e-6`), train for 20 Adam steps (`lr=2e-2`), and assert `.merge()` matches the unmerged DoRA output within `1e-5`.
+
+```text title="Expected output"
+step0_ok=True, loss_dropped=True, merge_ok=True
+```
+
+```python norun title="Starter"
+class DoRALinear(nn.Module):
+    # TODO: m = row norm of W_0, effective_weight(), forward(), and merge() -> nn.Linear
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+In PyTorch `nn.Linear`, `weight` has shape `(out_features, in_features)`, so each output channel's norm is `w_dir.norm(p=2, dim=1, keepdim=True)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+`.merge()` simply copies `self.effective_weight()` into a new `nn.Linear.weight` under `torch.no_grad()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class DoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        self.base = base
+        self.scaling = alpha / r
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.lora_A = nn.Parameter(torch.empty(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+        with torch.no_grad():
+            self.m = nn.Parameter(self.base.weight.norm(p=2, dim=1).clone())
+
+    def effective_weight(self) -> torch.Tensor:
+        w_dir = self.base.weight + self.scaling * (self.lora_B @ self.lora_A)
+        w_norm = w_dir.norm(p=2, dim=1, keepdim=True).detach().clamp(min=1e-8)
+        return self.m.unsqueeze(1) * (w_dir / w_norm)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.effective_weight(), self.base.bias)
+
+    def merge(self) -> nn.Linear:
+        out = nn.Linear(
+            self.base.in_features,
+            self.base.out_features,
+            bias=self.base.bias is not None,
+        )
+        with torch.no_grad():
+            out.weight.copy_(self.effective_weight())
+            if self.base.bias is not None and out.bias is not None:
+                out.bias.copy_(self.base.bias)
+        return out
+
+
+torch.manual_seed(42)
+base = nn.Linear(24, 16, bias=True)
+dora = DoRALinear(copy.deepcopy(base), r=4, alpha=8.0)
+x = torch.randn(10, 24)
+step0_ok = torch.allclose(dora(x), base(x), atol=1e-6)
+
+target = 1.4 * base(x).detach() + 0.05 * torch.randn(10, 16)
+opt = torch.optim.Adam([dora.m, dora.lora_A, dora.lora_B], lr=2e-2)
+loss0 = F.mse_loss(dora(x), target).item()
+for _ in range(20):
+    opt.zero_grad()
+    loss = F.mse_loss(dora(x), target)
+    loss.backward()
+    opt.step()
+loss_end = loss.item()
+
+merged = dora.merge()
+merge_ok = torch.allclose(dora(x), merged(x), atol=1e-5)
+dropped = loss_end < loss0 * 0.2
+print(f"step0_ok={step0_ok}, loss_dropped={dropped}, merge_ok={merge_ok}")
+assert step0_ok and loss_end < loss0 * 0.2 and merge_ok
+```
+
+```text title="Output"
+step0_ok=True, loss_dropped=True, merge_ok=True
+```
+
+**How it works:**
+
+1. At step 0, $B = 0$ and $m = \|W_0\|_c$, so $m \odot (W_0 / \|W_0\|_c) = W_0$ exactly.
+2. After training, folding `effective_weight()` into a standard `nn.Linear` gives zero extra inference cost, just like LoRA.
+
+</details>
+
+### M58-X04 · Quantify LoRA SVD rank recovery on a synthetic weight delta
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: construct a frozen base weight $W_0 \in \mathbb{R}^{24 \times 24}$ and a ground-truth **exact rank-4** task delta $\Delta W^* = U_4 V_4^\top$ ($U_4 \in \mathbb{R}^{24 \times 4}, V_4 \in \mathbb{R}^{4 \times 24}$). Generate 200 inputs $X \sim \mathcal{N}(0, I)$ and noiseless targets $Y = X (W_0 + \Delta W^*)^\top$. Fit `LoRALinear(r=r, alpha=2*r)` for `r in [1, 2, 4, 8]` using Adam (`lr=3e-2`, `180` steps) and verify that final MSE drops monotonically as `r` rises from `1` to `4`, reaching `< 1e-4` once `r >= 4`.
+
+```text title="Expected output"
+monotone_1_to_4=True, r4_recovered=True, r8_recovered=True
+```
+
+```python norun title="Starter"
+# TODO: build exact rank-4 target delta, fit LoRA for r in [1, 2, 4, 8], check recovery at r>=4
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Because $\operatorname{rank}(\Delta W^*) = 4$, any rank $r \lt 4$ faces an irreducible Eckart–Young approximation floor, while $r \ge 4$ can represent $\Delta W^*$ with near-zero error.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int, alpha: float) -> None:
+        super().__init__()
+        self.base = base
+        self.scaling = alpha / r
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.lora_A = nn.Parameter(torch.empty(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + self.scaling * ((x @ self.lora_A.T) @ self.lora_B.T)
+
+
+torch.manual_seed(42)
+base = nn.Linear(24, 24, bias=False)
+u4 = torch.randn(24, 4) * 0.3
+v4 = torch.randn(4, 24) * 0.3
+delta_star = u4 @ v4
+X = torch.randn(200, 24)
+Y = F.linear(X, base.weight.detach() + delta_star)
+
+mses = {}
+for r in [1, 2, 4, 8]:
+    torch.manual_seed(42)
+    layer = LoRALinear(copy.deepcopy(base), r=r, alpha=float(2 * r))
+    opt = torch.optim.Adam([layer.lora_A, layer.lora_B], lr=3e-2)
+    for _ in range(180):
+        opt.zero_grad()
+        loss = F.mse_loss(layer(X), Y)
+        loss.backward()
+        opt.step()
+    mses[r] = loss.item()
+
+monotone = mses[1] > mses[2] > mses[4]
+print(
+    f"monotone_1_to_4={monotone}, "
+    f"r4_recovered={mses[4] < 1e-4}, r8_recovered={mses[8] < 1e-4}"
+)
+assert monotone and mses[4] < 1e-4 and mses[8] < 1e-4
+```
+
+```text title="Output"
+monotone_1_to_4=True, r4_recovered=True, r8_recovered=True
+```
+
+**How it works:**
+
+1. Below the true intrinsic rank ($r = 1, 2 \lt 4$), LoRA cannot span all four directions of $\Delta W^*$, leaving residual MSE.
+2. Once $r \ge 4$, LoRA recovers the exact subspace (`MSE < 1e-4`), illustrating why choosing $r$ near the task's intrinsic rank captures almost all available accuracy.
+
+</details>
+
+### M58-X05 · Simulated 4-bit blockwise QLoRA dequantization + LoRA forward pass
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: implement a compact `SimQLoRALinear(base, r=4, alpha=8.0, block_size=16)` that quantizes `base.weight` (`32 x 32`) into symmetric signed 4-bit integers (`-7..7`, stored in `int8` buffer) with one fp16/fp32 scale factor per block of 16 weights, freezes those buffers, and in `forward(x)` dequantizes the base weights on the fly (`q_weight.float() * scales`) before adding the fp32 LoRA bypass `(alpha / r) * ((x @ A.T) @ B.T)`. Verify: (1) effective storage drops to `<= 0.75` bytes/param (4-bit weight + 1 fp32 scale per 16 weights), (2) quantization max weight error is `< 0.05`, and (3) backward pass produces gradients **only** on `lora_A` and `lora_B`.
+
+```text title="Expected output"
+effective_bytes_per_param=0.75, quant_err_lt_005=True, only_lora_has_grad=True
+```
+
+```python norun title="Starter"
+class SimQLoRALinear(nn.Module):
+    # TODO: blockwise symmetric 4-bit quantization of base.weight + trainable LoRA bypass
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Reshape `W` into `(-1, block_size)`, compute `scale = W_blk.abs().amax(dim=1, keepdim=True) / 7.0`, and store `q = torch.round(W_blk / scale).clamp(-7, 7).to(torch.int8)` via `self.register_buffer(...)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Every block of 16 weights uses $16 \times 0.5\text{ bytes} = 8\text{ bytes}$ for packed 4-bit nibbles plus $4\text{ bytes}$ for one fp32 scale = $12 / 16 = 0.75$ bytes/param (double quantization shrinks that even further toward `0.5` bytes/param!).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class SimQLoRALinear(nn.Module):
+    def __init__(
+        self,
+        base: nn.Linear,
+        r: int = 4,
+        alpha: float = 8.0,
+        block_size: int = 16,
+    ) -> None:
+        super().__init__()
+        self.out_features, self.in_features = base.weight.shape
+        self.block_size = block_size
+        self.scaling = alpha / r
+
+        w_blk = base.weight.detach().reshape(-1, block_size)
+        scale = (w_blk.abs().amax(dim=1, keepdim=True) / 7.0).clamp(min=1e-8)
+        q_blk = torch.round(w_blk / scale).clamp(-7, 7).to(torch.int8)
+        self.register_buffer("q_weight", q_blk)
+        self.register_buffer("scales", scale)
+
+        self.lora_A = nn.Parameter(torch.empty(r, self.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(self.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def dequantize(self) -> torch.Tensor:
+        return (self.q_weight.float() * self.scales).reshape(
+            self.out_features, self.in_features
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w_deq = self.dequantize()
+        return F.linear(x, w_deq) + self.scaling * ((x @ self.lora_A.T) @ self.lora_B.T)
+
+
+torch.manual_seed(42)
+base = nn.Linear(32, 32, bias=False)
+qlora = SimQLoRALinear(base, r=4, alpha=8.0, block_size=16)
+
+quant_err = (qlora.dequantize() - base.weight.detach()).abs().max().item()
+# 0.5 bytes per packed 4-bit weight + 4 bytes fp32 scale per 16 weights
+total_bytes = qlora.q_weight.numel() * 0.5 + qlora.scales.numel() * 4.0
+eff_bpp = total_bytes / base.weight.numel()
+
+x = torch.randn(4, 32)
+loss = qlora(x).pow(2).mean()
+loss.backward()
+param_names = sorted(n for n, p in qlora.named_parameters() if p.grad is not None)
+only_lora = param_names == ["lora_A", "lora_B"]
+
+print(
+    f"effective_bytes_per_param={eff_bpp:.2f}, "
+    f"quant_err_lt_005={quant_err < 0.05}, only_lora_has_grad={only_lora}"
+)
+assert math.isclose(eff_bpp, 0.75)
+assert quant_err < 0.05 and only_lora
+```
+
+```text title="Output"
+effective_bytes_per_param=0.75, quant_err_lt_005=True, only_lora_has_grad=True
+```
+
+**How it works:**
+
+1. Storing frozen base weights as blockwise 4-bit integers + per-block scales cuts static weight memory from 4.0 bytes/param (fp32) or 2.0 bytes/param (bf16) down to `0.75` bytes/param while keeping weight reconstruction error below `0.05`.
+2. Dequantizing on the fly inside `forward()` allows gradients to flow cleanly into the full-precision `lora_A` and `lora_B` adapters without storing gradients for $W_0$.
+
+</details>

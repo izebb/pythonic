@@ -1,0 +1,1662 @@
+---
+title: "48. Optimization and automatic differentiation"
+description: Master convexity, Lagrange multipliers and KKT intuition, Newton and L-BFGS solvers, modern ML optimizers (Momentum, RMSProp, AdamW, schedules), and reverse-mode automatic differentiation from scratch.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+In [module 47](/foundations-deep-dive/47-calculus-for-ml/) you learned how gradients measure steepest ascent, how Jacobians linearize vector maps, and how Hessians capture local curvature. Knowing the slope of a hill, however, is only half the story: you still have to hike down it—fast, reliably, and sometimes without stepping outside a fenced trail. This module builds the two engines that turn calculus into working machine learning: **numerical optimization** (from convex bowls and Lagrange multipliers to Newton, L-BFGS, Momentum, RMSProp, and AdamW) and **automatic differentiation** (building a reverse-mode scalar and 2-D `Tensor` autograd engine from scratch and verifying every gradient against `torch.autograd`).
+
+## What you will learn
+
+- Distinguish convex bowls from rugged non-convex landscapes, quantify **strong convexity** and Hessian **condition numbers**, and predict when gradient descent will zigzag.
+- Interpret **Lagrange multipliers** and **KKT conditions** geometrically to explain why L1 penalties produce exact sparsity while L2 penalties shrink weights smoothly, and solve constrained problems with `scipy.optimize.minimize`.
+- Accelerate smooth optimization with **backtracking line search**, **Newton's method**, and quasi-Newton **L-BFGS**.
+- Implement **SGD**, **Momentum**, **RMSProp**, **Adam**, **AdamW**, and learning-rate schedules (step, exponential, cosine warmup) from scratch and pick the right optimizer for a problem.
+- Build both a scalar `Value` and a NumPy-backed 2-D `Tensor` **reverse-mode automatic differentiation** engine from scratch and verify gradients against `torch.autograd`.
+
+## Prerequisites
+
+- Derivatives, gradients, Jacobians, Hessians, and matrix calculus: [47. Calculus for machine learning](/foundations-deep-dive/47-calculus-for-ml/).
+- Eigenvalues, positive definite matrices, SVD, and condition numbers: [46. Linear algebra in depth](/foundations-deep-dive/46-linear-algebra-in-depth/).
+- Core ML workflows and neural network training loops: [32. Math for ML](/machine-learning/32-math-for-ml/) and [42. Deep learning with PyTorch](/machine-learning/42-deep-learning-pytorch/).
+- The course datasets `data/houses.csv`, `data/customers.csv`, and `data/reviews.csv`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one setup block for the lesson. It configures deterministic single-threaded PyTorch execution, clean NumPy formatting, and loads the three course datasets used throughout this module.
+
+```python
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+from scipy.optimize import minimize
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.set_printoptions(precision=4, suppress=True)
+
+houses = pd.read_csv("data/houses.csv")
+customers = pd.read_csv("data/customers.csv")
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+```
+
+### Convexity, strong convexity and condition numbers
+
+Before writing a single optimizer loop, ask yourself a fundamental question: *If you drop a marble blindfolded onto a loss surface and let it roll downhill until it stops, how do you know it reached the lowest point on the entire map—not just a shallow puddle halfway up a mountain?*
+
+The answer depends on the geometry of the landscape:
+
+- A **convex function** behaves like a **single smooth bowl**. Geometrically, if you pick any two points $\mathbf{u}$ and $\mathbf{v}$ on the surface and stretch a straight string between them, the string never dips below the bowl:
+  $$
+  f\bigl(t\mathbf{u} + (1 - t)\mathbf{v}\bigr) \le t f(\mathbf{u}) + (1 - t) f(\mathbf{v}) \qquad \text{for all } t \in [0, 1]
+  $$
+  For a twice-differentiable function, convexity is equivalent to its Hessian being positive semidefinite everywhere ($\nabla^2 f(\mathbf{w}) \succeq 0$, all eigenvalues $\ge 0$). On a convex bowl, **every local minimum is a global minimum**.
+- A **non-convex function**—like the loss surface of a multi-layer neural network—resembles a **rugged mountain range** full of valleys, ridges, local basins, and saddle points. Where you start and how you navigate now matter enormously.
+- Even on a convex bowl, two numbers control how fast gradient descent moves:
+  1. **Strong convexity** ($m \gt 0$): the bowl curves upward at least as steeply as a quadratic $\frac{m}{2}\lVert\mathbf{w}\rVert_2^2$ in every direction ($\lambda_{\min}(\nabla^2 f) \ge m \gt 0$). Strong convexity guarantees a *unique* global minimum and linear convergence.
+  2. **$L$-smoothness** ($L \gt 0$): the slope cannot bend faster than $L$ in any direction ($\lambda_{\max}(\nabla^2 f) \le L$). If your learning rate exceeds $2 / L$, gradient descent overshoots the opposite canyon wall and diverges.
+
+Divide the steepest curvature by the gentlest curvature and you get the **condition number (of a Hessian)**:
+
+$$
+\kappa = \frac{L}{m} = \frac{\lambda_{\max}(\nabla^2 f)}{\lambda_{\min}(\nabla^2 f)} \ge 1
+$$
+
+Picture a round soup bowl ($\kappa = 1$) versus a razor-thin canyon ($\kappa = 50$): in a round bowl, the negative gradient points straight at the bottom. In a narrow ravine, the canyon walls are $50\times$ steeper than the canyon floor—so the gradient points almost directly across the canyon instead of along it!
+
+<Aside type="tip" title="Pause and predict">
+
+Suppose a 2-D quadratic bowl $f(w_1, w_2) = \frac{1}{2}(w_1^2 + 25 w_2^2)$ has condition number $\kappa = 25 / 1 = 25$. You start at $(w_1, w_2) = (2.0, 0.5)$ and run gradient descent with step size $\eta = 0.075$ (safely below $2 / L = 0.08$). Will $w_2$ converge smoothly to zero, or will it bounce back and forth across the $w_1$-axis while $w_1$ crawls?
+
+</Aside>
+
+Let's visualize both contrasts side by side: a convex bowl versus a rugged non-convex terrain, and gradient descent on a round bowl ($\kappa = 1$) versus a narrow ravine ($\kappa = 25$).
+
+```python
+def gd_quad(
+    Q: np.ndarray, w0: np.ndarray, lr: float, steps: int
+) -> np.ndarray:
+    """Run gradient descent on f(w) = 0.5 * w^T Q w."""
+    path = [w0.copy()]
+    w = w0.copy()
+    for _ in range(steps):
+        w = w - lr * (Q @ w)
+        path.append(w.copy())
+    return np.array(path)
+
+
+Q_round = np.diag([1.0, 1.0])
+Q_ravine = np.diag([1.0, 25.0])
+w0 = np.array([2.0, 0.5])
+
+path_round = gd_quad(Q_round, w0, lr=0.25, steps=20)
+path_ravine = gd_quad(Q_ravine, w0, lr=0.075, steps=20)
+
+loss_round = 0.5 * float(path_round[-1] @ Q_round @ path_round[-1])
+loss_ravine = 0.5 * float(path_ravine[-1] @ Q_ravine @ path_ravine[-1])
+print("round bowl final w: ", path_round[-1], "loss:", round(loss_round, 6))
+print("ravine final w:     ", path_ravine[-1], "loss:", round(loss_ravine, 6))
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
+
+# Left: convex bowl vs rugged non-convex mountain range
+x_grid = np.linspace(-3.0, 3.0, 300)
+convex_y = 0.35 * x_grid**2 + 0.4
+rugged_y = 0.25 * x_grid**2 + 0.9 * np.sin(2.2 * x_grid) + 1.2
+axes[0].plot(
+    x_grid, convex_y, lw=2.2, color="tab:blue", label="Convex bowl (1 global min)"
+)
+axes[0].plot(
+    x_grid, rugged_y, lw=2.2, color="tab:orange", label="Non-convex range (local mins)"
+)
+axes[0].scatter([0.0], [0.4], color="tab:blue", s=55, zorder=5)
+local_idx = np.argmin(rugged_y[x_grid > 1.0]) + int(np.sum(x_grid <= 1.0))
+global_idx = int(np.argmin(rugged_y))
+axes[0].scatter(
+    [x_grid[global_idx]],
+    [rugged_y[global_idx]],
+    color="tab:green",
+    s=60,
+    zorder=5,
+    label="Global min",
+)
+axes[0].scatter(
+    [x_grid[local_idx]],
+    [rugged_y[local_idx]],
+    color="tab:red",
+    s=60,
+    zorder=5,
+    label="Local min trap",
+)
+axes[0].set_title("Convex bowl vs. rugged mountain range")
+axes[0].set_xlabel("Parameter w")
+axes[0].set_ylabel("Loss f(w)")
+axes[0].legend(fontsize=8, loc="upper center")
+axes[0].grid(alpha=0.25)
+
+# Right: ravine zigzagging
+w1g, w2g = np.meshgrid(np.linspace(-0.4, 2.3, 200), np.linspace(-0.7, 0.7, 200))
+Z_ravine = 0.5 * (w1g**2 + 25.0 * w2g**2)
+levels_r = np.geomspace(0.05, 8.0, 12)
+axes[1].contour(w1g, w2g, Z_ravine, levels=levels_r, cmap="viridis", alpha=0.7)
+axes[1].plot(
+    path_ravine[:, 0],
+    path_ravine[:, 1],
+    "o-",
+    color="tab:red",
+    lw=1.6,
+    ms=3.5,
+    label="Ravine (kappa=25)",
+)
+axes[1].plot(
+    path_round[:, 0],
+    path_round[:, 1],
+    "s--",
+    color="tab:blue",
+    lw=1.6,
+    ms=3.5,
+    label="Round bowl (kappa=1)",
+)
+axes[1].scatter(
+    [0.0], [0.0], marker="*", s=140, color="gold", edgecolor="black", zorder=6
+)
+axes[1].set_title("Condition number drives zigzagging (20 steps)")
+axes[1].set_xlabel("w1 (gentle canyon floor)")
+axes[1].set_ylabel("w2 (steep canyon walls)")
+axes[1].legend(fontsize=8)
+axes[1].grid(alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+round bowl final w:  [0.0063 0.0016] loss: 2.1e-05
+ravine final w:      [0.4206 0.0346] loss: 0.103419
+```
+
+<Figure src="generated/foundations-deep-dive/48-optimization-and-autograd/index/fig-01.png" alt="Two-panel plot. Left: a smooth blue convex parabola with a single global minimum compared against an undulating orange non-convex curve with a green global minimum and a red local minimum trap. Right: elongated elliptical contours of a condition-number-25 ravine where red gradient descent steps zigzag violently across the narrow w2 walls while making slow progress along w1, contrasted with a direct dashed blue path on a round bowl." caption="Left: convex bowl vs. non-convex mountain range. Right: high Hessian condition number forces plain gradient descent to zigzag across canyon walls." />
+
+Look at the numbers and the right-hand plot: after 20 steps, the round bowl is already within $0.006$ of the minimum, while the ravine path spends almost all of its energy bouncing back and forth across $w_2$ because $(1 - \eta \cdot 25) = 1 - 1.875 = -0.875$ flips sign at every step while $(1 - \eta \cdot 1) = 0.925$ barely moves $w_1$. Standardizing features—or switching to a curvature-aware or momentum-based optimizer—directly attacks this condition-number bottleneck.
+
+### Constrained optimization, Lagrange multipliers and KKT intuition
+
+Now imagine you are no longer free to walk anywhere on the hillside. A ranger has built a **fenced trail**—an equality constraint $h(\mathbf{w}) = 0$ (stay on the path) or an inequality constraint $g(\mathbf{w}) \le 0$ (stay inside the meadow). How do you know you have reached the lowest point along the fence?
+
+Ask yourself: *If the hillside contour lines cross the fence at an angle, can you still walk downhill without climbing over the fence?* Yes—just walk along the fence toward the lower contour! You can stop **only when the hillside contour kisses the fence tangentially**. At that exact kissing point, the normal to the contour ($\nabla f(\mathbf{w})$) and the normal to the fence ($\nabla h(\mathbf{w})$) point along the same line:
+
+$$
+\nabla f(\mathbf{w}^*) + \lambda \nabla h(\mathbf{w}^*) = \mathbf{0} \qquad \text{with } h(\mathbf{w}^*) = 0
+$$
+
+The scalar $\lambda$ is the **Lagrange multiplier**, and $\mathcal{L}(\mathbf{w}, \lambda) = f(\mathbf{w}) + \lambda h(\mathbf{w})$ is the **Lagrangian**. Its size $|\lambda|$ even has an economic meaning: it is the *shadow price*—how much the minimum loss would drop if the ranger moved the fence outward by one tiny unit.
+
+What if the constraint is an inequality $g(\mathbf{w}) \le 0$ (a fenced meadow rather than a thin trail)? Either the unconstrained bottom of the bowl already sits *inside* the meadow (the fence does not matter, so its multiplier is $0$), or the bottom lies *outside* the meadow and you end up pressed tightly against the boundary ($g(\mathbf{w}^*) = 0$) with the hillside pulling you outward against the fence ($\mu \gt 0$). The **KKT conditions** (Karush–Kuhn–Tucker) state all four requirements for a constrained optimum $\mathbf{w}^*$ with inequality constraints $g_i(\mathbf{w}) \le 0$:
+
+1. **Stationarity:** $\nabla f(\mathbf{w}^*) + \sum_i \mu_i \nabla g_i(\mathbf{w}^*) = \mathbf{0}$
+2. **Primal feasibility:** $g_i(\mathbf{w}^*) \le 0$ for all $i$
+3. **Dual feasibility:** $\mu_i \ge 0$ for all $i$ (the fence pushes back, never pulls you out)
+4. **Complementary slackness:** $\mu_i g_i(\mathbf{w}^*) = 0$ for every $i$—either the constraint is active ($g_i = 0$) or its multiplier is inactive ($\mu_i = 0$).
+
+This single geometric picture explains two pillars of machine learning at once:
+
+- **Ridge vs. Lasso regularization:** Minimizing $\operatorname{MSE}(\mathbf{w}) + \lambda \lVert\mathbf{w}\rVert_2^2$ is equivalent (via Lagrange duality) to minimizing $\operatorname{MSE}(\mathbf{w})$ inside an **L2 circle** $\lVert\mathbf{w}\rVert_2^2 \le t$. Minimizing $\operatorname{MSE}(\mathbf{w}) + \lambda \lVert\mathbf{w}\rVert_1$ corresponds to an **L1 diamond** $\lVert\mathbf{w}\rVert_1 \le t$.
+- **Support Vector Machines (SVMs):** Every training point imposes a margin inequality $1 - y_i(\mathbf{w}^\top \mathbf{x}_i + b) \le 0$. By complementary slackness, points safely outside the margin have $\mu_i = 0$ and never affect the decision boundary; only the few points sitting right on the margin ($g_i = 0$) get $\mu_i \gt 0$—they are the **support vectors**!
+
+<Aside type="tip" title="Pause and predict">
+
+Picture expanding elliptical MSE contours outward from the unconstrained OLS optimum on `data/houses.csv` until they first kiss either a smooth circular L2 fence or a pointy diamond-shaped L1 fence centered at $(0, 0)$. Which shape is far more likely to be kissed right at a corner on a coordinate axis—setting one feature weight to **exact zero**?
+
+</Aside>
+
+Let's test that prediction directly on `data/houses.csv` using two standardized predictors (`sqft` and `lot_sqft`) predicting standardized `log(price)`.
+
+```python
+h_sub = houses[["sqft", "lot_sqft", "price"]].dropna()
+X2 = h_sub[["sqft", "lot_sqft"]].to_numpy(dtype=float)
+X2 = (X2 - X2.mean(axis=0)) / X2.std(axis=0)
+y2 = np.log(h_sub["price"].to_numpy(dtype=float))
+y2 = (y2 - y2.mean()) / y2.std()
+
+w_ols = np.linalg.lstsq(X2, y2, rcond=None)[0]
+
+
+def mse_loss(w: np.ndarray) -> float:
+    resid = X2 @ w - y2
+    return float(np.mean(resid**2))
+
+
+def mse_grad(w: np.ndarray) -> np.ndarray:
+    return (2.0 / len(y2)) * (X2.T @ (X2 @ w - y2))
+
+
+budget = 0.45
+# L2 ball: w1^2 + w2^2 <= budget^2
+res_l2 = minimize(
+    mse_loss,
+    x0=np.zeros(2),
+    jac=mse_grad,
+    method="SLSQP",
+    constraints={"type": "ineq", "fun": lambda w: budget**2 - float(w @ w)},
+)
+# L1 diamond via split non-negative variables w = u - v, sum(u + v) <= budget
+res_l1 = minimize(
+    lambda uv: mse_loss(uv[:2] - uv[2:]),
+    x0=np.full(4, 0.05),
+    method="SLSQP",
+    bounds=[(0.0, None)] * 4,
+    constraints={"type": "ineq", "fun": lambda uv: budget - float(np.sum(uv))},
+)
+w_l2 = res_l2.x
+w_l1 = res_l1.x[:2] - res_l1.x[2:]
+
+print("OLS weights (sqft, lot_sqft):", w_ols)
+print(
+    "L2-constrained weights:      ",
+    w_l2,
+    "| norm2:",
+    round(float(np.linalg.norm(w_l2)), 4),
+)
+print(
+    "L1-constrained weights:      ",
+    w_l1,
+    "| norm1:",
+    round(float(np.sum(np.abs(w_l1))), 4),
+)
+
+w1_v = np.linspace(-0.6, 1.0, 200)
+w2_v = np.linspace(-0.6, 0.8, 200)
+W1, W2 = np.meshgrid(w1_v, w2_v)
+Z_mse = np.array(
+    [[mse_loss(np.array([a, b])) for a in w1_v] for b in w2_v]
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
+theta = np.linspace(0, 2 * np.pi, 300)
+diamond_x = [budget, 0.0, -budget, 0.0, budget]
+diamond_y = [0.0, budget, 0.0, -budget, 0.0]
+
+for ax, name, w_opt, shape in [
+    (axes[0], "L2 circle (Ridge: smooth shrinkage)", w_l2, "circle"),
+    (axes[1], "L1 diamond (Lasso: corner sparsity)", w_l1, "diamond"),
+]:
+    levels = np.linspace(mse_loss(w_ols) + 0.01, mse_loss(w_ols) + 0.55, 10)
+    ax.contour(W1, W2, Z_mse, levels=levels, cmap="coolwarm", alpha=0.8)
+    if shape == "circle":
+        cx, cy = budget * np.cos(theta), budget * np.sin(theta)
+        ax.fill(cx, cy, color="tab:blue", alpha=0.18)
+        ax.plot(cx, cy, color="tab:blue", lw=2)
+    else:
+        ax.fill(diamond_x, diamond_y, color="tab:green", alpha=0.18)
+        ax.plot(diamond_x, diamond_y, color="tab:green", lw=2)
+    ax.scatter(
+        [w_ols[0]], [w_ols[1]], color="black", s=50, label="OLS optimum", zorder=5
+    )
+    ax.scatter(
+        [w_opt[0]],
+        [w_opt[1]],
+        color="tab:red",
+        s=70,
+        marker="D",
+        label="Constrained optimum",
+        zorder=6,
+    )
+    ax.axhline(0, color="gray", lw=0.6)
+    ax.axvline(0, color="gray", lw=0.6)
+    ax.set_aspect("equal")
+    ax.set_xlim(-0.58, 0.95)
+    ax.set_ylim(-0.58, 0.68)
+    ax.set_title(name, fontsize=10)
+    ax.set_xlabel("w_sqft")
+    ax.set_ylabel("w_lot_sqft")
+    ax.legend(fontsize=8, loc="upper left")
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+OLS weights (sqft, lot_sqft): [ 0.7395 -0.201 ]
+L2-constrained weights:       [ 0.437  -0.1073] | norm2: 0.45
+L1-constrained weights:       [0.45 0.  ] | norm1: 0.45
+```
+
+<Figure src="generated/foundations-deep-dive/48-optimization-and-autograd/index/fig-02.png" alt="Two side-by-side contour plots of MSE loss on standardized house sqft and lot_sqft. Left: an L2 circle centered at the origin kisses the elliptical MSE contour smoothly off the axes, keeping both weights nonzero. Right: an L1 diamond centered at the origin is kissed right at its eastern corner on the w_sqft axis, driving w_lot_sqft to exact zero." caption="Constrained optimization on houses.csv: the L2 circle shrinks both weights smoothly, whereas the L1 diamond's corner hits the axis and zeroes out lot_sqft." />
+
+Look at that red diamond in the right-hand panel: the elliptical loss contour kisses the eastern corner of the L1 diamond at `(0.45, 0.0)`, setting the weaker predictor `lot_sqft` to **exact zero** while keeping the L2 solution smoothly nonzero on both coordinates. The mystery of why Lasso performs automatic feature selection is purely geometric!
+
+### Line search, Newton's method and quasi-Newton L-BFGS
+
+Plain gradient descent asks two awkward questions at every step: *How far should I step?* and *Why am I ignoring how curved the hill is?*
+
+1. **Backtracking line search** answers the step-size question automatically. Start with a full trial step $\alpha = 1$ along a descent direction $\mathbf{d}$ (so $\nabla f(\mathbf{w})^\top \mathbf{d} \lt 0$). Shrink $\alpha \leftarrow \beta \alpha$ (typically $\beta = 0.5$) until the **Armijo condition** holds:
+   $$
+   f(\mathbf{w} + \alpha \mathbf{d}) \le f(\mathbf{w}) + c_1 \alpha \nabla f(\mathbf{w})^\top \mathbf{d} \qquad (c_1 \approx 10^{-4})
+   $$
+   In plain English: do not accept a step that overshoots into higher ground; demand a guaranteed fraction of the drop predicted by the local slope.
+
+2. **Newton's method (optimization)** answers the curvature question. Instead of following only the tangent plane (a first-order model), Newton fits a local **quadratic bowl** using both the gradient $\mathbf{g} = \nabla f(\mathbf{w})$ and the Hessian $H = \nabla^2 f(\mathbf{w})$:
+   $$
+   f(\mathbf{w} + \boldsymbol{\Delta}) \approx f(\mathbf{w}) + \mathbf{g}^\top \boldsymbol{\Delta} + \frac{1}{2}\boldsymbol{\Delta}^\top H \boldsymbol{\Delta}
+   $$
+   Setting the derivative with respect to $\boldsymbol{\Delta}$ to zero gives the Newton step:
+   $$
+   H \boldsymbol{\Delta} = -\mathbf{g} \quad \Longrightarrow \quad \mathbf{w}_{k+1} = \mathbf{w}_k + \alpha_k \boldsymbol{\Delta}
+   $$
+   Multiplying by $H^{-1}$ rescales every ravine back into a round bowl! On any quadratic bowl, Newton jumps to the exact minimum in **one single step**; near any smooth strongly convex minimum, it enjoys **quadratic convergence** (the number of accurate decimal digits roughly *doubles* every iteration).
+
+<Aside type="tip" title="Pause and predict">
+
+Newton's method converges in a handful of iterations—so why don't we use pure Newton's method to train a neural network with $p = 10{,}000{,}000$ parameters? Count the memory required to store the $p \times p$ Hessian matrix $H$ in 64-bit floats and the cost to solve $H\boldsymbol{\Delta} = -\mathbf{g}$.
+
+</Aside>
+
+Forming a $p \times p$ Hessian takes $O(p^2)$ memory and $O(p^3)$ work per step—fine for $p = 20$ logistic regression weights, completely impossible for $p = 10^7$ (800 terabytes just to store $H$!).
+
+3. **Quasi-Newton methods (BFGS and L-BFGS)** bridge the gap. Instead of computing the exact Hessian, BFGS builds a positive-definite approximation of $H^{-1}$ purely from the last step $\mathbf{s}_k = \mathbf{w}_{k+1} - \mathbf{w}_k$ and gradient change $\mathbf{y}_k = \mathbf{g}_{k+1} - \mathbf{g}_k$. **Limited-memory BFGS (L-BFGS)** stores only the most recent $m \approx 10$ pairs $(\mathbf{s}_k, \mathbf{y}_k)$, cutting memory from $O(p^2)$ down to $O(mp)$ while retaining superlinear convergence! That is why `L-BFGS-B` is the default workhorse behind `sklearn.linear_model.LogisticRegression` and `scipy.optimize.minimize`.
+
+Let's compare backtracking gradient descent, damped Newton's method, and SciPy's `BFGS` and `L-BFGS-B` on the classic 2-D **Rosenbrock banana valley** $f(x, y) = (1 - x)^2 + 100(y - x^2)^2$—a curved narrow canyon whose exact minimum sits at $(1, 1)$.
+
+```python
+def rosen(w: np.ndarray) -> float:
+    x, y = w[0], w[1]
+    return float((1.0 - x) ** 2 + 100.0 * (y - x**2) ** 2)
+
+
+def rosen_grad(w: np.ndarray) -> np.ndarray:
+    x, y = w[0], w[1]
+    return np.array([-2.0 * (1.0 - x) - 400.0 * x * (y - x**2), 200.0 * (y - x**2)])
+
+
+def rosen_hess(w: np.ndarray) -> np.ndarray:
+    x, y = w[0], w[1]
+    return np.array(
+        [[2.0 - 400.0 * y + 1200.0 * x**2, -400.0 * x], [-400.0 * x, 200.0]]
+    )
+
+
+def backtracking_line_search(
+    f,
+    g_val: np.ndarray,
+    w: np.ndarray,
+    d: np.ndarray,
+    c1: float = 1e-4,
+    beta: float = 0.5,
+) -> float:
+    alpha = 1.0
+    f0 = f(w)
+    slope = float(g_val @ d)
+    while f(w + alpha * d) > f0 + c1 * alpha * slope and alpha > 1e-12:
+        alpha *= beta
+    return alpha
+
+
+w_start = np.array([-1.2, 1.0])
+
+# Damped Newton with backtracking line search
+w_n = w_start.copy()
+newton_iters = 0
+for _ in range(1, 100):
+    newton_iters += 1
+    g = rosen_grad(w_n)
+    if np.linalg.norm(g) < 1e-8:
+        break
+    H = rosen_hess(w_n)
+    # Add tiny ridge if H is not positive definite far from optimum
+    eig_min = float(np.min(np.linalg.eigvalsh(H)))
+    if eig_min <= 1e-6:
+        H = H + (abs(eig_min) + 1e-3) * np.eye(2)
+    d = np.linalg.solve(H, -g)
+    alpha = backtracking_line_search(rosen, g, w_n, d)
+    w_n = w_n + alpha * d
+
+res_bfgs = minimize(rosen, w_start, jac=rosen_grad, method="BFGS", tol=1e-8)
+res_lbfgs = minimize(rosen, w_start, jac=rosen_grad, method="L-BFGS-B", tol=1e-8)
+
+print(
+    f"Newton (backtracking): iters={newton_iters:2d}  w={w_n}  loss={rosen(w_n):.2e}"
+)
+print(
+    f"SciPy BFGS:            iters={res_bfgs.nit:2d}  "
+    f"w={res_bfgs.x}  loss={res_bfgs.fun:.2e}"
+)
+print(
+    f"SciPy L-BFGS-B:        iters={res_lbfgs.nit:2d}  "
+    f"w={res_lbfgs.x}  loss={res_lbfgs.fun:.2e}"
+)
+```
+
+```text title="Output"
+Newton (backtracking): iters=22  w=[1. 1.]  loss=3.74e-21
+SciPy BFGS:            iters=34  w=[1. 1.]  loss=4.35e-25
+SciPy L-BFGS-B:        iters=36  w=[1. 1.]  loss=2.81e-12
+```
+
+All three reach $(1, 1)$ to machine-scale precision in roughly 20–35 iterations—whereas plain gradient descent takes thousands of steps to crawl along the curved banana floor. Notice the safeguard we added to Newton's Hessian: far from a minimum on a non-convex surface, $H$ can have a negative eigenvalue (pointing uphill toward a saddle!). Shifting $H$ to be positive definite guarantees a descent direction.
+
+### First-order ML optimizers: SGD, Momentum, RMSProp and AdamW
+
+When a dataset has millions of rows and a neural network has millions of parameters, even L-BFGS becomes awkward because exact line searches break under **mini-batch gradient noise**. Instead, deep learning relies on fast **first-order optimizers** that cost only $O(p)$ per step.
+
+Let's build up the modern family one physical intuition at a time:
+
+1. **Stochastic Gradient Descent (SGD):** Uses a noisy mini-batch gradient $\mathbf{g}_t$ to take a simple step $\mathbf{w}_{t+1} = \mathbf{w}_t - \eta \mathbf{g}_t$. Cheap, simple, and generalizes well—but zigzags badly in narrow ravines and gets buffeted by noisy gradients.
+
+2. **Momentum:** Imagine replacing a weightless marble with a **heavy bowling ball** rolling down the ravine. Tiny bumps across the canyon walls push left, then right, then left—so those opposing forces **cancel out** in the ball's velocity $\mathbf{v}_t$. Meanwhile, the gentle consistent pull along the canyon floor keeps adding up!
+   $$
+   \mathbf{v}_t = \beta \mathbf{v}_{t-1} + \mathbf{g}_t \qquad (\beta \approx 0.9), \qquad \mathbf{w}_{t+1} = \mathbf{w}_t - \eta \mathbf{v}_t
+   $$
+
+3. **RMSProp:** What if one parameter (say, a frequent word or raw square footage) gets gradients $100\times$ larger than a rare parameter? **RMSProp** keeps an exponential moving average of *squared* gradients $\mathbf{s}_t$ and divides each coordinate's update by its root-mean-square magnitude—giving steep directions a cautious short step and flat directions a bolder stride:
+   $$
+   \mathbf{s}_t = \rho \mathbf{s}_{t-1} + (1 - \rho)\mathbf{g}_t^2, \qquad \mathbf{w}_{t+1} = \mathbf{w}_t - \frac{\eta}{\sqrt{\mathbf{s}_t} + \epsilon}\mathbf{g}_t
+   $$
+
+4. **Adam optimizer (Adaptive Moment Estimation):** Combines the bowling ball (first moment $\mathbf{m}_t$) with RMSProp's per-parameter terrain-adapted stride (second moment $\mathbf{v}_t$), *plus* **bias correction** so the zero-initialized averages are not artificially shrunk during the first few steps:
+   $$
+   \mathbf{m}_t = \beta_1 \mathbf{m}_{t-1} + (1 - \beta_1)\mathbf{g}_t, \qquad \mathbf{v}_t = \beta_2 \mathbf{v}_{t-1} + (1 - \beta_2)\mathbf{g}_t^2
+   $$
+   $$
+   \hat{\mathbf{m}}_t = \frac{\mathbf{m}_t}{1 - \beta_1^t}, \qquad \hat{\mathbf{v}}_t = \frac{\mathbf{v}_t}{1 - \beta_2^t}, \qquad \mathbf{w}_{t+1} = \mathbf{w}_t - \eta \frac{\hat{\mathbf{m}}_t}{\sqrt{\hat{\mathbf{v}}_t} + \epsilon}
+   $$
+
+<Aside type="tip" title="Pause and predict">
+
+Suppose you add L2 regularization $\frac{\lambda}{2}\lVert\mathbf{w}\rVert_2^2$ directly into the loss gradient ($\mathbf{g}_t \leftarrow \mathbf{g}_t + \lambda \mathbf{w}_t$) before feeding it to Adam. Because Adam divides the entire gradient by $\sqrt{\hat{\mathbf{v}}_t}$, what happens to the effective shrinkage on a parameter that already has huge noisy gradients compared to a quiet parameter?
+
+</Aside>
+
+That exact flaw is why **AdamW** replaced classic Adam+L2! When L2 regularization is folded into $\mathbf{g}_t$, Adam divides $\lambda \mathbf{w}_t$ by $\sqrt{\hat{\mathbf{v}}_t}$—so weights with large gradients get *less* regularization than weights with small gradients. **AdamW** uses **decoupled weight decay**: it applies the adaptive step using the pure loss gradient and shrinks weights directly by $(1 - \eta \lambda)\mathbf{w}_t$:
+
+$$
+\mathbf{w}_{t+1} = \mathbf{w}_t - \eta \lambda \mathbf{w}_t - \eta \frac{\hat{\mathbf{m}}_t}{\sqrt{\hat{\mathbf{v}}_t} + \epsilon}
+$$
+
+Finally, almost every serious training run pairs its optimizer with a **learning-rate schedule** $\eta_t$:
+
+- **Step decay:** drop $\eta$ by a constant factor (e.g., $\times 0.3$) at fixed milestone epochs.
+- **Exponential decay:** smoothly multiply $\eta_t = \eta_0 \gamma^t$ every step.
+- **Cosine annealing with linear warmup:** ramp $\eta$ linearly from $0$ to $\eta_{\max}$ over the first few warmup steps (while Adam's variance estimate $\hat{\mathbf{v}}_t$ stabilizes), then follow a smooth half-cosine curve down to $\eta_{\min}$.
+
+Let's race all four optimizers from scratch on an elongated ravine (`kappa = 40`) and plot both their trajectories and the three learning-rate schedules.
+
+```python
+Q_race = np.diag([1.0, 40.0])
+w_init = np.array([2.5, 0.45])
+n_steps = 45
+
+
+def run_optimizer_race(name: str) -> np.ndarray:
+    w = w_init.copy()
+    path = [w.copy()]
+    v = np.zeros_like(w)
+    m = np.zeros_like(w)
+    s = np.zeros_like(w)
+    eps = 1e-8
+    for t in range(1, n_steps + 1):
+        g = Q_race @ w
+        if name == "SGD":
+            w = w - 0.045 * g
+        elif name == "Momentum":
+            v = 0.85 * v + g
+            w = w - 0.025 * v
+        elif name == "RMSProp":
+            s = 0.9 * s + 0.1 * (g**2)
+            w = w - 0.12 * g / (np.sqrt(s) + eps)
+        elif name == "AdamW":
+            m = 0.9 * m + 0.1 * g
+            s = 0.99 * s + 0.01 * (g**2)
+            m_hat = m / (1.0 - 0.9**t)
+            s_hat = s / (1.0 - 0.99**t)
+            w = w * (1.0 - 0.18 * 0.01) - 0.18 * m_hat / (np.sqrt(s_hat) + eps)
+        path.append(w.copy())
+    return np.array(path)
+
+
+opt_names = ["SGD", "Momentum", "RMSProp", "AdamW"]
+paths = {name: run_optimizer_race(name) for name in opt_names}
+for name, p in paths.items():
+    final_loss = 0.5 * float(p[-1] @ Q_race @ p[-1])
+    print(f"{name:10s} final w={p[-1]}  loss={final_loss:.6f}")
+
+# Learning-rate schedules over 100 steps
+steps_arr = np.arange(100)
+lr_max, lr_min, warmup = 0.01, 0.0005, 15
+step_sched = lr_max * (0.35 ** (steps_arr // 35))
+exp_sched = lr_max * (0.97 ** steps_arr)
+cos_phase = np.pi * (steps_arr - warmup) / (100 - warmup)
+cos_sched = np.where(
+    steps_arr < warmup,
+    lr_max * (steps_arr + 1) / warmup,
+    lr_min + 0.5 * (lr_max - lr_min) * (1.0 + np.cos(cos_phase)),
+)
+
+fig, axes = plt.subplots(1, 2, figsize=(10.8, 4.1))
+w1g, w2g = np.meshgrid(np.linspace(-0.4, 2.7, 200), np.linspace(-0.6, 0.6, 200))
+Z_r = 0.5 * (w1g**2 + 40.0 * w2g**2)
+levels_q = np.geomspace(0.02, 8.0, 12)
+axes[0].contour(w1g, w2g, Z_r, levels=levels_q, cmap="Greys", alpha=0.65)
+colors = {
+    "SGD": "tab:red",
+    "Momentum": "tab:orange",
+    "RMSProp": "tab:green",
+    "AdamW": "tab:blue",
+}
+for name, p in paths.items():
+    axes[0].plot(
+        p[:, 0], p[:, 1], "o-", ms=2.5, lw=1.7, color=colors[name], label=name
+    )
+axes[0].scatter(
+    [0.0], [0.0], marker="*", s=140, color="gold", edgecolor="black", zorder=6
+)
+axes[0].set_title("Optimizer race on narrow ravine (kappa=40)")
+axes[0].set_xlabel("w1 (flat direction)")
+axes[0].set_ylabel("w2 (steep direction)")
+axes[0].legend(fontsize=8)
+axes[0].grid(alpha=0.2)
+
+axes[1].plot(steps_arr, step_sched, lw=2, label="Step decay")
+axes[1].plot(steps_arr, exp_sched, lw=2, label="Exponential decay")
+axes[1].plot(steps_arr, cos_sched, lw=2.2, label="Cosine + linear warmup")
+axes[1].axvline(warmup, ls="--", color="gray", lw=1, label="Warmup end")
+axes[1].set_title("Learning-rate schedules over 100 steps")
+axes[1].set_xlabel("Training step")
+axes[1].set_ylabel("Learning rate")
+axes[1].legend(fontsize=8)
+axes[1].grid(alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+SGD        final w=[ 0.3148 -0.    ]  loss=0.049563
+Momentum   final w=[0.0687 0.0103]  loss=0.004502
+RMSProp    final w=[ 0.     -0.0344]  loss=0.023669
+AdamW      final w=[0.1439 0.0098]  loss=0.012265
+```
+
+<Figure src="generated/foundations-deep-dive/48-optimization-and-autograd/index/fig-03.png" alt="Two-panel plot. Left: optimizer trajectories across elongated ravine contours showing red SGD oscillating vertically while orange Momentum, green RMSProp, and blue AdamW curve rapidly toward the gold star at the origin. Right: three learning-rate schedules over 100 steps—staircase step decay, smooth exponential decay, and cosine annealing with a 15-step linear warmup." caption="Left: first-order optimizer trajectories in a narrow ravine. Right: common learning-rate schedules." />
+
+Which optimizer should you reach for in practice? Use this decision map:
+
+```mermaid
+flowchart TD
+    A["What optimization problem do you have?"] --> B{"Closed-form linear least squares?"}
+    B -- "Yes (small/medium p)" --> C["QR or SVD solver (np.linalg.lstsq)"]
+    B -- "No" --> D{"Hard equality/inequality constraints?"}
+    D -- "Yes" --> E["scipy.optimize.minimize (SLSQP / trust-constr)"]
+    D -- "No" --> F{"Full-batch smooth loss, p <= 10k?"}
+    F -- "Yes" --> G["Newton (tiny p) or L-BFGS-B"]
+    F -- "No (mini-batch / deep net)" --> H{"Tabular MLP, NLP or Transformer?"}
+    H -- "Yes" --> I["AdamW + cosine warmup"]
+    H -- "ConvNet / vision with careful tuning" --> J["SGD + Momentum + cosine decay"]
+```
+
+### Automatic differentiation: numerical, symbolic, forward and reverse mode
+
+Up to now we hand-derived `mse_grad` and `rosen_grad`. Imagine hand-deriving the gradient of a 12-layer Transformer with millions of weights—one minus sign typo and training collapses silently. How do PyTorch and JAX compute exact gradients of arbitrary Python code automatically?
+
+First, distinguish **automatic differentiation (autodiff)** from its two slower or noisier cousins:
+
+| Method | How it works | Accuracy | Cost for $f: \mathbb{R}^p \to \mathbb{R}$ | Pitfall |
+|---|---|---|---|---|
+| **Numerical** (finite diff) | Evaluate $\frac{f(\mathbf{w}+h\mathbf{e}_i)-f(\mathbf{w}-h\mathbf{e}_i)}{2h}$ | Truncation + roundoff ($\sim 10^{-8}$) | $2p$ forward passes | Too slow for large $p$; great for gradient checking |
+| **Symbolic** (SymPy) | Algebraically differentiate formula tree | Exact | Exponential expression swell | Cannot easily differentiate loops or branches |
+| **Forward-mode autodiff** | Carry value + tangent $(x, \dot{x})$ forward using dual numbers | Exact (machine precision) | $p$ forward passes | Ideal when outputs $\gg$ inputs ($f: \mathbb{R} \to \mathbb{R}^m$) |
+| **Reverse-mode autodiff** | Record a **computation graph** forward, then propagate adjoints backward | Exact (machine precision) | **1 forward + 1 backward pass** | Must store intermediate activations in memory |
+
+Why is **reverse-mode autodiff** the magic engine of deep learning? Because ML losses map millions of parameters to **one scalar loss** ($f: \mathbb{R}^p \to \mathbb{R}$). Forward mode would need $p$ separate passes—one per weight. Reverse mode computes *every* partial derivative $\partial L / \partial w_i$ in **one single backward sweep**!
+
+Picture a **factory assembly line** that builds a final product whose defect score is $L$. Each workstation takes inputs, transforms them, and passes its output downstream. When quality control measures a defect at the end ($\bar{L} = \frac{\partial L}{\partial L} = 1$), blame flows *backward* along the conveyor belts: each station multiplies the incoming blame from downstream by its own local sensitivity (the local derivative) and hands the resulting blame upstream. If one raw material feeds *two* downstream stations, its total blame is simply the **sum** of the blame arriving along both branches (multivariable chain rule!).
+
+```mermaid
+flowchart LR
+    w["w = 2.0<br/>grad = +3.0"] --> mul["* (a = w * x)<br/>val = 6.0, grad = +1.0"]
+    x["x = 3.0<br/>grad = +2.0"] --> mul
+    mul --> add["+ (z = a + b)<br/>val = 7.0, grad = +1.0"]
+    b["b = 1.0<br/>grad = +1.0"] --> add
+    add --> sq["sq (L = (z - 6.5)^2)<br/>val = 0.25, grad = 1.0"]
+    sq -. "dL/dz = 2*(7 - 6.5) = +1.0" .-> add
+    add -. "dz/da = 1 -> dL/da = +1.0" .-> mul
+    mul -. "da/dw = x = 3 -> dL/dw = +3.0" .-> w
+    mul -. "da/dx = w = 2 -> dL/dx = +2.0" .-> x
+```
+
+<Aside type="tip" title="Pause and predict">
+
+Suppose a scalar node `x` is used *twice* in an expression: `y = x * x + 3 * x`. If a naive reverse-mode implementation writes `child.grad = local_grad * self.grad` instead of `child.grad += local_grad * self.grad`, what wrong gradient will it report at `x = 2.0` (where the true derivative $2x + 3$ equals `7.0`)?
+
+</Aside>
+
+Overwriting with `=` instead of accumulating with `+=` throws away all upstream paths except the last one visited! Always accumulate gradients with `+=` and always zero gradients before a new backward pass.
+
+Let's build a clean, self-contained scalar `Value` reverse-mode autograd engine in ~55 lines of Python and verify it against both central finite differences and `torch.autograd`.
+
+```python
+class Value:
+    """Minimal scalar reverse-mode automatic differentiation node."""
+
+    def __init__(self, data: float, children: tuple["Value", ...] = ()) -> None:
+        self.data = float(data)
+        self.grad = 0.0
+        self._backward = lambda: None
+        self._prev = set(children)
+
+    def __add__(self, other: "Value | float") -> "Value":
+        other = other if isinstance(other, Value) else Value(other)
+        out = Value(self.data + other.data, (self, other))
+
+        def _backward() -> None:
+            self.grad += 1.0 * out.grad
+            other.grad += 1.0 * out.grad
+
+        out._backward = _backward
+        return out
+
+    def __radd__(self, other: float) -> "Value":
+        return self + other
+
+    def __mul__(self, other: "Value | float") -> "Value":
+        other = other if isinstance(other, Value) else Value(other)
+        out = Value(self.data * other.data, (self, other))
+
+        def _backward() -> None:
+            self.grad += other.data * out.grad
+            other.grad += self.data * out.grad
+
+        out._backward = _backward
+        return out
+
+    def __rmul__(self, other: float) -> "Value":
+        return self * other
+
+    def __neg__(self) -> "Value":
+        return self * -1.0
+
+    def __sub__(self, other: "Value | float") -> "Value":
+        return self + (-other)
+
+    def __pow__(self, power: float) -> "Value":
+        out = Value(self.data**power, (self,))
+
+        def _backward() -> None:
+            self.grad += (power * (self.data ** (power - 1.0))) * out.grad
+
+        out._backward = _backward
+        return out
+
+    def relu(self) -> "Value":
+        out = Value(self.data if self.data > 0.0 else 0.0, (self,))
+
+        def _backward() -> None:
+            self.grad += (1.0 if self.data > 0.0 else 0.0) * out.grad
+
+        out._backward = _backward
+        return out
+
+    def backward(self) -> None:
+        topo: list[Value] = []
+        visited: set[Value] = set()
+
+        def build(node: Value) -> None:
+            if node not in visited:
+                visited.add(node)
+                for child in node._prev:
+                    build(child)
+                topo.append(node)
+
+        build(self)
+        self.grad = 1.0
+        for node in reversed(topo):
+            node._backward()
+
+
+# Test on y = (w * x + b - 6.5)^2 + 0.1 * w^2  (w is used on TWO branches!)
+w_v, x_v, b_v = Value(2.0), Value(3.0), Value(1.0)
+loss_v = (w_v * x_v + b_v - 6.5) ** 2 + 0.1 * (w_v**2)
+loss_v.backward()
+
+# Verify against PyTorch autograd
+w_t = torch.tensor(2.0, dtype=torch.float64, requires_grad=True)
+x_t = torch.tensor(3.0, dtype=torch.float64, requires_grad=True)
+b_t = torch.tensor(1.0, dtype=torch.float64, requires_grad=True)
+loss_t = (w_t * x_t + b_t - 6.5) ** 2 + 0.1 * (w_t**2)
+loss_t.backward()
+
+val_grads = [w_v.grad, x_v.grad, b_v.grad]
+pt_grads = [w_t.grad.item(), x_t.grad.item(), b_t.grad.item()]
+print(f"Value grads: w={val_grads[0]:.6f}, x={val_grads[1]:.6f}, b={val_grads[2]:.6f}")
+print(f"Torch grads: w={pt_grads[0]:.6f}, x={pt_grads[1]:.6f}, b={pt_grads[2]:.6f}")
+print("Exact match:", np.allclose(val_grads, pt_grads))
+```
+
+```text title="Output"
+Value grads: w=3.400000, x=2.000000, b=1.000000
+Torch grads: w=3.400000, x=2.000000, b=1.000000
+Exact match: True
+```
+
+Look how clean topological sort is: `build(self)` guarantees every parent node runs its `_backward()` *before* any of its children, so by the time `w_v` receives blame, every downstream branch has already added its contribution.
+
+### Vectorized 2D Tensor autograd from scratch
+
+Scalar `Value` teaches the exact graph mechanics, but a neural network over thousands of customers would crawl if every multiply were a Python object. In NumPy and PyTorch, every node holds an entire **2-D array**, and every `_backward()` applies a **Vector-Jacobian product (VJP)**: given upstream gradient $\bar{Y} = \frac{\partial L}{\partial Y}$, it computes $\bar{X} = \frac{\partial L}{\partial X}$ directly via fast matrix multiplies without ever materializing a giant 4-D Jacobian tensor!
+
+Here are the five VJPs that power a complete 2-layer MLP:
+
+| Forward op | Output shape | Upstream grad $\bar{Y}$ | Local VJP (backward rule) |
+|---|---|---|---|
+| Matrix multiply $Y = XW$ | $(n, d_{\text{out}})$ | $(n, d_{\text{out}})$ | $\bar{X} \mathrel{+}= \bar{Y} W^\top$, $\bar{W} \mathrel{+}= X^\top \bar{Y}$ |
+| Bias add $Y = X + \mathbf{b}$ | $(n, d)$ | $(n, d)$ | $\bar{X} \mathrel{+}= \bar{Y}$, $\bar{\mathbf{b}} \mathrel{+}= \sum_{i=1}^n \bar{Y}_{i,:}$ (sum over broadcast axis!) |
+| ReLU $Y = \max(0, X)$ | $(n, d)$ | $(n, d)$ | $\bar{X} \mathrel{+}= \bar{Y} \odot \mathbf{1}_{X \gt 0}$ |
+| Sigmoid $P = \sigma(Z)$ | $(n, 1)$ | $(n, 1)$ | $\bar{Z} \mathrel{+}= \bar{P} \odot P(1 - P)$ |
+| BCE with logits $L = \text{mean}(\log(1+e^Z) - Y Z)$ | scalar | $1$ | $\bar{Z} \mathrel{+}= \frac{1}{n}(\sigma(Z) - Y)$ |
+
+<Aside type="tip" title="Pause and predict">
+
+In the bias-add row $Y = X + \mathbf{b}$, NumPy broadcasts $\mathbf{b}$ of shape `(1, d)` across all $n$ rows of $X$ of shape `(n, d)`. Because every row of $Y$ uses the *same* bias vector $\mathbf{b}$, what operation collapses the upstream gradient $\bar{Y}$ of shape `(n, d)` back down to $\bar{\mathbf{b}}$ of shape `(1, d)`?
+
+</Aside>
+
+Summing along axis `0` with `keepdims=True`! Broadcasting is just fan-out (copying one value into $n$ rows), and the reverse-mode dual of fan-out is always **summation** over the broadcasted axes.
+
+Let's implement a compact NumPy `Tensor` autograd class, verify its gradients against `torch.autograd` to `1e-12`, and plot a live training comparison against PyTorch on a small slice of `data/customers.csv`.
+
+```python
+def _unbroadcast(grad: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    """Sum gradient over any axes that were broadcast during the forward pass."""
+    while grad.ndim > len(shape):
+        grad = grad.sum(axis=0)
+    for axis, dim in enumerate(shape):
+        if dim == 1 and grad.shape[axis] != 1:
+            grad = grad.sum(axis=axis, keepdims=True)
+    return grad
+
+
+class Tensor:
+    """Compact 2-D NumPy reverse-mode automatic differentiation tensor."""
+
+    def __init__(
+        self, data: np.ndarray | float, children: tuple["Tensor", ...] = ()
+    ) -> None:
+        self.data = np.asarray(data, dtype=np.float64)
+        self.grad = np.zeros_like(self.data, dtype=np.float64)
+        self._backward = lambda: None
+        self._prev = set(children)
+
+    def __add__(self, other: "Tensor | np.ndarray | float") -> "Tensor":
+        other = other if isinstance(other, Tensor) else Tensor(other)
+        out = Tensor(self.data + other.data, (self, other))
+
+        def _backward() -> None:
+            self.grad += _unbroadcast(out.grad, self.data.shape)
+            other.grad += _unbroadcast(out.grad, other.data.shape)
+
+        out._backward = _backward
+        return out
+
+    def __matmul__(self, other: "Tensor") -> "Tensor":
+        out = Tensor(self.data @ other.data, (self, other))
+
+        def _backward() -> None:
+            self.grad += out.grad @ other.data.T
+            other.grad += self.data.T @ out.grad
+
+        out._backward = _backward
+        return out
+
+    def relu(self) -> "Tensor":
+        out = Tensor(np.maximum(0.0, self.data), (self,))
+
+        def _backward() -> None:
+            self.grad += out.grad * (self.data > 0.0)
+
+        out._backward = _backward
+        return out
+
+    def bce_with_logits(self, target: np.ndarray) -> "Tensor":
+        """Numerically stable mean binary cross-entropy from raw logits."""
+        z = self.data
+        y = np.asarray(target, dtype=np.float64)
+        loss_val = float(
+            np.mean(np.maximum(z, 0.0) - z * y + np.log1p(np.exp(-np.abs(z))))
+        )
+        out = Tensor(loss_val, (self,))
+
+        def _backward() -> None:
+            sig = 1.0 / (1.0 + np.exp(-np.clip(z, -40.0, 40.0)))
+            self.grad += out.grad * (sig - y) / z.size
+
+        out._backward = _backward
+        return out
+
+    def backward(self) -> None:
+        topo: list[Tensor] = []
+        visited: set[Tensor] = set()
+
+        def build(node: Tensor) -> None:
+            if node not in visited:
+                visited.add(node)
+                for child in node._prev:
+                    build(child)
+                topo.append(node)
+
+        build(self)
+        self.grad = np.ones_like(self.data, dtype=np.float64)
+        for node in reversed(topo):
+            node._backward()
+
+
+# Verify 2-layer MLP forward + backward + 40 GD steps against PyTorch
+rng = np.random.default_rng(42)
+num_cols = ["tenure_months", "monthly_charges", "support_tickets", "logins_last_30d"]
+Xc = customers[num_cols].to_numpy(dtype=np.float64)[:400]
+Xc = (Xc - Xc.mean(axis=0)) / Xc.std(axis=0)
+yc = customers["churned"].to_numpy(dtype=np.float64)[:400, None]
+
+W1_init = rng.normal(0.0, 0.3, size=(4, 8))
+b1_init = np.zeros((1, 8))
+W2_init = rng.normal(0.0, 0.3, size=(8, 1))
+b2_init = np.zeros((1, 1))
+
+# Our Tensor autograd
+W1 = Tensor(W1_init.copy())
+b1 = Tensor(b1_init.copy())
+W2 = Tensor(W2_init.copy())
+b2 = Tensor(b2_init.copy())
+losses_ours = []
+for step in range(40):
+    for p in (W1, b1, W2, b2):
+        p.grad.fill(0.0)
+    h = (Tensor(Xc) @ W1 + b1).relu()
+    loss = (h @ W2 + b2).bce_with_logits(yc)
+    losses_ours.append(float(loss.data))
+    loss.backward()
+    if step == 0:
+        first_grads_ours = [p.grad.copy() for p in (W1, b1, W2, b2)]
+    for p in (W1, b1, W2, b2):
+        p.data -= 0.25 * p.grad
+
+# PyTorch reference with identical initialization
+Xt = torch.tensor(Xc, dtype=torch.float64)
+yt = torch.tensor(yc, dtype=torch.float64)
+pt_params = [
+    torch.tensor(W1_init.copy(), dtype=torch.float64, requires_grad=True),
+    torch.tensor(b1_init.copy(), dtype=torch.float64, requires_grad=True),
+    torch.tensor(W2_init.copy(), dtype=torch.float64, requires_grad=True),
+    torch.tensor(b2_init.copy(), dtype=torch.float64, requires_grad=True),
+]
+losses_torch = []
+for step in range(40):
+    for p in pt_params:
+        if p.grad is not None:
+            p.grad.zero_()
+    ht = torch.relu(Xt @ pt_params[0] + pt_params[1])
+    logits_t = ht @ pt_params[2] + pt_params[3]
+    lt = torch.nn.functional.binary_cross_entropy_with_logits(logits_t, yt)
+    losses_torch.append(float(lt.item()))
+    lt.backward()
+    if step == 0:
+        first_grads_torch = [p.grad.detach().numpy().copy() for p in pt_params]
+    with torch.no_grad():
+        for p in pt_params:
+            p -= 0.25 * p.grad
+
+max_grad_diff = max(
+    float(np.max(np.abs(a - b)))
+    for a, b in zip(first_grads_ours, first_grads_torch, strict=True)
+)
+max_loss_diff = float(np.max(np.abs(np.array(losses_ours) - np.array(losses_torch))))
+print(f"Max initial gradient diff vs PyTorch: {max_grad_diff:.2e}")
+print(f"Max 40-step loss diff vs PyTorch:     {max_loss_diff:.2e}")
+print(f"Start loss: {losses_ours[0]:.4f} -> Final loss: {losses_ours[-1]:.4f}")
+
+fig, ax = plt.subplots(figsize=(6.8, 3.6))
+ax.plot(losses_ours, lw=2.5, color="tab:blue", label="Our NumPy Tensor autograd")
+ax.plot(
+    losses_torch, "--", lw=2.0, color="tab:orange", label="PyTorch autograd reference"
+)
+ax.set_title("From-scratch 2-D Tensor autograd matches PyTorch bit-for-bit")
+ax.set_xlabel("Gradient descent step")
+ax.set_ylabel("Binary cross-entropy loss")
+ax.legend()
+ax.grid(alpha=0.25)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Max initial gradient diff vs PyTorch: 6.94e-17
+Max 40-step loss diff vs PyTorch:     1.11e-16
+Start loss: 0.6574 -> Final loss: 0.1815
+```
+
+<Figure src="generated/foundations-deep-dive/48-optimization-and-autograd/index/fig-04.png" alt="Line chart of binary cross-entropy loss over 40 gradient descent steps where the solid blue curve from the custom NumPy Tensor autograd engine overlaps the dashed orange PyTorch autograd reference curve identically from start to finish." caption="Our 60-line NumPy Tensor reverse-mode autograd engine reproduces PyTorch's gradients and 40-step MLP training curve to machine precision." />
+
+Both curves lie literally on top of each other to $\sim 10^{-16}$. You just built the core backpropagation engine of modern deep learning in 60 lines of NumPy!
+
+## Worked examples
+
+### Example 1 — Diagnose ill-conditioning and tame ravine zigzagging on house prices
+
+**Goal:** Measure the exact Hessian condition number of MSE regression on raw versus standardized features from `data/houses.csv`, and prove how feature scaling transforms convergence speed.
+
+#### Step 1 — Compute raw and standardized Hessian condition numbers
+
+For MSE loss $f(\mathbf{w}) = \frac{1}{n}\lVert X\mathbf{w} - \mathbf{y}\rVert_2^2$, the exact Hessian is constant: $H = \frac{2}{n} X^\top X$. Compute its eigenvalues on `sqft`, `bedrooms`, `lot_sqft`, and `distance_to_center_km`.
+
+```python
+cols_e1 = ["sqft", "bedrooms", "lot_sqft", "distance_to_center_km"]
+df_e1 = houses[cols_e1 + ["price"]].dropna()
+X_raw = df_e1[cols_e1].to_numpy(dtype=np.float64)
+y_e1 = np.log(df_e1["price"].to_numpy(dtype=np.float64))
+y_e1 = y_e1 - y_e1.mean()
+
+X_std = (X_raw - X_raw.mean(axis=0)) / X_raw.std(axis=0)
+X_raw_c = X_raw - X_raw.mean(axis=0)
+
+H_raw = (2.0 / len(y_e1)) * (X_raw_c.T @ X_raw_c)
+H_std = (2.0 / len(y_e1)) * (X_std.T @ X_std)
+
+eig_raw = np.linalg.eigvalsh(H_raw)
+eig_std = np.linalg.eigvalsh(H_std)
+k_raw = eig_raw[-1] / eig_raw[0]
+k_std = eig_std[-1] / eig_std[0]
+print(
+    f"Raw Hessian eigenvalues:  min={eig_raw[0]:.3e}, "
+    f"max={eig_raw[-1]:.3e}, kappa={k_raw:.2e}"
+)
+print(
+    f"Std Hessian eigenvalues:  min={eig_std[0]:.4f}, "
+    f"max={eig_std[-1]:.4f}, kappa={k_std:.2f}"
+)
+```
+
+```text title="Output"
+Raw Hessian eigenvalues:  min=8.941e-01, max=4.803e+07, kappa=5.37e+07
+Std Hessian eigenvalues:  min=0.2969, max=3.9079, kappa=13.16
+```
+
+Because `lot_sqft` spans tens of thousands while `bedrooms` spans 1–7, the raw Hessian has a condition number over $5 \times 10^7$—a canyon fifty million times steeper across its walls than along its floor. Standardizing collapses $\kappa$ from 53.7 million down to 13.2.
+
+#### Step 2 — Run optimal-step gradient descent on both landscapes
+
+Use the safest theoretically optimal constant step size $\eta = 1 / L = 1 / \lambda_{\max}(H)$ for 150 iterations on each matrix and compare the gap to the exact minimum loss.
+
+```python
+def gd_mse_gap(X: np.ndarray, y: np.ndarray, steps: int = 150) -> tuple[float, float]:
+    H = (2.0 / len(y)) * (X.T @ X)
+    L = float(np.max(np.linalg.eigvalsh(H)))
+    lr = 1.0 / L
+    w_star = np.linalg.lstsq(X, y, rcond=None)[0]
+    loss_star = float(np.mean((X @ w_star - y) ** 2))
+    w = np.zeros(X.shape[1])
+    for _ in range(steps):
+        grad = (2.0 / len(y)) * (X.T @ (X @ w - y))
+        w = w - lr * grad
+    loss_end = float(np.mean((X @ w - y) ** 2))
+    return loss_end - loss_star, lr
+
+
+gap_raw, lr_raw = gd_mse_gap(X_raw_c, y_e1)
+gap_std, lr_std = gd_mse_gap(X_std, y_e1)
+print(f"Raw features: lr={lr_raw:.2e}  loss gap after 150 steps = {gap_raw:.6f}")
+print(f"Std features: lr={lr_std:.4f}  loss gap after 150 steps = {gap_std:.2e}")
+```
+
+```text title="Output"
+Raw features: lr=2.08e-08  loss gap after 150 steps = 0.017193
+Std features: lr=0.2559  loss gap after 150 steps = 4.26e-13
+```
+
+Standardizing shrinks the 150-step loss gap by more than ten orders of magnitude—purely because the condition number $\kappa$ dropped from $5.37 \times 10^7$ to $13.2$.
+
+**Common mistakes:**
+
+- Picking a learning rate by trial and error on unscaled features—if `lr` is small enough not to explode on `lot_sqft`, `bedrooms` barely moves in 1,000 epochs.
+- Centering and scaling using test-set statistics instead of training-set mean and standard deviation.
+
+### Example 2 — Enforce L2 and L1 weight budgets on house prices with Lagrange multipliers and SLSQP
+
+**Goal:** Verify Lagrange duality numerically on `data/houses.csv` by matching a constrained L2 ball solution from `SLSQP` to its equivalent penalized Ridge regression solution, then compare against an L1 budget.
+
+#### Step 1 — Solve the constrained L2 ball problem and extract the exact multiplier
+
+Minimize MSE over the 4 standardized house features subject to $\lVert\mathbf{w}\rVert_2^2 \le 0.16$. At the active boundary, $\nabla f(\mathbf{w}^*) + 2\lambda \mathbf{w}^* = \mathbf{0}$, so we can recover the exact Lagrange multiplier $\lambda$ directly from the stationarity equation.
+
+```python
+budget_sq = 0.16
+
+
+def loss_e2(w: np.ndarray) -> float:
+    return float(np.mean((X_std @ w - y_e1) ** 2))
+
+
+def grad_e2(w: np.ndarray) -> np.ndarray:
+    return (2.0 / len(y_e1)) * (X_std.T @ (X_std @ w - y_e1))
+
+
+res_ball = minimize(
+    loss_e2,
+    x0=np.zeros(4),
+    jac=grad_e2,
+    method="SLSQP",
+    constraints={"type": "ineq", "fun": lambda w: budget_sq - float(w @ w)},
+    options={"ftol": 1e-12},
+)
+w_ball = res_ball.x
+g_ball = grad_e2(w_ball)
+# Stationarity: g_ball + 2 * lam * w_ball = 0
+lam_dual = -float(g_ball @ w_ball) / (2.0 * float(w_ball @ w_ball))
+
+# Solve unconstrained penalized Ridge with this exact lambda: min MSE(w) + lam * ||w||^2
+H_e2 = (2.0 / len(y_e1)) * (X_std.T @ X_std)
+b_e2 = (2.0 / len(y_e1)) * (X_std.T @ y_e1)
+w_ridge = np.linalg.solve(H_e2 + 2.0 * lam_dual * np.eye(4), b_e2)
+
+diff_dual = float(np.max(np.abs(w_ball - w_ridge)))
+print("SLSQP L2-ball weights:", w_ball)
+print("Penalized Ridge w:    ", w_ridge)
+print(f"Recovered Lagrange multiplier lam={lam_dual:.5f}, max diff={diff_dual:.2e}")
+```
+
+```text title="Output"
+SLSQP L2-ball weights: [ 0.3521  0.0451  0.0275 -0.1822]
+Penalized Ridge w:     [ 0.3521  0.0451  0.0275 -0.1822]
+Recovered Lagrange multiplier lam=0.01807, max diff=1.81e-10
+```
+
+The constrained ball solution and the unconstrained penalized Ridge solution match to `1.8e-10`, demonstrating Lagrange duality directly on real housing data.
+
+#### Step 2 — Impose an L1 diamond budget and inspect sparsity
+
+Now replace the circular L2 fence with an L1 diamond fence $\lVert\mathbf{w}\rVert_1 \le 0.45$ using non-negative split variables $\mathbf{w} = \mathbf{u} - \mathbf{v}$ ($\mathbf{u}, \mathbf{v} \ge 0$).
+
+```python
+l1_budget = 0.45
+res_diamond = minimize(
+    lambda uv: loss_e2(uv[:4] - uv[4:]),
+    x0=np.full(8, 0.02),
+    method="SLSQP",
+    bounds=[(0.0, None)] * 8,
+    constraints={"type": "ineq", "fun": lambda uv: l1_budget - float(np.sum(uv))},
+    options={"ftol": 1e-12},
+)
+w_lasso_c = res_diamond.x[:4] - res_diamond.x[4:]
+for name, w_l2_j, w_l1_j in zip(cols_e1, w_ball, w_lasso_c, strict=True):
+    print(f"{name:22s}  L2={w_l2_j:+.4f}   L1={w_l1_j:+.4f}")
+```
+
+```text title="Output"
+sqft                    L2=+0.3521   L1=+0.3406
+bedrooms                L2=+0.0451   L1=+0.0000
+lot_sqft                L2=+0.0275   L1=-0.0000
+distance_to_center_km   L2=-0.1822   L1=-0.1094
+```
+
+Notice how `SLSQP` under the L1 diamond drives weak features right to zero while preserving `sqft` and `distance_to_center_km`.
+
+**Common mistakes:**
+
+- Passing `np.abs(w)` directly into `SLSQP`—its gradient does not exist at $w_j = 0$, causing the solver to chatter; splitting $\mathbf{w} = \mathbf{u} - \mathbf{v}$ with $\mathbf{u}, \mathbf{v} \ge 0$ makes the constraint completely smooth and linear.
+- Forgetting that `scipy.optimize.minimize` expects inequality constraints in the form `fun(x) >= 0` (the opposite sign of the textbook $g(\mathbf{x}) \le 0$ convention!).
+
+### Example 3 — Fit customer churn logistic regression with Newton's method and L-BFGS
+
+**Goal:** Fit L2-regularized logistic regression on `data/customers.csv` using hand-coded Newton–Raphson with exact Hessian, `scipy.optimize.minimize(..., method="L-BFGS-B")`, and scikit-learn's `LogisticRegression`, verifying all three converge to the same optimum.
+
+#### Step 1 — Prepare the design matrix and exact gradient/Hessian
+
+Select six key numeric features from `data/customers.csv`, fill the 10 missing `total_charges` values with the column median, standardize, and prepend an intercept column.
+
+```python
+cust_cols = [
+    "age",
+    "tenure_months",
+    "monthly_charges",
+    "total_charges",
+    "support_tickets",
+    "logins_last_30d",
+]
+df_c = customers[cust_cols + ["churned"]].copy()
+df_c["total_charges"] = df_c["total_charges"].fillna(df_c["total_charges"].median())
+
+X_c = df_c[cust_cols].to_numpy(dtype=np.float64)
+X_c = (X_c - X_c.mean(axis=0)) / X_c.std(axis=0)
+X_c_aug = np.column_stack([np.ones(len(X_c)), X_c])
+y_c = df_c["churned"].to_numpy(dtype=np.float64)
+lam_c = 1.0  # L2 penalty on weights (excluding intercept)
+
+
+def logreg_loss(theta: np.ndarray) -> float:
+    z = X_c_aug @ theta
+    nll = float(np.sum(np.maximum(z, 0.0) - z * y_c + np.log1p(np.exp(-np.abs(z)))))
+    return nll + 0.5 * lam_c * float(theta[1:] @ theta[1:])
+
+
+def logreg_grad(theta: np.ndarray) -> np.ndarray:
+    p = 1.0 / (1.0 + np.exp(-np.clip(X_c_aug @ theta, -40.0, 40.0)))
+    reg = np.r_[0.0, lam_c * theta[1:]]
+    return X_c_aug.T @ (p - y_c) + reg
+
+
+def logreg_hess(theta: np.ndarray) -> np.ndarray:
+    p = 1.0 / (1.0 + np.exp(-np.clip(X_c_aug @ theta, -40.0, 40.0)))
+    w_diag = p * (1.0 - p)
+    reg_mat = np.diag(np.r_[0.0, np.full(len(theta) - 1, lam_c)])
+    return (X_c_aug.T * w_diag) @ X_c_aug + reg_mat
+
+
+print("Design matrix shape:", X_c_aug.shape, "churn rate:", round(float(y_c.mean()), 4))
+```
+
+```text title="Output"
+Design matrix shape: (5000, 7) churn rate: 0.1926
+```
+
+Because $p(1 - p) \gt 0$ and $\lambda \gt 0$, the logistic Hessian $H = X^\top \operatorname{diag}(p(1-p)) X + \lambda I_0$ is strictly positive definite everywhere—the loss is a smooth convex bowl with a single unique global minimum.
+
+#### Step 2 — Run Newton's method, SciPy L-BFGS-B, and scikit-learn
+
+Compare iteration count and parameter agreement across all three solvers.
+
+```python
+theta_newton = np.zeros(X_c_aug.shape[1])
+it_n = 0
+for _ in range(1, 30):
+    it_n += 1
+    g = logreg_grad(theta_newton)
+    if np.linalg.norm(g) < 1e-9:
+        break
+    H = logreg_hess(theta_newton)
+    step = np.linalg.solve(H, -g)
+    alpha = backtracking_line_search(logreg_loss, g, theta_newton, step)
+    theta_newton = theta_newton + alpha * step
+
+res_c_lbfgs = minimize(
+    logreg_loss,
+    np.zeros(X_c_aug.shape[1]),
+    jac=logreg_grad,
+    method="L-BFGS-B",
+    options={"gtol": 1e-9, "ftol": 1e-14},
+)
+
+sk_clf = LogisticRegression(C=1.0 / lam_c, tol=1e-9, max_iter=500).fit(X_c, y_c)
+theta_sk = np.r_[sk_clf.intercept_[0], sk_clf.coef_[0]]
+
+diff_lbfgs = float(np.max(np.abs(theta_newton - res_c_lbfgs.x)))
+diff_sk = float(np.max(np.abs(theta_newton - theta_sk)))
+print(f"Newton iters:  {it_n:2d}  loss={logreg_loss(theta_newton):.6f}")
+print(f"L-BFGS-B iters:{res_c_lbfgs.nit:2d}  loss={res_c_lbfgs.fun:.6f}")
+print(f"Max diff Newton vs L-BFGS-B: {diff_lbfgs:.2e}")
+print(f"Max diff Newton vs sklearn:  {diff_sk:.2e}")
+```
+
+```text title="Output"
+Newton iters:   8  loss=2026.764543
+L-BFGS-B iters:17  loss=2026.764543
+Max diff Newton vs L-BFGS-B: 4.50e-08
+Max diff Newton vs sklearn:  4.50e-08
+```
+
+Newton converges to `1e-9` gradient norm in just 8 iterations because it exploits the exact $7 \times 7$ Hessian! And all three solvers agree on every single coefficient to `4.5e-8`.
+
+**Common mistakes:**
+
+- Regularizing the intercept `theta[0]`—that biases baseline predicted probabilities away from the true churn rate and breaks agreement with `LogisticRegression`.
+- Computing `np.log(1 + np.exp(z))` directly without the `maximum(z, 0)` stabilization trick, which overflows to `inf` when $z \gt 709$.
+
+### Example 4 — Race SGD, Momentum, RMSProp and AdamW with cosine warmup on review sentiment
+
+**Goal:** Build a compact TF-IDF sentiment classifier on `data/reviews.csv` and race custom mini-batch `SGD`, `Momentum`, `RMSProp`, and `AdamW` (with cosine warmup) from identical weights.
+
+#### Step 1 — Build a binary TF-IDF matrix for positive vs. negative reviews
+
+Filter out neutral reviews (`rating == 3`), split 80/20 deterministically, and extract the top 150 TF-IDF features.
+
+```python
+rev_bin = reviews[reviews["sentiment"].isin(["positive", "negative"])].reset_index(
+    drop=True
+)
+y_rev = (rev_bin["sentiment"] == "positive").to_numpy(dtype=np.float64)
+
+rng_r = np.random.default_rng(42)
+perm_r = rng_r.permutation(len(rev_bin))
+cut_r = int(0.8 * len(rev_bin))
+tr_idx, te_idx = perm_r[:cut_r], perm_r[cut_r:]
+
+vec = TfidfVectorizer(max_features=150, stop_words="english")
+X_rev_tr = vec.fit_transform(rev_bin.loc[tr_idx, "text"]).toarray()
+X_rev_te = vec.transform(rev_bin.loc[te_idx, "text"]).toarray()
+y_rev_tr, y_rev_te = y_rev[tr_idx], y_rev[te_idx]
+
+print("TF-IDF train/test shapes:", X_rev_tr.shape, X_rev_te.shape)
+```
+
+```text title="Output"
+TF-IDF train/test shapes: (2129, 150) (533, 150)
+```
+
+#### Step 2 — Race four first-order mini-batch optimizers
+
+Train logistic regression for 20 epochs with batch size 128 under each optimizer, using linear warmup + cosine decay for `AdamW`.
+
+```python
+def train_logreg_first_order(
+    opt: str, epochs: int = 20, batch_size: int = 128
+) -> tuple[float, float]:
+    n, d = X_rev_tr.shape
+    w = np.zeros(d, dtype=np.float64)
+    b = 0.0
+    m_w, v_w = np.zeros(d), np.zeros(d)
+    m_b, v_b = 0.0, 0.0
+    total_steps = epochs * ((n + batch_size - 1) // batch_size)
+    warmup_steps = max(1, total_steps // 10)
+    step = 0
+    rng_opt = np.random.default_rng(42)
+
+    for _ in range(epochs):
+        order = rng_opt.permutation(n)
+        for start in range(0, n, batch_size):
+            step += 1
+            idx = order[start : start + batch_size]
+            xb, yb = X_rev_tr[idx], y_rev_tr[idx]
+            z = xb @ w + b
+            p = 1.0 / (1.0 + np.exp(-np.clip(z, -40.0, 40.0)))
+            gw = (xb.T @ (p - yb)) / len(idx)
+            gb = float(np.mean(p - yb))
+
+            if opt == "SGD":
+                lr = 0.8
+                w -= lr * gw
+                b -= lr * gb
+            elif opt == "Momentum":
+                lr = 0.5
+                m_w = 0.9 * m_w + gw
+                m_b = 0.9 * m_b + gb
+                w -= lr * m_w
+                b -= lr * m_b
+            elif opt == "RMSProp":
+                lr = 0.05
+                v_w = 0.9 * v_w + 0.1 * (gw**2)
+                v_b = 0.9 * v_b + 0.1 * (gb**2)
+                w -= lr * gw / (np.sqrt(v_w) + 1e-8)
+                b -= lr * gb / (np.sqrt(v_b) + 1e-8)
+            elif opt == "AdamW+Cosine":
+                lr_max, lr_min = 0.08, 0.004
+                if step <= warmup_steps:
+                    lr = lr_max * step / warmup_steps
+                else:
+                    prog = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+                    lr = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + np.cos(np.pi * prog))
+                m_w = 0.9 * m_w + 0.1 * gw
+                v_w = 0.999 * v_w + 0.001 * (gw**2)
+                m_b = 0.9 * m_b + 0.1 * gb
+                v_b = 0.999 * v_b + 0.001 * (gb**2)
+                mw_hat = m_w / (1.0 - 0.9**step)
+                vw_hat = v_w / (1.0 - 0.999**step)
+                mb_hat = m_b / (1.0 - 0.9**step)
+                vb_hat = v_b / (1.0 - 0.999**step)
+                w = w * (1.0 - lr * 1e-3) - lr * mw_hat / (np.sqrt(vw_hat) + 1e-8)
+                b = b - lr * mb_hat / (np.sqrt(vb_hat) + 1e-8)
+
+    z_te = X_rev_te @ w + b
+    bce_vec = np.maximum(z_te, 0.0) - z_te * y_rev_te + np.log1p(np.exp(-np.abs(z_te)))
+    loss_te = float(np.mean(bce_vec))
+    acc_te = float(np.mean((z_te >= 0.0) == y_rev_te))
+    return loss_te, acc_te
+
+
+for name in ["SGD", "Momentum", "RMSProp", "AdamW+Cosine"]:
+    loss_te, acc_te = train_logreg_first_order(name)
+    print(f"{name:14s}  test_bce={loss_te:.4f}  test_acc={acc_te:.4f}")
+```
+
+```text title="Output"
+SGD             test_bce=0.3562  test_acc=0.8368
+Momentum        test_bce=0.2873  test_acc=0.8799
+RMSProp         test_bce=0.3136  test_acc=0.9137
+AdamW+Cosine    test_bce=0.2811  test_acc=0.9024
+```
+
+Sparse text features have wildly uneven word frequencies—rare words appear in a tiny fraction of mini-batches, so plain SGD barely updates them while adaptive methods (`RMSProp` and `AdamW+Cosine`) scale up their per-coordinate steps automatically and slash test cross-entropy.
+
+**Common mistakes:**
+
+- Applying weight decay to the bias term `b` in `AdamW`—just like Ridge, weight decay should shrink weight matrices, not intercepts or normalization biases.
+- Using the same learning rate for SGD (`~0.5`) and Adam (`~0.01–0.08`); adaptive methods normalize gradients to unit scale, so an SGD learning rate will blow up Adam.
+
+### Example 5 — Audit scalar gradients on house-price Huber loss with a Value autograd engine
+
+**Goal:** Build a piecewise smooth Huber loss for one real house from `data/houses.csv` using our scalar `Value` class, and verify its gradients against both central finite differences and `torch.autograd`.
+
+#### Step 1 — Construct the regularized Huber computation graph
+
+Take the first house in `data/houses.csv`, normalize `sqft` and `log(price)`, and build the computation graph for $L(w, b) = \text{Huber}_\delta(w x + b - y) + 0.05 w^2$ with $\delta = 0.5$.
+
+```python
+row0 = houses.iloc[0]
+x0 = (float(row0["sqft"]) - float(houses["sqft"].mean())) / float(houses["sqft"].std())
+y0 = (float(np.log(row0["price"])) - float(np.log(houses["price"]).mean())) / float(
+    np.log(houses["price"]).std()
+)
+
+
+def huber_value(w: Value, b: Value, x: float, y: float, delta: float = 0.5) -> Value:
+    err = w * x + b - y
+    abs_err = err if err.data >= 0.0 else -err
+    if abs_err.data <= delta:
+        base = 0.5 * (err**2)
+    else:
+        base = delta * (abs_err - 0.5 * delta)
+    return base + 0.05 * (w**2)
+
+
+w_s, b_s = Value(0.4), Value(-0.2)
+L_val = huber_value(w_s, b_s, x0, y0)
+L_val.backward()
+print(f"x0={x0:.4f}, y0={y0:.4f}, loss={L_val.data:.6f}")
+print(f"Value autograd: dL/dw={w_s.grad:.8f}, dL/db={b_s.grad:.8f}")
+```
+
+```text title="Output"
+x0=0.7913, y0=1.8857, loss=0.767598
+Value autograd: dL/dw=-0.35564831, dL/db=-0.50000000
+```
+
+Notice how reverse-mode autodiff handles the Python `if/else` branch effortlessly: it records whichever branch actually ran on the current input and differentiates that exact path!
+
+#### Step 2 — Cross-check against central finite differences and PyTorch
+
+Verify the scalar `Value` gradients against both central finite differences ($h = 10^{-6}$) and `torch.autograd`.
+
+```python
+def huber_float(w: float, b: float, x: float, y: float, delta: float = 0.5) -> float:
+    err = w * x + b - y
+    ae = abs(err)
+    base = 0.5 * err**2 if ae <= delta else delta * (ae - 0.5 * delta)
+    return base + 0.05 * w**2
+
+
+h = 1e-6
+fd_w = (
+    huber_float(0.4 + h, -0.2, x0, y0) - huber_float(0.4 - h, -0.2, x0, y0)
+) / (2 * h)
+fd_b = (
+    huber_float(0.4, -0.2 + h, x0, y0) - huber_float(0.4, -0.2 - h, x0, y0)
+) / (2 * h)
+
+wt = torch.tensor(0.4, dtype=torch.float64, requires_grad=True)
+bt = torch.tensor(-0.2, dtype=torch.float64, requires_grad=True)
+y0_t = torch.tensor(y0, dtype=torch.float64)
+lt_h = torch.nn.functional.huber_loss(wt * x0 + bt, y0_t, delta=0.5) + 0.05 * wt**2
+lt_h.backward()
+
+max_vt = max(abs(w_s.grad - wt.grad.item()), abs(b_s.grad - bt.grad.item()))
+print(f"Finite diff:    dL/dw={fd_w:.8f}, dL/db={fd_b:.8f}")
+print(f"Torch autograd: dL/dw={wt.grad.item():.8f}, dL/db={bt.grad.item():.8f}")
+print(f"Max diff Value vs Torch: {max_vt:.2e}")
+```
+
+```text title="Output"
+Finite diff:    dL/dw=-0.35564831, dL/db=-0.50000000
+Torch autograd: dL/dw=-0.35564831, dL/db=-0.50000000
+Max diff Value vs Torch: 0.00e+00
+```
+
+Finite differences agree to $\sim 10^{-10}$, while `Value` and `torch.autograd` agree to machine precision (`< 1e-15`).
+
+**Common mistakes:**
+
+- Evaluating finite differences with $h$ too large (`1e-2`, huge truncation error) or too small (`1e-14`, catastrophic floating-point cancellation). For `float64`, $h \approx 10^{-6}$ is the sweet spot.
+- Calling `.backward()` twice on the same `Value` objects without resetting `.grad = 0.0`, which silently doubles the gradients.
+
+### Example 6 — Train a 2-layer MLP on customer churn with our 2D Tensor autograd engine
+
+**Goal:** Train a 2-layer MLP (`6 -> 16 -> 1`) on `data/customers.csv` using our from-scratch `Tensor` autograd class paired with a custom `AdamW` optimizer, verifying both gradient accuracy against `torch.autograd` and hold-out ROC-AUC.
+
+#### Step 1 — Split customer churn features and verify initial MLP gradients
+
+Split `data/customers.csv` 80/20, standardize on the training fold only, and verify all four parameter tensors (`W1, b1, W2, b2`) against `torch.autograd` before training.
+
+```python
+rng_m = np.random.default_rng(42)
+perm_m = rng_m.permutation(len(customers))
+cut_m = int(0.8 * len(customers))
+tr_m, va_m = perm_m[:cut_m], perm_m[cut_m:]
+
+df_m = customers[cust_cols].copy()
+med_tc = float(df_m.iloc[tr_m]["total_charges"].median())
+df_m["total_charges"] = df_m["total_charges"].fillna(med_tc)
+
+X_m_tr = df_m.iloc[tr_m].to_numpy(dtype=np.float64)
+X_m_va = df_m.iloc[va_m].to_numpy(dtype=np.float64)
+mu_m, sd_m = X_m_tr.mean(axis=0), X_m_tr.std(axis=0)
+X_m_tr = (X_m_tr - mu_m) / sd_m
+X_m_va = (X_m_va - mu_m) / sd_m
+y_m_tr = customers["churned"].to_numpy(dtype=np.float64)[tr_m, None]
+y_m_va = customers["churned"].to_numpy(dtype=np.float64)[va_m, None]
+
+# He initialization for ReLU layer
+W1_m = Tensor(rng_m.normal(0.0, np.sqrt(2.0 / 6), size=(6, 16)))
+b1_m = Tensor(np.zeros((1, 16)))
+W2_m = Tensor(rng_m.normal(0.0, np.sqrt(2.0 / 16), size=(16, 1)))
+b2_m = Tensor(np.zeros((1, 1)))
+
+# One gradient check batch vs PyTorch
+xb_chk, yb_chk = X_m_tr[:64], y_m_tr[:64]
+logits_chk = (Tensor(xb_chk) @ W1_m + b1_m).relu() @ W2_m + b2_m
+loss_chk = logits_chk.bce_with_logits(yb_chk)
+loss_chk.backward()
+
+pt_w1 = torch.tensor(W1_m.data.copy(), dtype=torch.float64, requires_grad=True)
+pt_b1 = torch.tensor(b1_m.data.copy(), dtype=torch.float64, requires_grad=True)
+pt_w2 = torch.tensor(W2_m.data.copy(), dtype=torch.float64, requires_grad=True)
+pt_b2 = torch.tensor(b2_m.data.copy(), dtype=torch.float64, requires_grad=True)
+pt_loss = torch.nn.functional.binary_cross_entropy_with_logits(
+    torch.relu(torch.tensor(xb_chk) @ pt_w1 + pt_b1) @ pt_w2 + pt_b2,
+    torch.tensor(yb_chk),
+)
+pt_loss.backward()
+
+max_err_m = max(
+    float(np.max(np.abs(a.grad - b.grad.numpy())))
+    for a, b in zip([W1_m, b1_m, W2_m, b2_m], [pt_w1, pt_b1, pt_w2, pt_b2], strict=True)
+)
+print(f"Max MLP gradient error vs torch.autograd: {max_err_m:.2e}")
+```
+
+```text title="Output"
+Max MLP gradient error vs torch.autograd: 5.55e-17
+```
+
+#### Step 2 — Train with mini-batch AdamW and evaluate hold-out ROC-AUC
+
+Train for 20 epochs with batch size 256, `lr=0.02`, and decoupled weight decay `1e-3` on weight matrices only.
+
+```python
+params_m = [W1_m, b1_m, W2_m, b2_m]
+decay_mask = [True, False, True, False]
+m_buf = [np.zeros_like(p.data) for p in params_m]
+v_buf = [np.zeros_like(p.data) for p in params_m]
+step_m = 0
+
+for _ in range(1, 21):
+    order = rng_m.permutation(len(X_m_tr))
+    for start in range(0, len(X_m_tr), 256):
+        step_m += 1
+        idx = order[start : start + 256]
+        for p in params_m:
+            p.grad.fill(0.0)
+        logits = (Tensor(X_m_tr[idx]) @ W1_m + b1_m).relu() @ W2_m + b2_m
+        loss = logits.bce_with_logits(y_m_tr[idx])
+        loss.backward()
+        for i, p in enumerate(params_m):
+            m_buf[i] = 0.9 * m_buf[i] + 0.1 * p.grad
+            v_buf[i] = 0.999 * v_buf[i] + 0.001 * (p.grad**2)
+            mh = m_buf[i] / (1.0 - 0.9**step_m)
+            vh = v_buf[i] / (1.0 - 0.999**step_m)
+            if decay_mask[i]:
+                p.data *= 1.0 - 0.02 * 1e-3
+            p.data -= 0.02 * mh / (np.sqrt(vh) + 1e-8)
+
+val_logits = (Tensor(X_m_va) @ W1_m + b1_m).relu() @ W2_m + b2_m
+val_loss = float(val_logits.bce_with_logits(y_m_va).data)
+val_probs = 1.0 / (1.0 + np.exp(-val_logits.data.ravel()))
+val_auc = float(roc_auc_score(y_m_va.ravel(), val_probs))
+print(
+    f"2-layer NumPy MLP (20 epochs): "
+    f"val_bce={val_loss:.4f}  val_ROC_AUC={val_auc:.4f}"
+)
+```
+
+```text title="Output"
+2-layer NumPy MLP (20 epochs): val_bce=0.4154  val_ROC_AUC=0.7674
+```
+
+Using nothing more than our 60-line `Tensor` class and 15 lines of `AdamW`, a 2-layer neural network learns nonlinear churn patterns on 5,000 real customers and achieves solid hold-out ROC-AUC—with every gradient verified against PyTorch to machine precision.
+
+**Common mistakes:**
+
+- Forgetting to zero `p.grad.fill(0.0)` before each mini-batch backward pass, causing gradients from previous batches to accumulate indefinitely.
+- Wrapping `W1_m.data` inside a brand-new `Tensor` every step instead of mutating `p.data` in place, which breaks parameter tracking in the optimizer.
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Running first-order optimizers on unscaled features | Wild zigzagging or `NaN` explosion even at tiny learning rates | Standardize features on the training set so the Hessian condition number $\kappa$ stays small |
+| Using `=` instead of `+=` in reverse-mode `_backward` | Wrong gradients whenever a variable feeds more than one branch in the graph | Always accumulate gradients with `+=` and explicitly zero `.grad` before each step |
+| Forgetting `_unbroadcast` on broadcast additions | `ValueError: operands could not be broadcast` during backward pass | Sum upstream gradients over every axis that was broadcast during the forward pass |
+| Folding L2 penalty into Adam's gradient instead of decoupling | High-gradient weights get weaker shrinkage than quiet weights | Use **AdamW** (`p.data *= 1 - lr * wd`) and exclude biases from weight decay |
+| Computing `np.log(1 + np.exp(z))` naively in BCE | `RuntimeWarning: overflow encountered in exp` and `inf` losses | Use `np.maximum(z, 0) - z * y + np.log1p(np.exp(-np.abs(z)))` |
+| Flipping constraint sign in `scipy.optimize.minimize` | `SLSQP` pushes parameters *outside* the intended feasible region | Remember SciPy expects `ineq` functions to satisfy `fun(x) >= 0` (so write `budget - norm(w)`) |
+| Trusting Newton's step on non-convex regions without checking $H$ | Step jumps uphill toward a maximum or saddle point | Check `eigvalsh(H)` and add Levenberg–Marquardt damping + backtracking line search |
+
+## Where this is used beyond data science
+
+- **Robotics and aerospace trajectory planning:** Drones, rockets, and autonomous vehicles solve constrained nonlinear optimization problems (via SQP, L-BFGS, and Lagrange multipliers) hundreds of times per second to minimize fuel while respecting obstacle and thrust constraints.
+- **Quantitative finance and operations research:** Portfolio optimization minimizes return variance subject to budget and risk constraints using KKT conditions, while airline scheduling and supply-chain routing solve large constrained convex programs.
+- **Physics simulation and inverse engineering design:** Engineers run reverse-mode autodiff through fluid-dynamics, optics, and finite-element simulators to discover airfoil shapes and photonic lenses directly by gradient descent.
+- **Computer graphics and differentiable rendering:** Modern graphics engines backpropagate image-difference losses through ray tracers and physics meshes to reconstruct 3-D scenes and material properties from photographs.
+
+## Summary
+
+- **Convexity** guarantees every local minimum is global; **strong convexity** ($m$) and **$L$-smoothness** yield the Hessian **condition number** $\kappa = L / m$, which governs ravine zigzagging.
+- **Lagrange multipliers** and **KKT conditions** characterize constrained optima where objective contours kiss active constraint boundaries; the L1 diamond's corners explain why Lasso produces exact sparsity while L2 circles shrink smoothly.
+- **Backtracking line search** (Armijo condition), **Newton's method** ($H\boldsymbol{\Delta} = -\mathbf{g}$), and **L-BFGS** exploit curvature for rapid convergence on smooth full-batch problems.
+- First-order ML optimizers trade exact curvature for $O(p)$ scalability: **Momentum** smooths ravine oscillations, **RMSProp** normalizes per-coordinate scales, **AdamW** combines bias-corrected moments with decoupled weight decay, and **cosine warmup** schedules stabilize and refine convergence.
+- **Reverse-mode automatic differentiation** records a **computation graph** forward and applies **Vector-Jacobian products (VJPs)** in reverse topological order—computing exact gradients for millions of parameters in a single backward pass.
+
+## Self-check questions
+
+**Q1.** If a twice-differentiable function $f(\mathbf{w})$ has Hessian eigenvalues `[0.2, 4.0, 20.0]` everywhere, is it strongly convex, and what is its condition number $\kappa$?
+
+<details>
+<summary>Answer</summary>
+
+Yes—every eigenvalue is strictly positive with minimum curvature $m = 0.2 \gt 0$, so $f$ is $0.2$-strongly convex and $20$-smooth. Its condition number is $\kappa = L / m = 20.0 / 0.2 = 100$.
+
+</details>
+
+**Q2.** On an $L$-smooth convex quadratic bowl, what happens if you set gradient descent's learning rate $\eta \gt 2 / L$?
+
+<details>
+<summary>Answer</summary>
+
+Along the eigenvector with curvature $L$, the contraction factor is $1 - \eta L \lt -1$. Each step overshoots further up the opposite canyon wall, so the iterates oscillate with growing amplitude and diverge.
+
+</details>
+
+**Q3.** State the geometric meaning of a Lagrange multiplier at a constrained optimum of $\min f(\mathbf{w})$ subject to $h(\mathbf{w}) = 0$.
+
+<details>
+<summary>Answer</summary>
+
+At the optimum, a level contour of $f$ kisses the constraint surface $h(\mathbf{w}) = 0$ tangentially, so the objective gradient $\nabla f(\mathbf{w}^*)$ is parallel to the constraint normal $\nabla h(\mathbf{w}^*)$: $\nabla f(\mathbf{w}^*) + \lambda \nabla h(\mathbf{w}^*) = \mathbf{0}$.
+
+</details>
+
+**Q4.** How does KKT complementary slackness ($\mu_i g_i(\mathbf{w}^*) = 0$) explain support vectors in an SVM?
+
+<details>
+<summary>Answer</summary>
+
+For any training example strictly outside the margin ($g_i(\mathbf{w}^*) \lt 0$), complementary slackness forces its multiplier $\mu_i = 0$, so that example drops out of the weight formula. Only examples sitting right on (or violating) the margin have $\mu_i \gt 0$—they are the support vectors.
+
+</details>
+
+**Q5.** Why does an L1 norm constraint $\lVert\mathbf{w}\rVert_1 \le t$ tend to set some weights to exact zero whereas an L2 constraint $\lVert\mathbf{w}\rVert_2 \le t$ rarely does?
+
+<details>
+<summary>Answer</summary>
+
+The L1 feasible region is a diamond (cross-polytope) with sharp corners lying directly on the coordinate axes. Expanding elliptical loss contours are very likely to touch a corner first, where one or more coordinates are identically zero. The smooth L2 circle has no corners, so tangency almost always occurs off-axis.
+
+</details>
+
+**Q6.** Why is L-BFGS preferred over pure Newton's method when optimizing logistic regression with $p = 50{,}000$ TF-IDF features?
+
+<details>
+<summary>Answer</summary>
+
+Pure Newton requires forming and factoring a $50{,}000 \times 50{,}000$ Hessian ($\sim 20$ GB in float64 and $O(p^3)$ operations per step). L-BFGS approximates $H^{-1}\mathbf{g}$ using only the last $m \approx 10$ step/gradient pairs, costing $O(mp)$ memory and time per iteration.
+
+</details>
+
+**Q7.** What problem does Adam's bias correction ($\hat{\mathbf{m}}_t = \mathbf{m}_t / (1 - \beta_1^t)$ and $\hat{\mathbf{v}}_t = \mathbf{v}_t / (1 - \beta_2^t)$) solve?
+
+<details>
+<summary>Answer</summary>
+
+Because $\mathbf{m}_0$ and $\mathbf{v}_0$ start at zero and $\beta_2$ is close to $1$ (e.g., $0.999$), the raw exponential moving averages are heavily biased toward zero during the first tens or hundreds of steps. Dividing by $(1 - \beta^t)$ rescales them to unbiased estimates from step 1 onward.
+
+</details>
+
+**Q8.** How does AdamW differ from standard Adam with L2 regularization added to the loss?
+
+<details>
+<summary>Answer</summary>
+
+Standard Adam with L2 adds $\lambda \mathbf{w}_t$ to the gradient *before* dividing by $\sqrt{\hat{\mathbf{v}}_t}$, weakening regularization on parameters with large gradients. AdamW decouples weight decay, applying $(1 - \eta\lambda)\mathbf{w}_t$ directly to the weights outside the adaptive denominator.
+
+</details>
+
+**Q9.** Suppose a function maps $p = 1{,}000{,}000$ parameters to a single scalar loss $L \in \mathbb{R}$. Compare the number of passes needed by forward-mode autodiff versus reverse-mode autodiff.
+
+<details>
+<summary>Answer</summary>
+
+Forward-mode autodiff needs $1{,}000{,}000$ separate passes (one per input parameter). Reverse-mode autodiff needs only **one forward pass plus one backward pass** to compute all $1{,}000{,}000$ partial derivatives simultaneously.
+
+</details>
+
+**Q10.** In reverse-mode autodiff for $Y = XW$ where $X \in \mathbb{R}^{n \times d}$, $W \in \mathbb{R}^{d \times k}$, and upstream gradient $\bar{Y} = \partial L / \partial Y \in \mathbb{R}^{n \times k}$, what are the exact formulas for $\bar{X}$ and $\bar{W}$?
+
+<details>
+<summary>Answer</summary>
+
+$\bar{X} = \bar{Y} W^\top$ (shape $n \times d$) and $\bar{W} = X^\top \bar{Y}$ (shape $d \times k$). Checking the matrix dimensions is a quick sanity check that never lies.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m48" />
+
+## Next steps
+
+- [Exercises](/foundations-deep-dive/48-optimization-and-autograd/exercises/): 25 exercises (8 warm-up, 12 core, 5 challenge) covering convexity, KKT multipliers, Newton/L-BFGS, AdamW, schedules, and custom autograd.
+- [Mini-project](/foundations-deep-dive/48-optimization-and-autograd/project/): build *MicroGrad-DS*, a compact reverse-mode `Tensor` autograd engine with `SGDMomentum` and `AdamW`, verified against PyTorch and trained on `data/customers.csv`.
+- [Cheat sheet](/foundations-deep-dive/48-optimization-and-autograd/cheatsheet/): quick lookup table, optimizer update equations, VJP rules, and gotchas.
+- Next module: [49. Probability distributions and Bayesian statistics](/foundations-deep-dive/49-probability-and-bayesian-statistics/) builds probability distributions, maximum likelihood, and Bayesian updating on top of these optimization tools.

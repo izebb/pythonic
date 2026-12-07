@@ -1,0 +1,1173 @@
+---
+title: "52. Generalized linear models and survival analysis"
+description: Master generalized linear models (Binomial, Poisson, Negative Binomial, and Gamma with offsets, deviance, and robust SEs) and time-to-event survival analysis (right-censoring, Kaplan–Meier, Greenwood bands, log-rank tests, and Cox proportional hazards).
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+Linear regression assumes that your target can take any real number from $-\infty$ to $+\infty$ and that errors have the same spread everywhere. Real business and scientific targets rarely obey those rules: daily order counts are non-negative integers with bursty variance, home prices and order totals are strictly positive and right-skewed, and customer lifetimes are interrupted when today's snapshot freezes accounts that have not churned yet. This module builds the two statistical toolkits designed for these realities: **Generalized Linear Models (GLMs)** and **survival analysis**.
+
+## What you will learn
+
+- Diagnose why ordinary least squares (OLS) breaks on binary outcomes, counts, and skewed positive money, and unify all of them through the three pillars of a **GLM** (exponential-family distribution, linear predictor, and link function).
+- Fit and interpret **Binomial** (odds ratios), **Poisson** (incidence rate ratios and exposure offsets), **Negative Binomial** (overdispersion), and **Gamma** (log-link multiplicative money) GLMs in `statsmodels`.
+- Evaluate GLMs with **deviance**, **Pearson dispersion**, **AIC / BIC**, and sandwich **robust standard errors** (`cov_type="HC3"`).
+- Handle **right-censored** time-to-event data without biasing customer lifetime estimates downward.
+- Implement the **Kaplan–Meier estimator**, **Greenwood's 95% confidence bands**, and the **log-rank test** from scratch in NumPy/pandas, then fit and diagnose a **Cox proportional hazards** model.
+
+## Prerequisites
+
+- Distributions, maximum likelihood, and hypothesis testing: [29. Statistics and probability](/data-analysis/29-statistics-and-probability/).
+- Linear regression and residual diagnostics: [35. Regression](/machine-learning/35-regression/).
+- Logistic regression and classification metrics: [36. Classification](/machine-learning/36-classification/).
+- Observational adjustment and A/B experimentation: [51. Causal inference and experimentation](/foundations-deep-dive/51-causal-inference-and-experimentation/).
+- The course tables `data/customers.csv`, `data/sales.csv`, `data/stores.csv`, `data/houses.csv`, and `data/ab_test.csv`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one setup block for the lesson page. It configures compact pandas and NumPy output and loads the five course tables used throughout the concepts and worked examples.
+
+```python
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from scipy import stats
+from statsmodels.duration.hazard_regression import PHReg
+from statsmodels.duration.survfunc import SurvfuncRight, survdiff
+
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 3)
+np.set_printoptions(precision=4, suppress=True)
+
+customers = pd.read_csv("data/customers.csv")
+sales = pd.read_csv("data/sales.csv")
+stores = pd.read_csv("data/stores.csv")
+houses = pd.read_csv("data/houses.csv")
+ab_test = pd.read_csv("data/ab_test.csv")
+```
+
+### Why OLS breaks on counts, binary outcomes, and skewed money
+
+Before inventing a new model class, ask a blunt question: *what actually goes wrong if you simply run ordinary least squares on every problem?*
+
+<Aside type="tip" title="Pause and predict">
+Suppose you fit a straight-line OLS model to `price` in `data/houses.csv` using `neighborhood`, `sqft`, `condition`, `has_pool`, and `school_rating`. What happens when the model predicts the price of a small, worn-down home in an inexpensive neighborhood? And why is a constant error standard deviation $\sigma$ unrealistic across USD 150,000 cottages and USD 2,500,000 lakefront estates?
+</Aside>
+
+Three structural failures hit OLS whenever the response is bounded, discrete, or right-skewed:
+
+1. **Illegal predictions.** A linear combination $X\beta$ ranges over $(-\infty, +\infty)$, so OLS happily predicts negative probabilities, negative order counts, or negative house prices.
+2. **Wrong mean–variance relationship (heteroscedasticity).** For counts, variance grows with the mean; for skewed prices, a 10% valuation error is USD 20,000 on a small house and USD 200,000 on a mansion. OLS assumes constant variance $\sigma^2$ everywhere, distorting standard errors and confidence intervals.
+3. **Additive effects where reality is multiplicative.** Adding a swimming pool does not add the same flat dollar amount to a tiny cottage and a luxury home—it scales price by roughly a percentage. Similarly, a weekend surge multiplies daily store orders rather than adding a fixed constant regardless of store size.
+
+Let us verify the first failure directly on `data/houses.csv`:
+
+```python
+h_clean = houses.dropna(subset=["lot_sqft", "school_rating"]).copy()
+h_clean["log_sqft"] = np.log(h_clean["sqft"])
+ols_house = smf.ols(
+    "price ~ C(neighborhood) + sqft + condition + has_pool + school_rating",
+    data=h_clean,
+).fit()
+n_neg = int((ols_house.fittedvalues < 0).sum())
+print(f"Min OLS predicted price: USD {ols_house.fittedvalues.min():,.1f}")
+print(f"Negative predictions:    {n_neg}")
+```
+
+```text title="Output"
+Min OLS predicted price: USD -96,139.3
+Negative predictions:    10
+```
+
+Ten actual houses in the dataset receive **negative** predicted prices—down to USD −96,139—because a straight additive hyperplane does not know that prices cannot cross zero.
+
+### The three pillars of a Generalized Linear Model (GLM)
+
+How can one unified framework handle binary churn (`0/1`), non-negative counts (`0, 1, 2, ...`), and strictly positive skewed money (`> 0`) without inventing a bespoke solver for each?
+
+Think of a **link function** as a *translator* standing between two worlds. On the left sits the **linear predictor** $\eta = X\beta$, a convenient unconstrained score that lives anywhere on $(-\infty, +\infty)$ where adding features and interactions is effortless. On the right sits the target's legal domain—probabilities in $(0, 1)$, or expected counts and prices in $(0, +\infty)$. The translator maps every legal mean $\mu = \mathbb{E}[Y \mid X]$ onto the unconstrained real line via $g(\mu) = \eta$, and translates predictions back via the inverse link $\mu = g^{-1}(\eta)$.
+
+Every **generalized linear model (GLM)** specifies three ingredients:
+
+1. **Random component (exponential family):** The conditional distribution of $Y \mid X$ belongs to an **exponential family** (Gaussian, Binomial, Poisson, Gamma, Inverse Gaussian, and—for fixed dispersion—Negative Binomial), which determines the variance function $V(\mu)$ describing how spread changes with the mean.
+2. **Systematic component (linear predictor):** A linear combination of features $\eta_i = \mathbf{x}_i^\top \boldsymbol{\beta}$ (plus an optional known offset $o_i$).
+3. **Link function:** A smooth, strictly monotonic invertible map $g(\mu_i) = \eta_i$ so $\mu_i = g^{-1}(\mathbf{x}_i^\top \boldsymbol{\beta})$.
+
+| Outcome type | GLM family | Common link $g(\mu)$ | Inverse link $\mu = g^{-1}(\eta)$ | Variance $\operatorname{Var}(Y \mid X)$ | Meaning of $\exp(\beta_j)$ |
+|---|---|---|---|---|---|
+| Unbounded continuous | Gaussian | Identity: $\mu$ | $\eta$ | $\sigma^2$ (constant) | N/A (additive $\beta_j$) |
+| Binary `0/1` or proportion | Binomial | Logit: $\log\!\left(\frac{\mu}{1-\mu}\right)$ | $\frac{1}{1+e^{-\eta}}$ | $\mu(1-\mu)$ | **Odds ratio** |
+| Count (`0, 1, 2, ...`) | Poisson | Log: $\log(\mu)$ | $e^{\eta}$ | $\mu$ | **Incidence rate ratio (IRR)** |
+| Overdispersed count | Negative Binomial | Log: $\log(\mu)$ | $e^{\eta}$ | $\mu + \alpha\mu^2$ | **Incidence rate ratio (IRR)** |
+| Skewed positive (`> 0`) | Gamma | Log: $\log(\mu)$ | $e^{\eta}$ | $\phi\,\mu^2$ | Multiplicative mean ratio |
+
+Because all exponential-family log-likelihoods share the same mathematical structure, `statsmodels` fits every GLM with the same Newton-style engine: **Iteratively Reweighted Least Squares (IRLS)**, which solves a sequence of weighted least-squares problems whose weights adapt to both the link derivative and the variance function.
+
+```mermaid
+flowchart TD
+    A["What is your outcome Y?"] --> B{"Binary 0/1 or<br/>successes out of n?"}
+    B -->|Yes| C["Binomial GLM<br/>Logit link -> Odds Ratios"]
+    B -->|No| D{"Non-negative integer<br/>count 0, 1, 2, ...?"}
+    D -->|Yes| E["Start with Poisson GLM<br/>Log link + optional log(exposure) offset"]
+    E --> F{"Check Pearson dispersion<br/>phi = chi2 / df"}
+    F -->|"phi approx 1"| G["Keep Poisson GLM<br/>(verify with HC3 SEs)"]
+    F -->|"phi > 1.2 (overdispersed)"| H["Switch to Negative Binomial GLM<br/>(or Poisson + HC3 robust SEs)"]
+    D -->|No| I{"Strictly positive and<br/>right-skewed (money, duration)?"}
+    I -->|Yes| J["Gamma GLM with Log link<br/>Var proportional to mu^2"]
+    I -->|No| K["Gaussian GLM / OLS<br/>Identity link"]
+```
+
+### Binomial GLMs: log-odds and odds ratios
+
+Logistic regression (from [module 36](/machine-learning/36-classification/)) is simply a **Binomial GLM** with the canonical **logit link**:
+
+$$
+\log\!\left(\frac{p_i}{1 - p_i}\right) = \mathbf{x}_i^\top \boldsymbol{\beta}
+$$
+
+Here $p_i / (1 - p_i)$ is the **odds** of the event. Increasing feature $x_j$ by 1 unit adds $\beta_j$ to the log-odds, which multiplies the odds by $\exp(\beta_j)$—the **odds ratio (OR)**.
+
+Be careful not to confuse an odds ratio with a probability ratio (relative risk). When the baseline probability is small (say 2%), an odds ratio of 2.0 roughly doubles the probability to ~3.9%. When the baseline probability is already 50% (odds = 1.0), an odds ratio of 2.0 raises the odds to 2.0, which is a probability of $2 / (1 + 2) = 66.7\%$—not 100%.
+
+### Poisson, Negative Binomial, and exposure offsets for counts
+
+Now consider count outcomes such as daily store orders (`data/sales.csv`) or customer support tickets (`data/customers.csv`). Why does a **Poisson GLM** use the log link $\log(\mu_i) = \mathbf{x}_i^\top \boldsymbol{\beta}$? Because $\mu_i = \exp(\mathbf{x}_i^\top \boldsymbol{\beta})$ is guaranteed strictly positive, and increasing $x_j$ by 1 unit multiplies the expected count by $\exp(\beta_j)$, called the **incidence rate ratio (IRR)**.
+
+<Aside type="tip" title="Pause and predict">
+In a Poisson distribution, the variance is locked equal to the mean: $\operatorname{Var}(Y) = \mu$. Imagine two shops averaging 20 orders per day. Shop A has steady, clockwork arrivals all year; Shop B has quiet weekdays, busy weekends, and massive Black Friday rushes. Which shop has $\operatorname{Var}(Y) \gg \mu$, and what happens to your p-values if you assume Shop B is Poisson?
+</Aside>
+
+That contrast captures **overdispersion**:
+
+- **Poisson = clockwork arrivals:** Events occur independently at a constant rate $\mu$, so $\operatorname{Var}(Y) = \mu$.
+- **Negative Binomial = bursty store rushes:** The underlying arrival rate itself fluctuates randomly from day to day (a Gamma-distributed latent rate), creating extra variance $\operatorname{Var}(Y) = \mu + \alpha\mu^2$. The parameter $\alpha \gt 0$ measures overdispersion; as $\alpha \to 0$, Negative Binomial reduces cleanly back to Poisson.
+
+If data are overdispersed and you still use a plain Poisson GLM, point estimates $\hat{\beta}$ remain roughly unbiased, **but standard errors are artificially too small**, producing falsely tiny p-values and overly narrow confidence intervals.
+
+What if observations do not share the same observation window—for example, Denver store `S12` in `data/stores.csv` opened on `2023-06-15` (566 days open) while the other 11 stores were open all 731 days of 2023–2024? You model the *rate* $\mu_i / t_i$ by writing:
+
+$$
+\log\!\left(\frac{\mu_i}{t_i}\right) = \mathbf{x}_i^\top \boldsymbol{\beta} \iff \log(\mu_i) = \mathbf{x}_i^\top \boldsymbol{\beta} + \log(t_i)
+$$
+
+The known term $\log(t_i)$—whose slope is fixed at exactly `1`, not estimated—is an **exposure offset**. In `statsmodels`, pass `offset=np.log(exposure)` to `smf.glm(...)`.
+
+Let us compare Poisson and Negative Binomial visually on daily orders from `data/sales.csv`:
+
+```python
+sales["order_date"] = pd.to_datetime(sales["order_date"])
+daily = (
+    sales.groupby("order_date")
+    .agg(orders=("order_id", "nunique"), avg_disc=("discount", "mean"))
+    .reset_index()
+)
+daily["day_idx"] = np.arange(len(daily)) / 365.0
+daily["is_weekend"] = daily["order_date"].dt.day_of_week.isin([5, 6]).astype(int)
+daily["is_q4"] = daily["order_date"].dt.month.isin([11, 12]).astype(int)
+daily["disc_pct"] = daily["avg_disc"] * 100.0
+
+f_orders = "orders ~ day_idx + is_weekend + is_q4 + disc_pct"
+m_pois = smf.glm(f_orders, data=daily, family=sm.families.Poisson()).fit()
+m_nb_mle = smf.negativebinomial(f_orders, data=daily).fit(disp=False)
+alpha_hat = float(m_nb_mle.params["alpha"])
+m_nb = smf.glm(
+    f_orders, data=daily, family=sm.families.NegativeBinomial(alpha=alpha_hat)
+).fit()
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.0))
+bins = np.arange(0, 75, 3)
+ax1.hist(
+    daily["orders"],
+    bins=bins,
+    density=True,
+    alpha=0.45,
+    color="steelblue",
+    label="Observed daily orders",
+)
+k_grid = np.arange(0, 72)
+pois_pmf = np.mean(
+    [stats.poisson.pmf(k_grid, mu) for mu in m_pois.fittedvalues], axis=0
+)
+n_nb = 1.0 / alpha_hat
+nb_pmf = np.mean(
+    [stats.nbinom.pmf(k_grid, n_nb, n_nb / (n_nb + mu)) for mu in m_nb.fittedvalues],
+    axis=0,
+)
+ax1.plot(k_grid, pois_pmf, "r--", lw=2, label="Poisson fit (disp = 1.92)")
+ax1.plot(
+    k_grid, nb_pmf, color="darkorange", lw=2.2, label="Neg. Binomial fit (disp = 1.01)"
+)
+ax1.set_xlabel("Daily unique orders")
+ax1.set_ylabel("Density")
+ax1.set_title("Daily orders: Poisson vs. Negative Binomial")
+ax1.legend(frameon=False, fontsize=8.5)
+
+ax2.scatter(
+    m_pois.fittedvalues,
+    m_pois.resid_pearson,
+    s=16,
+    alpha=0.45,
+    color="crimson",
+    label="Poisson Pearson resid.",
+)
+ax2.scatter(
+    m_nb.fittedvalues,
+    m_nb.resid_pearson,
+    s=16,
+    alpha=0.45,
+    color="darkorange",
+    label="NB Pearson resid.",
+)
+ax2.axhline(2, color="gray", ls=":", lw=1)
+ax2.axhline(-2, color="gray", ls=":", lw=1)
+ax2.set_xlabel("Predicted daily orders")
+ax2.set_ylabel("Pearson residual")
+ax2.set_title("Standardized residual spread")
+ax2.legend(frameon=False, fontsize=8.5)
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/52-glms-and-survival-analysis/index/fig-01.png" alt="Two-panel chart showing daily orders from sales.csv. Left panel compares the wide observed histogram against a narrower dashed red Poisson curve and a well-aligned orange Negative Binomial curve. Right panel shows Poisson Pearson residuals fanning well outside plus or minus 2 while Negative Binomial Pearson residuals stay tightly centered around zero." caption="Overdispersion in daily orders: Negative Binomial captures the bursty right tail and normalizes Pearson residuals." />
+
+Look at both panels: the Poisson curve underestimates the spread of daily orders and leaves Pearson residuals spiking far beyond $\pm 2$, whereas the Negative Binomial curve tracks the observed histogram and brings residual dispersion cleanly back to `1.01`.
+
+### Gamma log-link GLMs vs. log-transformed OLS
+
+For strictly positive, right-skewed money such as home prices (`data/houses.csv`) or buyer revenue (`data/ab_test.csv`), many analysts reflexively fit OLS on $\log(Y)$ and then exponentiate predictions: $\hat{Y} = \exp(\widehat{\log Y})$.
+
+<Aside type="tip" title="Pause and predict">
+Because $\exp(\cdot)$ is strictly convex, Jensen's inequality says $\mathbb{E}[\exp(Z)] \gt \exp(\mathbb{E}[Z])$ for any non-constant random variable $Z$. If you predict $\log(\text{price})$ with OLS and take $\exp(\widehat{\log\text{price}})$, will your average predicted dollar price be systematically too high, too low, or exact?
+</Aside>
+
+It will be **systematically too low**! Fitting OLS to $\log(Y)$ models the *geometric mean* $\exp(\mathbb{E}[\log Y \mid X])$, not the arithmetic mean $\mathbb{E}[Y \mid X]$. Under log-normal errors with variance $\sigma^2$, the back-transformed prediction misses by a factor of $\exp(\sigma^2 / 2)$ unless you apply a **Duan smearing correction** (multiplying by $\frac{1}{n}\sum_i \exp(\hat{e}_i)$).
+
+A **Gamma GLM with a log link** solves this directly:
+
+$$
+\log(\mathbb{E}[Y \mid X]) = \mathbf{x}^\top \boldsymbol{\beta}, \qquad \operatorname{Var}(Y \mid X) = \phi\,\mu^2
+$$
+
+Notice two advantages at once:
+1. It models $\mathbb{E}[Y \mid X]$ **directly on the dollar scale**—no retransformation bias and guaranteed positive predictions.
+2. Its variance grows with $\mu^2$, meaning the **coefficient of variation** $\operatorname{SD}(Y \mid X) / \mu = \sqrt{\phi}$ stays constant—a 15% typical error whether a house costs USD 200,000 or USD 1,500,000.
+
+Let us contrast OLS against a Gamma log-link GLM on `data/houses.csv`:
+
+```python
+gamma_house = smf.glm(
+    "price ~ C(neighborhood) + log_sqft + condition + has_pool + school_rating",
+    data=h_clean,
+    family=sm.families.Gamma(link=sm.families.links.Log()),
+).fit()
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.0))
+ax1.scatter(
+    h_clean["price"] / 1e5,
+    ols_house.fittedvalues / 1e5,
+    s=10,
+    alpha=0.3,
+    color="crimson",
+    label="OLS (identity)",
+)
+ax1.scatter(
+    h_clean["price"] / 1e5,
+    gamma_house.fittedvalues / 1e5,
+    s=10,
+    alpha=0.3,
+    color="teal",
+    label="Gamma GLM (log link)",
+)
+ax1.plot([0, 30], [0, 30], "k--", lw=1, label="Perfect fit")
+ax1.axhline(0, color="gray", ls=":", lw=1)
+ax1.set_xlim(0, 26)
+ax1.set_ylim(-2, 26)
+ax1.set_xlabel("Actual price (USD 100k)")
+ax1.set_ylabel("Predicted price (USD 100k)")
+ax1.set_title("OLS dips below zero; Gamma stays positive")
+ax1.legend(frameon=False, fontsize=8.5)
+
+deciles = pd.qcut(gamma_house.fittedvalues, 10)
+df_diag = pd.DataFrame(
+    {
+        "decile": deciles,
+        "mean_pred": gamma_house.fittedvalues,
+        "raw_resid": h_clean["price"] - gamma_house.fittedvalues,
+        "dev_resid": gamma_house.resid_deviance,
+    }
+)
+by_dec = df_diag.groupby("decile", observed=True).agg(
+    mean_pred=("mean_pred", "mean"),
+    raw_sd=("raw_resid", "std"),
+    dev_sd=("dev_resid", "std"),
+)
+ax2.plot(
+    by_dec["mean_pred"] / 1e5,
+    by_dec["raw_sd"] / 1e5,
+    "o-",
+    color="crimson",
+    label="Raw residual SD (USD 100k)",
+)
+ax2_r = ax2.twinx()
+ax2_r.plot(
+    by_dec["mean_pred"] / 1e5,
+    by_dec["dev_sd"],
+    "s--",
+    color="teal",
+    label="Gamma deviance resid. SD",
+)
+ax2.set_xlabel("Decile mean predicted price (USD 100k)")
+ax2.set_ylabel("Raw residual SD (USD 100k)", color="crimson")
+ax2_r.set_ylabel("Deviance residual SD", color="teal")
+ax2.set_title("Dollar variance explodes; relative spread stays flat")
+lines = ax2.get_lines() + ax2_r.get_lines()
+ax2.legend(lines, [ln.get_label() for ln in lines], frameon=False, fontsize=8.5)
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/52-glms-and-survival-analysis/index/fig-02.png" alt="Two-panel chart on houses.csv. Left panel plots predicted versus actual house price in hundreds of thousands of dollars, showing OLS dropping below zero while the Gamma log-link GLM tracks the diagonal and stays positive. Right panel shows raw dollar residual standard deviation climbing steeply across price deciles while Gamma deviance residual standard deviation remains roughly flat." caption="Gamma log-link GLM keeps prices strictly positive and stabilizes variance relative to the mean." />
+
+### GLM diagnostics: deviance, Pearson dispersion, AIC/BIC, and robust SEs
+
+Ordinary $R^2$ measures squared Euclidean distance, which only aligns with maximum likelihood under Gaussian constant-variance errors. How do we judge goodness-of-fit and compare candidate GLMs?
+
+<Aside type="tip" title="Pause and predict">
+Suppose you have a saturated model that assigns one parameter to every single data point (fitting the data perfectly with log-likelihood $\ell_{\text{sat}}$) and your candidate GLM with log-likelihood $\ell_{\text{fit}}$. If adding three predictors shrinks $2(\ell_{\text{sat}} - \ell_{\text{fit}})$ by only `1.5`, did those predictors earn their complexity?
+</Aside>
+
+Four diagnostics form the standard GLM checkup:
+
+1. **Deviance:** $D = 2(\ell_{\text{sat}} - \ell_{\text{fit}})$ generalizes the residual sum of squares. Smaller deviance means a closer fit to the data, and each observation's signed contribution is its **deviance residual** (`res.resid_deviance`), which should look roughly symmetric around 0 without curvature.
+2. **Pearson dispersion:** For Binomial and Poisson models (where theoretical dispersion is 1), check:
+   $$
+   \hat{\phi} = \frac{\chi^2_P}{n - p} = \frac{1}{n - p}\sum_{i=1}^n \frac{(y_i - \hat{\mu}_i)^2}{V(\hat{\mu}_i)}
+   $$
+   Values near `1.0` support the variance assumption; values substantially above `1.2` signal overdispersion (switch to Negative Binomial or use robust standard errors).
+3. **AIC and BIC:** Both balance fit against complexity using the maximized log-likelihood $\ell$ and parameter count $k$:
+   $$
+   \text{AIC} = -2\ell + 2k, \qquad \text{BIC} = -2\ell + k\log(n)
+   $$
+   Lower is better. Note that `statsmodels` `GLMResults` exposes `res.aic` and `res.bic_llf` (the log-likelihood-based BIC—prefer `bic_llf` over the legacy deviance-based `bic` attribute). Because $\log(n) \gt 2$ for $n \ge 8$, BIC penalizes extra parameters more heavily than AIC.
+4. **Sandwich robust standard errors (`cov_type="HC3"`):** Passing `cov_type="HC3"` to `.fit()` computes heteroscedasticity-consistent **sandwich standard errors** that remain valid even if the variance function $V(\mu)$ is mildly misspecified.
+
+### Time-to-event data and right-censoring
+
+Now switch to a fundamentally different question. In `data/customers.csv`, we know each customer's `tenure_months` and whether they `churned` (`1`) or are still active (`0`) on the snapshot date `2024-12-31`. Suppose product leadership asks: *"How long does a typical month-to-month subscriber stay before churning?"*
+
+<Aside type="tip" title="Pause and predict">
+In `data/customers.csv`, 963 customers have `churned == 1` (average tenure 11.7 months) and 4,037 customers are still active (`churned == 0`, average tenure 25.8 months). What goes wrong if you (a) drop the 4,037 active customers and average only churned tenures, or (b) treat every active customer's current tenure as their final lifetime?
+</Aside>
+
+Both naive shortcuts **systematically underestimate** true retention! Think of **right-censoring** as *photographing runners still on the track when the race clock stops*. When the study snapshot freezes on `2024-12-31`:
+
+- For a customer who churned at month 6, we observed their exact event time $T_i = 6$ ($\delta_i = 1$).
+- For an active customer who signed up 18 months ago and has not churned yet, we do **not** know their final lifetime $T_i$—we only know that $T_i \gt 18$ ($\delta_i = 0$).
+
+Dropping active runners throws away the longest-lasting athletes; pretending they dropped out at the photo timestamp treats every survivor as a failure. Survival analysis uses **every** observation—including right-censored ones—for the exact duration they were observed to survive.
+
+```mermaid
+flowchart LR
+    subgraph Study["Follow-up window up to snapshot (2024-12-31)"]
+        C1["Customer A (month 0) -----> Churned at month 6 (Event: delta=1)"]
+        C2["Customer B (month 0) -----------------> Active at month 18 (Right-censored: delta=0)"]
+        C3["Customer C (joined late) --------> Active at month 9 (Right-censored: delta=0)"]
+        C4["Customer D (month 0) --------------------------> Churned at month 28 (Event: delta=1)"]
+    end
+```
+
+### The Kaplan–Meier estimator, Greenwood bands, and the log-rank test
+
+The central object in survival analysis is the **survival function** $S(t) = P(T \gt t)$: the probability that a customer stays subscribed past month $t$. How do we estimate $S(t)$ nonparametrically when customers drop out (churn) and get censored at different times?
+
+<Aside type="tip" title="Pause and predict">
+Suppose 100 customers start at month 0. At month 1, 5 churn (`S(1) = 95/100 = 0.95`). Between month 1 and month 2, 10 active customers reach the snapshot date and are right-censored (they did not churn—follow-up simply ended). At month 2, 4 customers churn. What is the **risk set** $n_2$ entering month 2: `95` or `85`? And should $S(t)$ drop when those 10 customers are censored?
+</Aside>
+
+Picture the **Kaplan–Meier estimator** as *a staircase that steps down only when an event actually happens*. Right-censored customers do **not** trigger a step down; they simply step off the staircase between events, reducing the **risk set** $n_i$ (the number of customers still active and uncensored just before time $t_i$, so $n_2 = 95 - 10 = 85$ above).
+
+At each distinct observed event time $t_1 \lt t_2 \lt \dots \lt t_m$, let $n_i = \sum_j \mathbb{1}(T_j \ge t_i)$ be the number at risk and $d_i = \sum_j \mathbb{1}(T_j = t_i, \delta_j = 1)$ be the number of events at $t_i$. By the chain rule of conditional probability, surviving past $t$ means surviving every event time up to $t$:
+
+$$
+\hat{S}(t) = \prod_{t_i \le t} \left(1 - \frac{d_i}{n_i}\right)
+$$
+
+To quantify uncertainty around the staircase, **Greenwood's formula** approximates the variance of $\hat{S}(t)$:
+
+$$
+\widehat{\operatorname{Var}}\!\bigl(\hat{S}(t)\bigr) = \hat{S}(t)^2 \sum_{t_i \le t} \frac{d_i}{n_i(n_i - d_i)}
+$$
+
+which yields the 95% confidence band $\hat{S}(t) \pm 1.96\sqrt{\widehat{\operatorname{Var}}(\hat{S}(t))}$ (clamped to $[0, 1]$). The **median survival time** is the smallest time $t$ where $\hat{S}(t) \le 0.5$—if more than half the cohort is still surviving at the end of follow-up, the median is not yet reached.
+
+To test whether two survival curves (say `month-to-month` vs. `one-year`) truly differ rather than wobbling by chance, the **log-rank test** compares observed events $d_{A,i}$ in group A against expected events $E_{A,i} = d_i \cdot (n_{A,i} / n_i)$ under the null hypothesis of identical hazard at every event time $t_i$:
+
+$$
+\chi^2_{\text{LR}} = \frac{\left(\sum_i (d_{A,i} - E_{A,i})\right)^2}{\sum_i V_i}, \qquad V_i = \frac{n_{A,i}(n_i - n_{A,i})\,d_i(n_i - d_i)}{n_i^2(n_i - 1)}
+$$
+
+Under the null hypothesis, $\chi^2_{\text{LR}} \sim \chi^2_1$. Let us implement `kaplan_meier` right here and plot survival curves with 95% Greenwood bands across the three contract types in `data/customers.csv`:
+
+```python
+def kaplan_meier(durations: pd.Series, events: pd.Series) -> pd.DataFrame:
+    """Compute Kaplan-Meier survival curve and 95% Greenwood CIs."""
+    t_arr = np.asarray(durations, dtype=float)
+    e_arr = np.asarray(events, dtype=int)
+    event_times = np.sort(np.unique(t_arr[e_arr == 1]))
+    rows = []
+    surv = 1.0
+    gw_sum = 0.0
+    for t in event_times:
+        n_i = int(np.sum(t_arr >= t))
+        d_i = int(np.sum((t_arr == t) & (e_arr == 1)))
+        surv *= 1.0 - d_i / n_i
+        if n_i > d_i:
+            gw_sum += d_i / (n_i * (n_i - d_i))
+        se = surv * np.sqrt(gw_sum)
+        lo = max(0.0, surv - 1.96 * se)
+        hi = min(1.0, surv + 1.96 * se)
+        rows.append((t, n_i, d_i, surv, se, lo, hi))
+    return pd.DataFrame(
+        rows, columns=["time", "at_risk", "events", "surv", "se", "ci_lo", "ci_hi"]
+    )
+
+
+fig, ax = plt.subplots(figsize=(8.8, 4.4))
+palette = {
+    "month-to-month": "crimson",
+    "one-year": "steelblue",
+    "two-year": "seagreen",
+}
+for name, color in palette.items():
+    grp = customers[customers["contract"] == name]
+    km = kaplan_meier(grp["tenure_months"], grp["churned"])
+    t_plot = np.concatenate([[0.0], km["time"].to_numpy()])
+    s_plot = np.concatenate([[1.0], km["surv"].to_numpy()])
+    lo_plot = np.concatenate([[1.0], km["ci_lo"].to_numpy()])
+    hi_plot = np.concatenate([[1.0], km["ci_hi"].to_numpy()])
+    ax.step(t_plot, s_plot, where="post", color=color, lw=2.2, label=name)
+    ax.fill_between(t_plot, lo_plot, hi_plot, step="post", color=color, alpha=0.18)
+
+ax.axhline(0.5, color="gray", ls="--", lw=1.2, label="Median threshold (S = 0.50)")
+ax.set_xlim(0, 72)
+ax.set_ylim(0.35, 1.02)
+ax.set_xlabel("Tenure (months)")
+ax.set_ylabel("Survival probability S(t)")
+ax.set_title("Customer retention by contract type (Kaplan–Meier + 95% Greenwood CI)")
+ax.legend(frameon=False, loc="lower left")
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/52-glms-and-survival-analysis/index/fig-03.png" alt="Kaplan-Meier step curves for three contract types over 72 months with shaded 95 percent Greenwood confidence bands. Two-year contracts stay above 0.94, one-year contracts stay above 0.80, and month-to-month contracts fall steeply early and cross the dashed 0.50 median survival line at month 49." caption="Contract commitment separates customer survival curves dramatically; month-to-month hits median survival at 49 months." />
+
+### Hazard functions and Cox proportional hazards
+
+Kaplan–Meier compares one categorical grouping at a time, but real churn depends on contract, support tickets, login engagement, autopay, and price *simultaneously*. To bring regression into survival analysis, we work with the **hazard function** $h(t)$—the instantaneous risk of churning at time $t$ given survival up to $t$:
+
+$$
+h(t) = \lim_{\Delta t \to 0} \frac{P(t \le T \lt t + \Delta t \mid T \ge t)}{\Delta t} = -\frac{d}{dt}\log S(t)
+$$
+
+Integrating the hazard gives the cumulative hazard $H(t) = \int_0^t h(u)\,du = -\log S(t)$, so $S(t) = \exp(-H(t))$.
+
+The **Cox proportional hazards model** is semi-parametric: it leaves the time-varying baseline hazard $h_0(t)$ completely unspecified and lets covariates multiply that baseline hazard:
+
+$$
+h(t \mid \mathbf{x}) = h_0(t)\exp(\mathbf{x}^\top \boldsymbol{\beta})
+$$
+
+Why can Cox estimate $\boldsymbol{\beta}$ without ever knowing $h_0(t)$? Through **partial likelihood**: at each observed event time $t_i$, given that *one* person in the risk set $\mathcal{R}(t_i)$ churned, the conditional probability that it was specifically person $i$ is
+
+$$
+\frac{h_0(t_i)\exp(\mathbf{x}_i^\top \boldsymbol{\beta})}{\sum_{j \in \mathcal{R}(t_i)} h_0(t_i)\exp(\mathbf{x}_j^\top \boldsymbol{\beta})} = \frac{\exp(\mathbf{x}_i^\top \boldsymbol{\beta})}{\sum_{j \in \mathcal{R}(t_i)} \exp(\mathbf{x}_j^\top \boldsymbol{\beta})}
+$$
+
+The unknown $h_0(t_i)$ cancels cleanly out of numerator and denominator! Each exponentiated coefficient $\exp(\beta_j)$ is a **hazard ratio (HR)**: an HR of `1.50` means a 50% higher instantaneous churn rate at any tenure, holding other covariates constant.
+
+The key assumption is **proportional hazards**: hazard ratios stay constant over time. Because $S(t \mid x) = S_0(t)^{\exp(x^\top\beta)}$, taking $\log(-\log S(t \mid x)) = \log(-\log S_0(t)) + x^\top\beta$ shows that curves for different groups should be **roughly parallel** when plotted as $\log(-\log \hat{S}(t))$ against $\log(t)$. Let us check that diagnostic and plot the fitted Cox hazard ratios on `data/customers.csv`:
+
+```python
+cox_fit = PHReg.from_formula(
+    'tenure_months ~ C(contract, Treatment("two-year"))'
+    " + support_tickets + logins_last_30d + monthly_charges + has_autopay",
+    status="churned",
+    data=customers,
+).fit()
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.2))
+for name, color in palette.items():
+    grp = customers[customers["contract"] == name]
+    km = kaplan_meier(grp["tenure_months"], grp["churned"])
+    valid = (km["time"] > 0) & (km["surv"] < 1.0) & (km["surv"] > 0.0)
+    ax1.plot(
+        np.log(km.loc[valid, "time"]),
+        np.log(-np.log(km.loc[valid, "surv"])),
+        lw=2.0,
+        color=color,
+        label=name,
+    )
+ax1.set_xlabel("log(tenure months)")
+ax1.set_ylabel("log(-log S(t))")
+ax1.set_title("Proportional hazards check (parallel = good)")
+ax1.legend(frameon=False, loc="lower right")
+
+labels = [
+    "Month-to-month\n(vs. two-year)",
+    "One-year\n(vs. two-year)",
+    "Support tickets\n(+1 ticket)",
+    "Logins last 30d\n(+1 login)",
+    "Monthly charges\n(+1 USD)",
+    "Has autopay\n(yes vs. no)",
+]
+hrs = np.exp(cox_fit.params)
+ci = np.exp(cox_fit.conf_int())
+y_pos = np.arange(len(labels))[::-1]
+ax2.errorbar(
+    hrs,
+    y_pos,
+    xerr=[hrs - ci[:, 0], ci[:, 1] - hrs],
+    fmt="o",
+    color="navy",
+    ecolor="steelblue",
+    capsize=4,
+    lw=1.8,
+)
+ax2.axvline(1.0, color="crimson", ls="--", lw=1.2)
+ax2.set_xscale("log")
+ax2.set_yticks(y_pos)
+ax2.set_yticklabels(labels, fontsize=8.5)
+ax2.set_xlabel("Hazard ratio (log scale, 95% CI)")
+ax2.set_title("Cox PH adjusted hazard ratios")
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/52-glms-and-survival-analysis/index/fig-04.png" alt="Two-panel Cox proportional hazards chart on customers.csv. Left panel plots log minus log survival probability versus log tenure for three contract types showing roughly parallel curves with slight early convergence. Right panel displays a log-scale forest plot of adjusted hazard ratios with 95 percent confidence intervals where month-to-month sits near 19.5, one-year near 3.3, support tickets near 1.5, and autopay below 1.0 near 0.74." caption="Log-log proportional hazards diagnostic (left) and Cox PH adjusted hazard ratios (right)." />
+
+The three $\log(-\log \hat{S}(t))$ curves stay neatly separated and roughly parallel across log-tenure, supporting the proportional-hazards approximation for contract type, while the forest plot makes every risk factor and protective factor readable at a glance.
+
+## Worked examples
+
+### Example 1 — Model churn odds with a Binomial logit GLM
+
+**Goal:** Fit a Binomial logit GLM on `data/customers.csv` to quantify how contract type, support tickets, logins, monthly charges, and autopay affect churn odds and predicted churn probability.
+
+#### Step 1 — Fit the Binomial GLM and extract odds ratios with 95% CIs
+
+We set `two-year` as the reference contract category via `Treatment("two-year")` so all contract odds ratios compare against the stickiest contract tier.
+
+```python
+bin_mod = smf.glm(
+    'churned ~ C(contract, Treatment("two-year"))'
+    " + support_tickets + logins_last_30d + monthly_charges + has_autopay",
+    data=customers,
+    family=sm.families.Binomial(),
+).fit()
+
+ci = bin_mod.conf_int()
+or_table = pd.DataFrame(
+    {
+        "coef": bin_mod.params,
+        "odds_ratio": np.exp(bin_mod.params),
+        "ci_lo": np.exp(ci[0]),
+        "ci_hi": np.exp(ci[1]),
+        "pval": bin_mod.pvalues,
+    }
+)
+or_table.index = [
+    "Intercept",
+    "contract[month-to-month]",
+    "contract[one-year]",
+    "support_tickets",
+    "logins_last_30d",
+    "monthly_charges",
+    "has_autopay",
+]
+print(or_table.round(3))
+print(f"Deviance: {bin_mod.deviance:.2f} | AIC: {bin_mod.aic:.2f}")
+```
+
+```text title="Output"
+                           coef  odds_ratio  ci_lo   ci_hi  pval
+Intercept                -4.683       0.009  0.006   0.015   0.0
+contract[month-to-month]  2.576      13.146  9.097  18.997   0.0
+contract[one-year]        1.048       2.851  1.890   4.300   0.0
+support_tickets           0.502       1.652  1.548   1.763   0.0
+logins_last_30d          -0.042       0.959  0.948   0.970   0.0
+monthly_charges           0.019       1.020  1.016   1.023   0.0
+has_autopay              -0.423       0.655  0.561   0.766   0.0
+Deviance: 4001.62 | AIC: 4015.62
+```
+
+Holding other features fixed, month-to-month customers have **13.15 times** the churn odds of two-year customers, each additional support ticket multiplies churn odds by **1.65** (+65%), and enabling autopay cuts churn odds by **34.5%** (`1 - 0.655`).
+
+#### Step 2 — Translate odds ratios into predicted probabilities for concrete profiles
+
+Stakeholders act on probabilities rather than log-odds, so always evaluate representative customer profiles through `.predict()`.
+
+```python
+profiles = pd.DataFrame(
+    {
+        "contract": ["two-year", "month-to-month", "month-to-month"],
+        "support_tickets": [0, 1, 4],
+        "logins_last_30d": [15, 10, 2],
+        "monthly_charges": [60.0, 60.0, 95.0],
+        "has_autopay": [1, 1, 0],
+    }
+)
+profiles["pred_churn_prob"] = bin_mod.predict(profiles).round(4)
+print(profiles[["contract", "support_tickets", "has_autopay", "pred_churn_prob"]])
+```
+
+```text title="Output"
+         contract  support_tickets  has_autopay  pred_churn_prob
+0        two-year                0            1            0.010
+1  month-to-month                1            1            0.217
+2  month-to-month                4            0            0.841
+```
+
+A happy two-year autopay customer has a 1.0% predicted churn probability, whereas a high-charge month-to-month customer with 4 tickets, 2 logins, and no autopay sits at 84.1%.
+
+**Common mistakes:**
+
+- Reporting an odds ratio of `13.15` as *"13.15 times higher probability of churn"*—at high baseline risks, probabilities saturate at 1 while odds grow without bound.
+- Forgetting to include `family=sm.families.Binomial()` (the default family in `smf.glm` is Gaussian!).
+
+### Example 2 — Diagnose overdispersion and compare Poisson vs. Negative Binomial on daily orders
+
+**Goal:** Model daily unique orders in `data/sales.csv`, diagnose overdispersion via Pearson $\chi^2 / \text{df}$, and compare Poisson, Poisson with `HC3` sandwich SEs, and Negative Binomial GLMs.
+
+#### Step 1 — Check raw variance-to-mean ratio and fit a Poisson GLM
+
+```python
+mean_ord = daily["orders"].mean()
+var_ord = daily["orders"].var()
+disp_pois = m_pois.pearson_chi2 / m_pois.df_resid
+print(
+    f"Raw mean: {mean_ord:.2f} | Raw var: {var_ord:.2f}"
+    f" | Var/Mean: {var_ord / mean_ord:.2f}"
+)
+print(f"Poisson Pearson dispersion: {disp_pois:.3f}")
+print(f"Poisson AIC: {m_pois.aic:.2f} | BIC: {m_pois.bic_llf:.2f}")
+```
+
+```text title="Output"
+Raw mean: 20.35 | Raw var: 104.04 | Var/Mean: 5.11
+Poisson Pearson dispersion: 1.922
+Poisson AIC: 4853.50 | BIC: 4876.47
+```
+
+Even after adjusting for annual trend (`day_idx`), weekends, Q4 seasonality, and average daily discount, the Poisson dispersion sits at `1.922`—nearly twice the theoretical value of `1.0`.
+
+#### Step 2 — Compare Negative Binomial and HC3 robust standard errors
+
+```python
+m_pois_hc3 = smf.glm(f_orders, data=daily, family=sm.families.Poisson()).fit(
+    cov_type="HC3"
+)
+disp_nb = m_nb.pearson_chi2 / m_nb.df_resid
+print(f"NB alpha: {alpha_hat:.4f} | NB dispersion: {disp_nb:.3f}")
+print(f"NB AIC:   {m_nb.aic:.2f} | NB BIC:        {m_nb.bic_llf:.2f}")
+
+cmp = pd.DataFrame(
+    {
+        "pois_IRR": np.exp(m_pois.params),
+        "nb_IRR": np.exp(m_nb.params),
+        "pois_SE": m_pois.bse,
+        "hc3_SE": m_pois_hc3.bse,
+        "nb_SE": m_nb.bse,
+    }
+)
+print(cmp.round(4))
+```
+
+```text title="Output"
+NB alpha: 0.0405 | NB dispersion: 1.010
+NB AIC:   4639.45 | NB BIC:        4662.43
+            pois_IRR  nb_IRR  pois_SE  hc3_SE  nb_SE
+Intercept     10.856  11.245    0.024   0.049  0.032
+day_idx        1.270   1.266    0.015   0.022  0.021
+is_weekend     1.298   1.303    0.017   0.025  0.024
+is_q4          1.489   1.493    0.021   0.028  0.030
+disc_pct       1.068   1.057    0.005   0.014  0.007
+```
+
+Notice two crucial patterns:
+1. Moving from Poisson to Negative Binomial drops dispersion from `1.922` to `1.010` and slashes both AIC and BIC by **214 points**.
+2. Plain Poisson standard errors are 25%–66% smaller than the honest `nb_SE` and `hc3_SE` values. Meanwhile, the incidence rate ratios are intuitive: weekends bring **+30.3%** more orders (`IRR = 1.303`), Q4 brings **+49.3%** (`IRR = 1.493`), each percentage point of average daily discount adds **+5.7%** (`IRR = 1.057`), and annual growth runs around **+26.6%** per year (`IRR = 1.266`).
+
+**Common mistakes:**
+
+- Checking only raw `var / mean` without refitting covariates—raw overdispersion can disappear once strong predictors like weekend/Q4 are added, so always judge overdispersion on the *conditional* Pearson dispersion $\hat{\phi} = \chi^2_P / \text{df}$.
+- Leaving `NegativeBinomial()` at its default `alpha=1.0` instead of estimating $\alpha$ via `smf.negativebinomial(...)` first.
+
+### Example 3 — Support ticket counts and store-level exposure offsets
+
+**Goal:** Compare Poisson vs. Negative Binomial on `support_tickets` (`data/customers.csv`) where overdispersion is mild, then apply a log-exposure offset to compare store order rates fairly across uneven operating windows (`data/stores.csv` + `data/sales.csv`).
+
+#### Step 1 — Judge mild overdispersion on `support_tickets` using AIC vs. BIC
+
+```python
+f_tix = "support_tickets ~ C(contract) + C(plan) + monthly_charges + logins_last_30d"
+tix_pois = smf.glm(f_tix, data=customers, family=sm.families.Poisson()).fit()
+tix_nb_mle = smf.negativebinomial(f_tix, data=customers).fit(disp=False)
+alpha_tix = float(tix_nb_mle.params["alpha"])
+tix_nb = smf.glm(
+    f_tix, data=customers, family=sm.families.NegativeBinomial(alpha=alpha_tix)
+).fit()
+
+print(
+    f"Poisson  | disp={tix_pois.pearson_chi2 / tix_pois.df_resid:.3f}"
+    f" | AIC={tix_pois.aic:.2f} | BIC={tix_pois.bic_llf:.2f}"
+)
+print(
+    f"NegBinom | alpha={alpha_tix:.4f}"
+    f" | AIC={tix_nb_mle.aic:.2f} | BIC={tix_nb_mle.bic:.2f}"
+)
+print("Poisson IRRs:")
+print(np.exp(tix_pois.params).round(3))
+```
+
+```text title="Output"
+Poisson  | disp=1.054 | AIC=14313.55 | BIC=14359.17
+NegBinom | alpha=0.0406 | AIC=14309.26 | BIC=14361.40
+Poisson IRRs:
+Intercept                  1.923
+C(contract)[T.one-year]    0.867
+C(contract)[T.two-year]    0.874
+C(plan)[T.premium]         0.869
+C(plan)[T.standard]        0.751
+monthly_charges            0.996
+logins_last_30d            0.999
+dtype: float64
+```
+
+What a subtle, realistic result: Pearson dispersion is only `1.054`! Adding the extra $\alpha$ parameter improves AIC by `4.29`, while BIC—which penalizes the extra parameter by $\log(5000) = 8.52$—slightly prefers the simpler Poisson model. When dispersion sits near `1.05`, Poisson with `cov_type="HC3"` and Negative Binomial agree closely.
+
+#### Step 2 — Adjust store order totals for days open with an exposure offset
+
+Store `S12` (Denver) opened on `2023-06-15`, giving it `566` operating days inside 2023–2024 instead of `731`. Using `offset=np.log(days_open)` models **orders per open day** rather than raw two-year totals.
+
+```python
+st = stores.copy()
+opened_dt = pd.to_datetime(st["opened"])
+st["days_open"] = (
+    pd.Timestamp("2024-12-31") - opened_dt.clip(lower=pd.Timestamp("2023-01-01"))
+).dt.days + 1
+st_ord = sales.groupby("store_id")["order_id"].nunique().rename("orders").reset_index()
+st = st.merge(st_ord, on="store_id")
+st["size_k"] = st["size_sqm"] / 1000.0
+
+m_store = smf.glm(
+    "orders ~ size_k + C(region)",
+    data=st,
+    family=sm.families.Poisson(),
+    offset=np.log(st["days_open"]),
+).fit(cov_type="HC3")
+
+cols_st = ["store_id", "city", "days_open", "orders"]
+print(st.loc[st["store_id"].isin(["S03", "S12"]), cols_st])
+print(f"Size IRR (+1,000 sqm): {np.exp(m_store.params['size_k']):.3f}")
+new_store = pd.DataFrame({"size_k": [2.0], "region": ["East"]})
+pred_daily = float(m_store.predict(new_store, offset=np.array([0.0])).iloc[0])
+print(f"Predicted daily orders (2,000 sqm, East): {pred_daily:.2f}")
+```
+
+```text title="Output"
+   store_id     city  days_open  orders
+2       S03  Detroit        731     865
+11      S12   Denver        566     646
+Size IRR (+1,000 sqm): 1.540
+Predicted daily orders (2,000 sqm, East): 1.46
+```
+
+Passing `offset=np.array([0.0])` (since $\log(1) = 0$) at prediction time returns the predicted **per-day** order rate (`1.46` orders/day for a 2,000 m² East store), and each extra 1,000 m² of floor space multiplies daily order volume by `1.540` (+54%).
+
+**Common mistakes:**
+
+- Passing raw `days_open` instead of `np.log(days_open)` into `offset=`—the offset lives on the *linear predictor* (log) scale!
+- Forgetting to pass `offset=np.log(future_days)` when calling `.predict()` on new data (without it, `statsmodels` defaults the offset to `0`, predicting per-unit rates).
+
+### Example 4 — Price homes with a Gamma log-link GLM vs. OLS and log-OLS
+
+**Goal:** Compare OLS, naive log-OLS, Duan-smeared log-OLS, and a Gamma log-link GLM on `data/houses.csv`, verifying Jensen's inequality bias and interpreting multiplicative price effects.
+
+#### Step 1 — Fit all three models and compare dollar-scale accuracy and mean calibration
+
+```python
+log_ols = smf.ols(
+    "np.log(price) ~ C(neighborhood) + log_sqft + condition + has_pool + school_rating",
+    data=h_clean,
+).fit()
+smear = float(np.exp(log_ols.resid).mean())
+
+preds = {
+    "OLS (identity)": ols_house.fittedvalues,
+    "log-OLS (naive exp)": np.exp(log_ols.fittedvalues),
+    "log-OLS (Duan smear)": np.exp(log_ols.fittedvalues) * smear,
+    "Gamma GLM (log link)": gamma_house.fittedvalues,
+}
+actual_mean = h_clean["price"].mean()
+rows = []
+for name, p in preds.items():
+    mae = float(np.abs(h_clean["price"] - p).mean())
+    rows.append((name, mae, float(p.mean()), float(p.mean() - actual_mean)))
+summary_h = pd.DataFrame(rows, columns=["model", "mae_usd", "mean_pred", "mean_bias"])
+print(summary_h.round(1))
+print(f"Duan smearing factor: {smear:.4f} | Gamma scale (phi): {gamma_house.scale:.4f}")
+```
+
+```text title="Output"
+                  model  mae_usd  mean_pred  mean_bias
+0        OLS (identity)  97205.3   475699.6        0.0
+1   log-OLS (naive exp)  73885.0   461140.6   -14559.0
+2  log-OLS (Duan smear)  74136.9   469641.5    -6058.1
+3  Gamma GLM (log link)  74086.7   470542.4    -5157.2
+Duan smearing factor: 1.0184 | Gamma scale (phi): 0.0404
+```
+
+Naive `exp(log-OLS)` underpredicts the average house price by **USD 14,559** because of Jensen's inequality! The Gamma log-link GLM eliminates OLS's negative predictions, slashes MAE by USD 23,119 compared to linear OLS, and beats even Duan-smeared log-OLS on mean calibration.
+
+#### Step 2 — Interpret multiplicative Gamma GLM coefficients
+
+```python
+key_terms = ["log_sqft", "condition", "has_pool", "school_rating"]
+mult = pd.DataFrame(
+    {
+        "beta": gamma_house.params[key_terms],
+        "multiplier": np.exp(gamma_house.params[key_terms]),
+        "pct_change": (np.exp(gamma_house.params[key_terms]) - 1.0) * 100.0,
+    }
+)
+print(mult.round(3))
+```
+
+```text title="Output"
+                beta  multiplier  pct_change
+log_sqft       0.753       2.124     112.436
+condition      0.128       1.136      13.642
+has_pool       0.108       1.114      11.447
+school_rating  0.040       1.041       4.117
+```
+
+Holding neighborhood and other attributes constant, a swimming pool multiplies expected home price by `1.114` (**+11.4%**), each one-point bump in condition adds **+13.6%**, and `log_sqft` acts directly as an **elasticity**: a 10% larger house sells for roughly $1.10^{0.753} - 1 \approx +7.4\%$ more.
+
+**Common mistakes:**
+
+- Using `sm.families.Gamma()` without specifying `link=sm.families.links.Log()`—the canonical link for Gamma is the *inverse* link ($1/\mu$), which can produce negative predictions and hard-to-interpret reciprocal slopes.
+- Interpreting the `log_sqft` multiplier (`2.124`) as a "+112% per square foot" jump—it corresponds to a 1-unit increase in $\log(\text{sqft})$, i.e., multiplying square footage by $e \approx 2.718$.
+
+### Example 5 — Test buyer order value in an A/B test with a robust Gamma GLM
+
+**Goal:** Estimate whether the checkout-page treatment in `data/ab_test.csv` changed average order value among buyers (`converted == 1`), controlling for device and time on page with `cov_type="HC3"`.
+
+#### Step 1 — Subset to buyers and inspect right-skewed revenue
+
+```python
+buyers = ab_test[ab_test["converted"] == 1].copy()
+print(
+    f"Buyers: {len(buyers)} | Mean: USD {buyers['revenue'].mean():.2f}"
+    f" | Median: USD {buyers['revenue'].median():.2f}"
+    f" | Skew: {buyers['revenue'].skew():.2f}"
+)
+```
+
+```text title="Output"
+Buyers: 1089 | Mean: USD 42.36 | Median: USD 35.03 | Skew: 2.21
+```
+
+Buyer revenue has skewness `2.21` (mean USD 42.36 vs. median USD 35.03)—classic right-skewed positive money suited to a Gamma log-link GLM.
+
+#### Step 2 — Fit the Gamma log-link GLM with HC3 robust standard errors
+
+```python
+ab_gam = smf.glm(
+    "revenue ~ C(group) + C(device) + time_on_page_s",
+    data=buyers,
+    family=sm.families.Gamma(link=sm.families.links.Log()),
+).fit(cov_type="HC3")
+
+ab_res = pd.DataFrame(
+    {
+        "multiplier": np.exp(ab_gam.params),
+        "pct_diff": (np.exp(ab_gam.params) - 1.0) * 100.0,
+        "hc3_se": ab_gam.bse,
+        "pval": ab_gam.pvalues,
+    }
+)
+print(ab_res.round(4))
+```
+
+```text title="Output"
+                       multiplier  pct_diff     hc3_se   pval
+Intercept                  41.006  4000.615  6.390e-02  0.000
+C(group)[T.treatment]       0.961    -3.887  4.260e-02  0.351
+C(device)[T.mobile]         1.097     9.694  4.540e-02  0.042
+C(device)[T.tablet]         1.102    10.169  6.720e-02  0.150
+time_on_page_s              1.000    -0.002  4.000e-04  0.967
+```
+
+The treatment effect on buyer basket size is `-3.9%` with `p = 0.351`—indistinguishable from zero. Combined with the conversion-rate lift from [module 51](/foundations-deep-dive/51-causal-inference-and-experimentation/), we conclude that the checkout redesign lifted total revenue per visitor strictly by converting more visitors, not by changing basket sizes among buyers.
+
+**Common mistakes:**
+
+- Fitting a Gamma GLM to *all* 10,000 rows including `revenue == 0` non-buyers—Gamma requires strictly positive outcomes ($Y \gt 0$). Always use a two-part (hurdle) model: Binomial GLM for `converted`, then Gamma GLM for `revenue` given `converted == 1`.
+
+### Example 6 — Kaplan–Meier, Greenwood 95% CIs, log-rank test, and Cox PH from scratch
+
+**Goal:** Verify our from-scratch Kaplan–Meier and log-rank implementations against `statsmodels`, summarize customer retention milestones by contract, and extract Cox PH hazard ratios on `data/customers.csv`.
+
+#### Step 1 — Verify from-scratch Kaplan–Meier and Greenwood SEs against `SurvfuncRight`
+
+```python
+m2m = customers[customers["contract"] == "month-to-month"]
+km_m2m = kaplan_meier(m2m["tenure_months"], m2m["churned"])
+sf_m2m = SurvfuncRight(m2m["tenure_months"].to_numpy(), m2m["churned"].to_numpy())
+
+max_s_diff = float(np.max(np.abs(km_m2m["surv"].to_numpy() - sf_m2m.surv_prob)))
+max_se_diff = float(np.max(np.abs(km_m2m["se"].to_numpy() - sf_m2m.surv_prob_se)))
+med_m2m = float(km_m2m.loc[km_m2m["surv"] <= 0.5, "time"].iloc[0])
+print(f"Max |S(t) diff| vs statsmodels:  {max_s_diff:.2e}")
+print(f"Max |SE(t) diff| vs statsmodels: {max_se_diff:.2e}")
+print(f"Month-to-month median survival:  {med_m2m:.0f} months")
+```
+
+```text title="Output"
+Max |S(t) diff| vs statsmodels:  2.22e-16
+Max |SE(t) diff| vs statsmodels: 1.39e-17
+Month-to-month median survival:  49 months
+```
+
+Our 15-line NumPy function matches `statsmodels.duration.survfunc.SurvfuncRight` to machine precision (`2.22e-16`), and reveals a **49-month** median survival for month-to-month customers—vastly higher than the naive 6-month median among churned-only customers!
+
+#### Step 2 — Implement the two-group log-rank test from scratch and compare contracts
+
+```python
+def logrank_test(
+    durations: pd.Series, events: pd.Series, group_a: pd.Series
+) -> tuple[float, float]:
+    """Two-group log-rank test returning (chi2_stat, p_value)."""
+    t_arr = np.asarray(durations, dtype=float)
+    e_arr = np.asarray(events, dtype=int)
+    mask = np.asarray(group_a, dtype=bool)
+    event_times = np.sort(np.unique(t_arr[e_arr == 1]))
+    o_a = e_a = var_a = 0.0
+    for t in event_times:
+        n_i = float(np.sum(t_arr >= t))
+        d_i = float(np.sum((t_arr == t) & (e_arr == 1)))
+        n_ai = float(np.sum((t_arr >= t) & mask))
+        d_ai = float(np.sum((t_arr == t) & (e_arr == 1) & mask))
+        o_a += d_ai
+        e_a += d_i * (n_ai / n_i)
+        if n_i > 1:
+            var_a += (n_ai * (n_i - n_ai) * d_i * (n_i - d_i)) / (n_i**2 * (n_i - 1))
+    chi2 = (o_a - e_a) ** 2 / var_a
+    return float(chi2), float(stats.chi2.sf(chi2, df=1))
+
+
+sub_c = customers[customers["contract"].isin(["month-to-month", "one-year"])]
+chi2_s, p_s = logrank_test(
+    sub_c["tenure_months"], sub_c["churned"], sub_c["contract"] == "month-to-month"
+)
+chi2_sm, _ = survdiff(
+    sub_c["tenure_months"].to_numpy(),
+    sub_c["churned"].to_numpy(),
+    sub_c["contract"].to_numpy(),
+)
+print(f"Log-rank (scratch):     chi2 = {chi2_s:.4f}, p = {p_s:.3e}")
+print(f"Log-rank (statsmodels): chi2 = {float(chi2_sm):.4f}")
+```
+
+```text title="Output"
+Log-rank (scratch):     chi2 = 359.0352, p = 4.567e-80
+Log-rank (statsmodels): chi2 = 359.0352
+```
+
+Exact 4-decimal agreement with `survdiff`, and using `stats.chi2.sf` preserves the exact tiny tail probability `4.567e-80` without underflowing to `0.0`.
+
+#### Step 3 — Print survival milestones across contracts and Cox PH hazard ratios
+
+```python
+for cname in ["month-to-month", "one-year", "two-year"]:
+    grp = customers[customers["contract"] == cname]
+    km = kaplan_meier(grp["tenure_months"], grp["churned"])
+    s12 = float(km.loc[km["time"] <= 12, "surv"].iloc[-1])
+    s36 = float(km.loc[km["time"] <= 36, "surv"].iloc[-1])
+    print(f"{cname:15s} | S(12m) = {s12:.3f} | S(36m) = {s36:.3f}")
+
+hr_df = pd.DataFrame(
+    {
+        "hazard_ratio": np.exp(cox_fit.params),
+        "ci_lo": np.exp(cox_fit.conf_int()[:, 0]),
+        "ci_hi": np.exp(cox_fit.conf_int()[:, 1]),
+    },
+    index=[
+        "month-to-month",
+        "one-year",
+        "support_tickets",
+        "logins_last_30d",
+        "monthly_charges",
+        "has_autopay",
+    ],
+)
+print(hr_df.round(3))
+```
+
+```text title="Output"
+month-to-month  | S(12m) = 0.742 | S(36m) = 0.557
+one-year        | S(12m) = 0.974 | S(36m) = 0.888
+two-year        | S(12m) = 0.995 | S(36m) = 0.972
+                 hazard_ratio   ci_lo   ci_hi
+month-to-month         19.491  13.620  27.892
+one-year                3.316   2.232   4.926
+support_tickets         1.497   1.432   1.565
+logins_last_30d         0.971   0.961   0.980
+monthly_charges         1.014   1.011   1.016
+has_autopay             0.744   0.655   0.844
+```
+
+At month 36, 97.2% of two-year subscribers and 88.8% of one-year subscribers are still retained, versus 55.7% of month-to-month subscribers. Controlling for engagement, tickets, charges, and autopay simultaneously, month-to-month customers carry **19.5 times** the instantaneous churn hazard of two-year customers, while each support ticket raises hazard by **+49.7%**.
+
+**Common mistakes:**
+
+- Counting only `durations > t` instead of `durations >= t` in the risk set $n_i$—everyone who experiences an event or is censored *at* time $t$ was still at risk immediately before $t$.
+- Interpreting a Cox hazard ratio of `2.0` as *"half the median survival time"*—hazard ratios multiply the instantaneous *rate* of failure, which only equals an inverse time ratio under an exponential (constant-hazard) survival distribution.
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Omitting `link=sm.families.links.Log()` on a Gamma GLM | Negative predictions or cryptic reciprocal slopes (canonical link is $1/\mu$) | Pass `sm.families.Gamma(link=sm.families.links.Log())` explicitly |
+| Ignoring Poisson overdispersion ($\hat{\phi} \gg 1$) | Tiny p-values and overly narrow confidence intervals on bursty counts | Check `res.pearson_chi2 / res.df_resid`; switch to Negative Binomial or `cov_type="HC3"` |
+| Leaving `NegativeBinomial()` at default `alpha=1.0` | Misspecified variance and worse AIC than necessary | Estimate $\hat{\alpha}$ via `smf.negativebinomial(...).fit()` or profile likelihood |
+| Passing raw exposure `t` into `offset=` | Exploding or nonsensical coefficients | Pass `offset=np.log(exposure)` so $\mu = t \exp(X\beta)$ |
+| Naive `exp(pred)` from log-OLS | Systematic downward bias on dollar totals (Jensen's inequality) | Use a Gamma log-link GLM or multiply log-OLS predictions by Duan's smearing factor |
+| Fitting Gamma GLM with `0` values included | `ValueError` or numerical blow-up on log(0) | Use a two-part hurdle model: Binomial GLM for $Y \gt 0$, Gamma GLM for positive rows |
+| Dropping right-censored observations | Severely underestimated customer lifetime / survival time | Keep every censored row with `event = 0` in Kaplan–Meier and Cox PH |
+| Treating a crossing survival curve as proportional hazards | Biased single hazard ratio that hides early-vs-late reversals | Inspect $\log(-\log \hat{S}(t))$ vs. $\log(t)$; stratify or add time-interaction terms if curves cross |
+
+## Where this is used beyond data science
+
+- **Actuarial pricing and insurance:** Insurers combine Poisson/Negative Binomial claim-frequency GLMs (with policy-years as an exposure offset) and Gamma claim-severity GLMs to compute pure premiums for auto, property, and health policies.
+- **Biostatistics and clinical trials:** Kaplan–Meier curves, log-rank tests, and Cox proportional hazards models are the regulatory gold standard for comparing patient survival across drug arms when trials end while many patients are still alive.
+- **Site reliability and hardware engineering:** Reliability teams model time-to-failure of SSDs, server nodes, and battery packs with right-censored survival analysis because most deployed components have not failed yet when fleet audits run.
+- **Credit risk and SaaS finance:** Lenders forecast time-to-default across loan cohorts and subscription CFOs project lifetime value (LTV) by integrating survival curves rather than relying on static single-month churn rates.
+
+## Summary
+
+- **GLMs** generalize linear regression by choosing an exponential-family variance structure and a smooth **link function** $g(\mu) = X\beta$ so predictions stay inside the outcome's legal domain.
+- Use **Binomial (logit)** for binary outcomes (odds ratios), **Poisson / Negative Binomial (log)** for counts (incidence rate ratios + `offset=np.log(exposure)`), and **Gamma (log)** for skewed positive money (direct arithmetic-mean predictions without Jensen's inequality bias).
+- Always inspect **Pearson dispersion** ($\chi^2_P / \text{df}$), **deviance**, **AIC / BIC**, and **HC3 sandwich standard errors** before trusting GLM p-values.
+- **Right-censoring** means a subject is still event-free when observation ends; dropping censored subjects throws away your longest survivors.
+- **Kaplan–Meier** estimates $S(t)$ via conditional survival steps only at observed event times, **Greenwood's formula** adds uncertainty bands, the **log-rank test** compares whole curves across groups, and **Cox PH** estimates covariate-adjusted hazard ratios via partial likelihood.
+
+## Self-check questions
+
+**Q1.** Why can a linear OLS model predict negative house prices, and how does a Gamma log-link GLM prevent that?
+
+<details>
+<summary>Answer</summary>
+
+OLS sets $\hat{y} = \mathbf{x}^\top \hat{\boldsymbol{\beta}}$, whose range is $(-\infty, +\infty)$, so extreme combinations of negative feature adjustments can cross zero. A Gamma GLM with a log link sets $\hat{\mu} = \exp(\mathbf{x}^\top \hat{\boldsymbol{\beta}})$, which is strictly positive for every real linear predictor.
+
+</details>
+
+**Q2.** In a Binomial logit GLM, a feature has $\beta = 0.693$. Does a 1-unit increase in that feature double the *probability* or double the *odds*?
+
+<details>
+<summary>Answer</summary>
+
+It doubles the **odds** ($\exp(0.693) \approx 2.0$), not the probability. Doubling the odds raises a 10% probability (odds $1/9$) to 18.2% (odds $2/9$), and raises a 50% probability (odds $1$) to 66.7% (odds $2$).
+
+</details>
+
+**Q3.** What is overdispersion in a Poisson GLM, how do you detect it, and what happens to your inference if you ignore it?
+
+<details>
+<summary>Answer</summary>
+
+Overdispersion occurs when $\operatorname{Var}(Y \mid X) \gt \mu$. Detect it via Pearson dispersion $\hat{\phi} = \chi^2_P / \text{df}_{\text{resid}}$ substantially greater than `1.0`. Ignoring it leaves point estimates roughly unbiased but makes standard errors artificially small, inflating false positives.
+
+</details>
+
+**Q4.** Why do you pass `np.log(days_open)` rather than `days_open` as an exposure offset in a Poisson GLM?
+
+<details>
+<summary>Answer</summary>
+
+Because the Poisson GLM uses a log link: modeling the rate $\log(\mu / t) = \mathbf{x}^\top \boldsymbol{\beta}$ rearranges to $\log(\mu) = \mathbf{x}^\top \boldsymbol{\beta} + \log(t)$. The offset enters additively on the log scale with slope fixed at 1.
+
+</details>
+
+**Q5.** Why does back-transforming a log-OLS model via $\exp(\widehat{\log Y})$ systematically underpredict average dollar prices?
+
+<details>
+<summary>Answer</summary>
+
+By Jensen's inequality, for the convex function $\exp(\cdot)$, $\mathbb{E}[Y \mid X] = \mathbb{E}[\exp(\log Y) \mid X] \gt \exp(\mathbb{E}[\log Y \mid X])$. Naive exponentiation estimates the conditional geometric mean (median under log-normality) rather than the arithmetic mean.
+
+</details>
+
+**Q6.** When fitting `support_tickets` on 5,000 customers, Negative Binomial lowered AIC by 4.3 points while raising BIC by 2.2 points. Why did AIC and BIC disagree?
+
+<details>
+<summary>Answer</summary>
+
+AIC penalizes each extra parameter by `2`, while BIC penalizes each extra parameter by $\log(n) = \log(5000) \approx 8.52$. Because adding $\alpha$ increased $2\ell$ by about `6.3`, it cleared AIC's bar (`> 2`) but fell short of BIC's stricter bar (`> 8.52`).
+
+</details>
+
+**Q7.** What is right-censoring, and why is averaging the tenure of churned customers a biased estimate of customer lifetime?
+
+<details>
+<summary>Answer</summary>
+
+Right-censoring happens when follow-up ends while a subject has not yet experienced the event, so we only know $T_i \gt c_i$. Averaging only churned customers excludes all active survivors—who tend to have the longest lifetimes—biasing estimated lifetime sharply downward.
+
+</details>
+
+**Q8.** In the Kaplan–Meier estimator, what happens to $\hat{S}(t)$ and to the risk set $n_i$ when a customer is right-censored at month 10?
+
+<details>
+<summary>Answer</summary>
+
+$\hat{S}(t)$ does **not** step down at a censoring time. The censored customer stays in the risk set up through month 10 and is removed from the risk set $n_i$ for all event times strictly after month 10.
+
+</details>
+
+**Q9.** Why does the Cox proportional hazards model not need to assume a parametric shape (such as Weibull or exponential) for the baseline hazard $h_0(t)$?
+
+<details>
+<summary>Answer</summary>
+
+Cox estimates $\boldsymbol{\beta}$ by maximizing the **partial likelihood**, where at each event time the ratio of the failing subject's hazard to the sum of hazards in the risk set cancels $h_0(t)$ completely from numerator and denominator.
+
+</details>
+
+**Q10.** How can you visually check the proportional-hazards assumption across contract groups?
+
+<details>
+<summary>Answer</summary>
+
+Plot $\log(-\log \hat{S}(t))$ against $\log(t)$ for each group. Under proportional hazards, the curves should differ only by a vertical shift $\beta$, appearing roughly parallel without crossing.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m52" />
+
+## Next steps
+
+- Practice GLMs, diagnostics, and survival analysis from scratch in [52. Exercises](/foundations-deep-dive/52-glms-and-survival-analysis/exercises/).
+- Build the complete *Count-Model & Customer Retention Survival Report* in [52. Mini-project](/foundations-deep-dive/52-glms-and-survival-analysis/project/).
+- Keep every family, link, dispersion formula, and survival idiom handy in [52. Cheat sheet](/foundations-deep-dive/52-glms-and-survival-analysis/cheatsheet/).
+- Put all of Part 6 together in the [Part 6 checkpoint](/foundations-deep-dive/checkpoint/).

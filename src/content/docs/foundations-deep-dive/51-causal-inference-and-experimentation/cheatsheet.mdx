@@ -1,0 +1,199 @@
+---
+title: "51. Causal inference and modern experimentation — Cheat sheet"
+description: Quick reference for potential outcomes, causal DAG adjustment rules, SRM, peeking, CUPED, multi-armed bandits, IPW, SMD balance, Difference-in-Differences, and Instrumental Variables.
+sidebar:
+  order: 4
+---
+
+Quick reference for [51. Causal inference and modern experimentation](/foundations-deep-dive/51-causal-inference-and-experimentation/). Every runnable block below executes directly on Python 3.12+ with NumPy, pandas, SciPy, and scikit-learn.
+
+## Quick lookup
+
+| I want to… | Use… | Key formula or check |
+|---|---|---|
+| Check if an A/B split is broken | SRM chi-square test (`stats.chisquare`) | Halt if $p \lt 0.001$ |
+| Avoid inflated false positives when monitoring live | Pre-registered horizon or sequential bounds | Never stop on raw $p \lt 0.05$ peeks |
+| Cut A/B variance using pre-experiment data | CUPED ($Y - \theta(X - \bar{X})$) | Variance drops by $\rho^2$; $X$ must precede $T$ |
+| Shift traffic toward winning variants mid-test | Beta–Binomial Thompson sampling or UCB1 | $O(\ln T)$ regret vs. $O(T)$ fixed A/B |
+| Decide which variables to adjust for | Causal DAG (backdoor criterion) | Adjust confounders; never mediators or colliders |
+| Adjust for observed confounders via reweighting | Hájek IPW or doubly robust AIPW | Check propensity overlap + $\lvert\text{SMD}\rvert \lt 0.10$ |
+| Cancel time-invariant unobserved confounders | Difference-in-Differences (DiD) | Verify pre-period parallel trends + placebo |
+| Handle time-varying unobserved confounding | Instrumental Variables (Wald / 2SLS) | First-stage $F \gt 10$ + domain exclusion defense |
+
+## Potential outcomes and causal DAGs
+
+| Estimand / concept | Formula or DAG | Meaning |
+|---|---|---|
+| Observed outcome | $Y_i = T_i Y_i(1) + (1 - T_i) Y_i(0)$ | Only one potential outcome is ever seen per unit |
+| ATE | $\mathbb{E}[Y(1) - Y(0)]$ | Average causal effect across the entire population |
+| ATT | $\mathbb{E}[Y(1) - Y(0) \mid T = 1]$ | Average causal effect among treated units |
+| Bias decomposition | $\mathbb{E}[Y \mid T=1] - \mathbb{E}[Y \mid T=0] = \text{ATT} + \text{Bias}$ | Bias $= \mathbb{E}[Y(0) \mid T=1] - \mathbb{E}[Y(0) \mid T=0]$ |
+| Confounder (fork) | $T \leftarrow Z \rightarrow Y$ | **Condition on $Z$** to block backdoor path |
+| Mediator (chain) | $T \rightarrow M \rightarrow Y$ | **Do not condition on $M$** for total effect |
+| Collider (inverted fork) | $T \rightarrow C \leftarrow Y$ | **Never condition on $C$** (opens spurious path) |
+
+Three identification pillars for observational ATE:
+
+1. **SUTVA:** no interference between units and one well-defined treatment version.
+2. **Ignorability:** $(Y(0), Y(1)) \perp T \mid X$ (no unmeasured confounders).
+3. **Positivity (overlap):** $0 \lt P(T = 1 \mid X) \lt 1$ everywhere.
+
+## Online experimentation: SRM and CUPED
+
+```python
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+ab = pd.read_csv("data/ab_test.csv")
+
+# 1. Sample Ratio Mismatch (SRM) gate against expected 50/50 split
+counts = ab["group"].value_counts().sort_index()
+chi2, p_srm = stats.chisquare(
+    [counts["control"], counts["treatment"]], f_exp=[5000, 5000]
+)
+print(f"SRM: chi2={chi2:.4f}, p={p_srm:.4f} (pass={p_srm >= 0.001})")
+
+# 2. CUPED on strictly pre-experiment covariate X (never post-treatment!)
+sales = pd.read_csv("data/sales.csv", parse_dates=["order_date"])
+orders = (
+    sales.assign(year=sales["order_date"].dt.year)
+    .groupby(["customer_id", "year"])["order_id"]
+    .nunique()
+    .unstack(fill_value=0)
+)
+active = orders[orders[2023] > 0]
+rng = np.random.default_rng(42)
+t = rng.binomial(1, 0.5, size=len(active)).astype(bool)
+x_pre = active[2023].to_numpy(dtype=float)
+y = active[2024].to_numpy(dtype=float) + np.where(t, 0.25, 0.0)
+
+theta = np.cov(y, x_pre, ddof=1)[0, 1] / np.var(x_pre, ddof=1)  # Pooled slope
+y_cuped = y - theta * (x_pre - x_pre.mean())
+se_raw = np.sqrt(y[t].var(ddof=1) / t.sum() + y[~t].var(ddof=1) / (~t).sum())
+se_cup = np.sqrt(
+    y_cuped[t].var(ddof=1) / t.sum() + y_cuped[~t].var(ddof=1) / (~t).sum()
+)
+ate_cup = y_cuped[t].mean() - y_cuped[~t].mean()
+print(f"CUPED ATE={ate_cup:+.3f} | var drop={1 - (se_cup / se_raw) ** 2:.1%}")
+```
+
+```text title="Output"
+SRM: chi2=0.0016, p=0.9681 (pass=True)
+CUPED ATE=+0.252 | var drop=39.4%
+```
+
+## Multi-armed bandits: UCB1 and Thompson sampling
+
+| Algorithm | Action selection rule | Best for |
+|---|---|---|
+| $\epsilon$-greedy | Explore randomly with prob $\epsilon$; exploit argmax otherwise | Fast baseline; needs decaying $\epsilon$ |
+| UCB1 | $\arg\max_a \left(\hat{\mu}_a + \sqrt{\frac{2\ln t}{N_a}}\right)$ | Deterministic bounded $[0, 1]$ rewards |
+| Thompson sampling | Sample $\tilde{\theta}_a \sim \text{Beta}(\alpha_a, \beta_a)$; pick argmax | Binary conversion, batch updates, minimal tuning |
+
+```python
+# Minimal Beta-Binomial Thompson sampling update loop (3 arms)
+rng = np.random.default_rng(42)
+rates = [0.09, 0.11, 0.14]
+alpha = np.ones(len(rates))  # Prior successes
+beta = np.ones(len(rates))   # Prior failures
+
+for _ in range(1_000):
+    arm = int(np.argmax(rng.beta(alpha, beta)))  # Sample posterior & act greedily
+    reward = int(rng.random() < rates[arm])
+    alpha[arm] += reward
+    beta[arm] += 1 - reward
+
+pulls = (alpha + beta - 2).astype(int)
+print("Pulls per arm:", pulls.tolist(), "| Best-arm share:", f"{pulls[2] / 1000:.1%}")
+```
+
+```text title="Output"
+Pulls per arm: [197, 358, 445] | Best-arm share: 44.5%
+```
+
+## Observational inference: propensity scores, IPW, AIPW, and SMD
+
+```python
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+cust = pd.read_csv("data/customers.csv")
+cols = ["age", "tenure_months", "monthly_charges", "payment_method", "contract", "plan"]
+X = pd.get_dummies(cust[cols], drop_first=True, dtype=float)
+t = cust["has_autopay"].to_numpy()
+y = cust["churned"].to_numpy()
+
+# 1. Propensity score e(X) = P(T=1 | X)
+ps_model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+e = ps_model.fit(X, t).predict_proba(X)[:, 1]
+
+# 2. Hajek IPW ATE
+w1, w0 = t / e, (1 - t) / (1 - e)
+ate_ipw = (w1 * y).sum() / w1.sum() - (w0 * y).sum() / w0.sum()
+
+# 3. Doubly robust AIPW ATE
+out_model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+out_model.fit(X.assign(has_autopay=t), y)
+mu1 = out_model.predict_proba(X.assign(has_autopay=1))[:, 1]
+mu0 = out_model.predict_proba(X.assign(has_autopay=0))[:, 1]
+ate_aipw = np.mean((mu1 - mu0) + t * (y - mu1) / e - (1 - t) * (y - mu0) / (1 - e))
+
+# 4. Weighted Standardized Mean Difference (target |SMD| < 0.10)
+w = np.where(t == 1, 1.0 / e, 1.0 / (1.0 - e))
+x_ec = X["payment_method_electronic_check"].to_numpy()
+m1 = np.average(x_ec[t == 1], weights=w[t == 1])
+m0 = np.average(x_ec[t == 0], weights=w[t == 0])
+v1 = np.average((x_ec[t == 1] - m1) ** 2, weights=w[t == 1])
+v0 = np.average((x_ec[t == 0] - m0) ** 2, weights=w[t == 0])
+smd_ec = (m1 - m0) / np.sqrt(0.5 * (v1 + v0))
+
+print(
+    f"IPW={ate_ipw * 100:+.2f} pp | AIPW={ate_aipw * 100:+.2f} pp | "
+    f"e-check |SMD|={abs(smd_ec):.4f}"
+)
+```
+
+```text title="Output"
+IPW=-2.79 pp | AIPW=-2.49 pp | e-check |SMD|=0.0000
+```
+
+## Quasi-experiments: Difference-in-Differences and Instrumental Variables
+
+| Method | Estimator | Core assumption | Required diagnostic |
+|---|---|---|---|
+| **DiD** | $(\bar{Y}_{1,\text{post}} - \bar{Y}_{1,\text{pre}}) - (\bar{Y}_{0,\text{post}} - \bar{Y}_{0,\text{pre}})$ | Parallel trends absent treatment | Pre-period trend plot + pre-period placebo DiD |
+| **IV (Wald / 2SLS)** | $\frac{\mathbb{E}[Y \mid Z=1] - \mathbb{E}[Y \mid Z=0]}{\mathbb{E}[T \mid Z=1] - \mathbb{E}[T \mid Z=0]}$ | Relevance, independence, exclusion restriction | First-stage $F \gt 10$ + domain check for $Z \to Y$ leaks |
+
+```python
+# DiD on April 2024 campaign (ISO week 15) vs 2023 control year (web_traffic.csv)
+web = pd.read_csv("data/web_traffic.csv", parse_dates=["date"])
+web["visits"] = web["visits"].interpolate()
+sub = web[
+    web["date"].dt.year.isin([2023, 2024])
+    & web["date"].dt.isocalendar().week.astype(int).between(11, 15)
+].copy()
+sub["treated"] = (sub["date"].dt.year == 2024).astype(float)
+sub["post"] = (sub["date"].dt.isocalendar().week.astype(int) == 15).astype(float)
+X_did = np.column_stack(
+    [np.ones(len(sub)), sub["treated"], sub["post"], sub["treated"] * sub["post"]]
+)
+did_est = np.linalg.lstsq(X_did, sub["visits"].to_numpy(), rcond=None)[0][3]
+print(f"DiD campaign lift (visits/day): {did_est:+,.1f}")
+```
+
+```text title="Output"
+DiD campaign lift (visits/day): +5,313.9
+```
+
+## Gotchas
+
+- **Peeking destroys Type I error:** checking a fixed-horizon $p$-value 20 times inflates a 5% false-positive rate above 25%. Pre-commit to a sample size or use sequential boundaries.
+- **SRM is a hard stop:** never interpret metrics from an experiment whose split fails `stats.chisquare` at $p \lt 0.001$.
+- **Post-treatment CUPED is mediator bias:** only pre-experiment covariates $X$ belong in CUPED; adjusting for in-experiment clicks or `time_on_page_s` wipes out real effects.
+- **Extreme propensities explode IPW variance:** if $\hat{e}(X)$ drops below `0.02` or above `0.98`, check positivity and trim or use overlap weights.
+- **Bootstrap the whole pipeline:** when computing confidence intervals for IPW or AIPW, refit the propensity and outcome models inside every bootstrap resample.
+- **DiD requires parallel trends, not equal levels:** groups can start at different heights, but their pre-period slopes must track together.
+- **Weak or leaky instruments bias IV badly:** verify first-stage $F \gt 10$ and ask whether the instrument can affect $Y$ directly without passing through $T$.
+- **Bandit means are biased for inference:** adaptive traffic allocation introduces downward bias on discarded arms; use fixed A/B tests when unbiased ATE inference is the priority.

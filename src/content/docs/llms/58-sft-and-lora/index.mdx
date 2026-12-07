@@ -1,0 +1,1713 @@
+---
+title: "58. Supervised fine-tuning and LoRA"
+description: Turn a pre-trained base language model into an instruction-following assistant with chat templates, -100 prompt loss masking, block-diagonal sequence packing, Low-Rank Adaptation (LoRA) from scratch, exact adapter merging, DoRA, and QLoRA.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+In [module 57](/llms/57-pretraining-and-decoding/) you pre-trained a decoder-only Transformer (`MiniGPT`) on raw product reviews and decoded fluent continuations with a KV-cache. Yet hand that base model a direct request—*"Classify the sentiment of this review: Battery died in two days."*—and it behaves like a **brilliant library parrot**: instead of answering `"negative"`, it happily keeps writing more review prose or invents a second question! How do you teach a next-token predictor to obey instructions without erasing its pre-trained fluency, how do you pack short chats together without leaking context across unrelated conversations, and how can you adapt billions of weights by training only a tiny low-rank sliver that merges back in with zero inference overhead? This module builds **supervised fine-tuning (SFT)** and **Low-Rank Adaptation (LoRA)** from scratch—before preference alignment and DPO in [module 59](/llms/59-alignment-and-dpo/) and 4-bit quantization mechanics in [module 60](/llms/60-quantization-and-inference/).
+
+## What you will learn
+
+- Structure instruction data with **chat templates** and atomic **role markers** (`<|user|>`, `<|assistant|>`, `<|eos|>`) so a base model learns when to answer and when to stop.
+- Implement **prompt loss masking** (`ignore_index=-100`) for single-turn and multi-turn chats and quantify why unmasked SFT wastes gradient budget memorizing prompts.
+- Build **sequence packing** with a 2D **block-diagonal attention mask** in PyTorch so packed examples never suffer a **cross-document attention leak**.
+- Diagnose **catastrophic forgetting** during full fine-tuning and compare it against **parameter-efficient fine-tuning (PEFT)**.
+- Implement **`LoRALinear`** from scratch ($W_0 x + \frac{\alpha}{r} B(Ax)$) with Kaiming-initialized $A$ and a **zero-initialized B matrix**, sweep rank $r$ and **target modules** (`Q/V` vs. `Q/K/V/O` vs. `Q/K/V/O + MLP`), and verify exact **adapter merging** (`torch.allclose(..., atol=1e-5)`) and **multi-adapter hot-swapping**.
+- Implement **DoRA** weight decomposition from scratch, understand **QLoRA** memory savings, and map every from-scratch component directly to Hugging Face `peft`.
+
+## Prerequisites
+
+- Next-token prediction, cross-entropy, perplexity, and pre-training loops: [57. Pre-training, KV-cache and decoding](/llms/57-pretraining-and-decoding/).
+- Decoder-only Transformer blocks (`RMSNorm`, MLP, weight tying): [56. The Transformer and GPT architecture](/llms/56-transformer-and-gpt-architecture/).
+- Causal self-attention and attention masks: [55. Attention mechanisms from scratch](/llms/55-attention-mechanisms/).
+- Matrix rank, low-rank factorization, and subspaces: [46. Linear algebra in depth](/foundations-deep-dive/46-linear-algebra-in-depth/).
+- AdamW, backpropagation, and cosine schedules: [48. Optimization and automatic differentiation](/foundations-deep-dive/48-optimization-and-autograd/).
+- Course datasets `data/reviews.csv` and `data/products.csv` in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one deterministic setup block for the entire lesson. It pins PyTorch to a single CPU thread, builds a compact word-level vocabulary with explicit role markers from `data/reviews.csv` and `data/products.csv`, defines a clean `TinyGPT` that accepts custom 2D attention masks, and pre-trains a frozen base checkpoint (`base_model`) on raw review documents.
+
+```python
+import copy
+import math
+import re
+from collections import Counter
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.set_printoptions(precision=4, suppress=True)
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 4)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv", keep_default_na=False)
+
+SPECIAL_TOKENS = ["<|pad|>", "<|unk|>", "<|user|>", "<|assistant|>", "<|eos|>"]
+
+
+def tokenize_words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+counts: Counter[str] = Counter()
+for txt in reviews["text"]:
+    counts.update(tokenize_words(txt))
+for title in reviews["title"]:
+    counts.update(tokenize_words(title))
+for name in products["product"]:
+    counts.update(tokenize_words(name))
+for cat in products["category"]:
+    counts.update(tokenize_words(cat))
+for word in [
+    "classify",
+    "sentiment",
+    "review",
+    "positive",
+    "negative",
+    "neutral",
+    "product",
+    "category",
+    "summarize",
+    "electronics",
+    "home",
+    "clothing",
+    "sports",
+    "books",
+    "beauty",
+]:
+    counts[word] += 1000
+
+vocab = SPECIAL_TOKENS + [w for w, _ in counts.most_common(220)]
+stoi = {tok: i for i, tok in enumerate(vocab)}
+itos = {i: tok for i, tok in enumerate(vocab)}
+PAD_ID = stoi["<|pad|>"]
+UNK_ID = stoi["<|unk|>"]
+USER_ID = stoi["<|user|>"]
+ASST_ID = stoi["<|assistant|>"]
+EOS_ID = stoi["<|eos|>"]
+V = len(vocab)
+
+
+def encode_words(text: str) -> list[int]:
+    return [stoi.get(w, UNK_ID) for w in tokenize_words(text)]
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * rms * self.weight
+
+
+class CausalSelfAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.k_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        self.o_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        bsz, seq_len, d_model = x.shape
+        q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim)
+        k = self.k_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim)
+        v = self.v_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if attn_mask is None:
+            causal = torch.tril(
+                torch.ones(seq_len, seq_len, dtype=torch.bool, device=x.device)
+            )
+            scores = scores.masked_fill(~causal, float("-inf"))
+        else:
+            scores = scores.masked_fill(~attn_mask, float("-inf"))
+        weights = F.softmax(scores, dim=-1)
+        out = (weights @ v).transpose(1, 2).contiguous().view(bsz, seq_len, d_model)
+        return self.o_proj(out)
+
+
+class MLP(nn.Module):
+    def __init__(self, d_model: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.up_proj = nn.Linear(d_model, hidden_dim, bias=False)
+        self.down_proj = nn.Linear(hidden_dim, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.up_proj(x)))
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(d_model)
+        self.attn = CausalSelfAttention(d_model, n_heads)
+        self.norm2 = RMSNorm(d_model)
+        self.mlp = MLP(d_model, hidden_dim)
+
+    def forward(
+        self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), attn_mask=attn_mask)
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class TinyGPT(nn.Module):
+    def __init__(
+        self,
+        vocab_size: int,
+        d_model: int = 48,
+        n_layers: int = 2,
+        n_heads: int = 4,
+        hidden_dim: int = 96,
+        max_len: int = 96,
+    ) -> None:
+        super().__init__()
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(max_len, d_model)
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(d_model, n_heads, hidden_dim) for _ in range(n_layers)]
+        )
+        self.norm_f = RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.lm_head.weight = self.tok_emb.weight
+        for m in self.modules():
+            if isinstance(m, (nn.Linear, nn.Embedding)):
+                nn.init.normal_(m.weight, mean=0.0, std=0.02)
+
+    def forward(
+        self,
+        idx: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        pos_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        _, seq_len = idx.shape
+        if pos_ids is None:
+            pos_ids = torch.arange(seq_len, device=idx.device).unsqueeze(0)
+        x = self.tok_emb(idx) + self.pos_emb(pos_ids)
+        for blk in self.blocks:
+            x = blk(x, attn_mask=attn_mask)
+        return self.lm_head(self.norm_f(x))
+
+
+# Pre-train base_model on raw review documents (no chat format yet!)
+pt_docs: list[str] = []
+for i, (_, row) in enumerate(reviews.iloc[:1500].iterrows()):
+    if i % 5 == 0:
+        pt_docs.append(
+            f"{row['product']} {row['category']} {row['sentiment']} "
+            f"review {row['text']}"
+        )
+    else:
+        pt_docs.append(
+            f"{row['product']} {row['category']} {row['title']} {row['text']}"
+        )
+
+pt_tokens: list[int] = []
+for doc in pt_docs:
+    pt_tokens.extend(encode_words(doc) + [EOS_ID])
+pt_stream = torch.tensor(pt_tokens, dtype=torch.long)
+pt_split = int(0.85 * len(pt_stream))
+pt_train, pt_val = pt_stream[:pt_split], pt_stream[pt_split:]
+
+
+def eval_lm_ppl(model: nn.Module, stream: torch.Tensor, seq_len: int = 32) -> float:
+    model.eval()
+    n_chunks = min(35, (len(stream) - 1) // seq_len)
+    losses = []
+    with torch.no_grad():
+        for i in range(n_chunks):
+            chunk = stream[i * seq_len : i * seq_len + seq_len + 1]
+            logits = model(chunk[:-1].unsqueeze(0))
+            losses.append(
+                F.cross_entropy(logits.reshape(-1, V), chunk[1:].reshape(-1)).item()
+            )
+    model.train()
+    return math.exp(float(np.mean(losses)))
+
+
+torch.manual_seed(42)
+base_model = TinyGPT(V, d_model=48, n_layers=2, n_heads=4, hidden_dim=96)
+pt_opt = torch.optim.AdamW(base_model.parameters(), lr=8e-3, weight_decay=0.01)
+for _ in range(140):
+    starts = torch.randint(0, len(pt_train) - 33, (24,))
+    batch = torch.stack([pt_train[s : s + 33] for s in starts])
+    logits = base_model(batch[:, :-1])
+    loss = F.cross_entropy(logits.reshape(-1, V), batch[:, 1:].reshape(-1))
+    pt_opt.zero_grad()
+    loss.backward()
+    nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
+    pt_opt.step()
+
+# Mean-init newly added role tokens (<|user|>, <|assistant|>)
+with torch.no_grad():
+    mean_emb = base_model.tok_emb.weight[5:].mean(dim=0)
+    base_model.tok_emb.weight[USER_ID].copy_(
+        mean_emb + 0.05 * torch.randn_like(mean_emb)
+    )
+    base_model.tok_emb.weight[ASST_ID].copy_(
+        mean_emb + 0.05 * torch.randn_like(mean_emb)
+    )
+
+base_ppl = eval_lm_ppl(base_model, pt_val)
+n_base_params = sum(p.numel() for p in base_model.parameters())
+print(f"vocab={V}, base_params={n_base_params:,}, base_val_ppl={base_ppl:.2f}")
+```
+
+```text title="Output"
+vocab=225, base_params=52,512, base_val_ppl=6.28
+```
+
+### Base models vs. assistants, chat templates and role markers
+
+Before writing a single line of fine-tuning code, pause and ask: *if a pre-trained base model already predicts review text with perplexity 6.28, why doesn't it automatically obey an instruction like `"Classify the sentiment of this review: Battery died in two days."`?*
+
+Because pre-training taught it to be a **brilliant library parrot**. On the internet (and in `data/reviews.csv`), text after `"Battery died in two days."` is usually another sentence of the review—`"Customer service never replied."`—or a follow-up question on a worksheet, not a terse label followed by silence. The base model has the *knowledge* of what words are positive or negative, yet it has never been taught the *interaction protocol* of a helpful assistant.
+
+**Supervised fine-tuning (SFT)** bridges that gap using the exact same next-token cross-entropy machinery from [module 57](/llms/57-pretraining-and-decoding/), applied to curated `(prompt, response)` demonstrations. To prevent the model from confusing who is speaking—or from rambling forever after answering—we serialize every conversation with a **chat template** built from atomic **role markers**:
+
+| Role marker | Purpose | Appears in loss? |
+|---|---|---|
+| `<\|user\|>` | Marks the start of the user's instruction or follow-up turn | Masked (`-100`) |
+| `<\|assistant\|>` | Prompts the model to begin generating its reply | Masked (`-100`) |
+| `<\|eos\|>` | Signals the end of the assistant's turn so decoding stops cleanly | **Supervised** (critical!) |
+
+```mermaid
+flowchart LR
+    PT["Pre-trained Base Model<br/>(Library Parrot:<br/>completes raw docs)"] --> CT["Apply Chat Template<br/>&lt;|user|&gt; prompt &lt;|assistant|&gt; reply &lt;|eos|&gt;"]
+    CT --> LM["Build Shifted Labels y<br/>Prompt tokens -&gt; -100 (masked)<br/>Reply + &lt;|eos|&gt; -&gt; token IDs (graded)"]
+    LM --> SFT["SFT Assistant Model<br/>(Obeys instructions &amp;<br/>stops at &lt;|eos|&gt;)"]
+```
+
+Why must `<|user|>`, `<|assistant|>`, and `<|eos|>` be *special atomic tokens* rather than ordinary words like `"User:"`? Because if a customer review itself contains the phrase `"Assistant manager was rude"`, ordinary text tokens blur the boundary between untrusted user text and control structure (a classic prompt-injection hazard). Atomic special token IDs sit cleanly outside normal text tokenization—and notice how our setup block initialized the newly added `<|user|>` and `<|assistant|>` rows to the mean of existing embeddings plus tiny noise (the same stability trick Hugging Face's `resize_token_embeddings` uses so random vectors do not destabilize early attention).
+
+<Aside type="tip" title="Pause and predict">
+Suppose you prepare 50,000 perfect SFT examples, format them with `<|user|>` and `<|assistant|>`, and correctly mask the prompts—but you accidentally omit `<|eos|>` at the end of every assistant answer. What will your fine-tuned assistant do at inference time after outputting `"positive"`?
+</Aside>
+
+Without `<|eos|>` in the supervised target, the model never receives gradient telling it when a turn is complete. At generation time it will output `"positive"` and then keep hallucinating fake `<|user|>` turns, extra review text, or repetitive filler until it slams into `max_new_tokens`.
+
+### Prompt loss masking (`ignore_index=-100`) and multi-turn labels
+
+Now ask a sharper optimization question: *in a 28-token SFT example where 26 tokens are the user's review prompt and only 2 tokens are the assistant's reply (`positive <|eos|>`), what happens if you compute next-token cross-entropy over all 27 shifted positions?*
+
+Over **92% of the loss** (25 of 27 positions) is spent training the model to memorize how users phrase questions and typos in `data/reviews.csv`, while less than **8%** teaches the model how to answer! Even worse, minimizing prompt loss encourages the model to overfit your specific prompt distribution instead of generalizing to new instructions.
+
+Think of **prompt loss masking** like **grading an exam**: a teacher grades *only* the student's written answer—never the printed question prompt! In PyTorch, `F.cross_entropy(..., ignore_index=-100)` skips any target position equal to `-100` completely (zero loss contribution, zero gradient, and excluded from the mean denominator).
+
+Writing $m_t \in \{0, 1\}$ for the response mask ($m_t = 1$ on assistant reply tokens and `<|eos|>`, $m_t = 0$ on system/user prompt tokens and padding), the SFT objective is:
+
+$$
+\mathcal{L}_{\text{SFT}}(\theta) = -\frac{1}{\sum_{t=1}^{T} m_t} \sum_{t=1}^{T} m_t \log p_\theta\!\left(y_t \mid x_{\le t}\right)
+$$
+
+Check the **shift-by-1 alignment** carefully—this is the single most common off-by-one bug in SFT codebases:
+
+```text
+tokens : [<|user|>, review, great, <|assistant|>, positive, <|eos|>]
+x_in   : [<|user|>, review, great, <|assistant|>, positive]
+y_raw  : [ review,  great, <|assistant|>, positive, <|eos|>]
+y_mask : [   -100,   -100,         -100,  positive, <|eos|>]
+                                            ^ predicted FROM <|assistant|>!
+```
+
+Notice that `y_mask` places `-100` on `<|assistant|>` (index 2 of `y_raw`) because the model should NOT be graded on predicting when the user stops talking; the very first graded label is `positive` (index 3 of `y_raw`), which is predicted from the hidden state at `<|assistant|>` (index 3 of `x_in`)!
+
+What about **multi-turn conversations** (`<|user|> u1 <|assistant|> a1 <|eos|> <|user|> u2 <|assistant|> a2 <|eos|>`)? The exact same rule applies turn by turn: mask every `<|user|>` turn and every `<|assistant|>` header with `-100`, and supervise **all** assistant response spans (`a1 <|eos|>` AND `a2 <|eos|>`). That way one forward pass teaches the model how to answer both first-turn prompts and follow-up clarifications in context.
+
+<Aside type="tip" title="Pause and predict">
+Suppose we fine-tune two identical copies of our pre-trained `base_model` on 380 balanced positive/negative reviews from `data/reviews.csv` for 70 steps: Run A leaves all prompt tokens unmasked, while Run B masks every prompt token with `-100`. Which run will reach lower validation **response loss** and higher sentiment accuracy—and which run will actually preserve lower perplexity on raw unprompted reviews?
+</Aside>
+
+Let's test that prediction directly on `data/reviews.csv` and plot the learning curves.
+
+```python
+sft_pool = reviews.iloc[1500:].copy()
+pos_df = sft_pool[sft_pool["sentiment"] == "positive"].iloc[:260]
+neg_df = sft_pool[sft_pool["sentiment"] == "negative"].iloc[:260]
+sft_df = (
+    pd.concat([pos_df, neg_df])
+    .sample(frac=1.0, random_state=42)
+    .reset_index(drop=True)
+)
+
+
+def format_sft_example(
+    text: str, label: str, max_len: int = 28
+) -> tuple[list[int], list[int]]:
+    prompt = (
+        [USER_ID]
+        + encode_words("classify sentiment review")
+        + encode_words(text)[: max_len - 7]
+        + [ASST_ID]
+    )
+    resp = [stoi[label], EOS_ID]
+    full = prompt + resp
+    y_masked = [-100] * (len(prompt) - 1) + resp
+    return full, y_masked
+
+
+sft_examples = [
+    format_sft_example(r["text"], r["sentiment"]) for _, r in sft_df.iterrows()
+]
+sft_train, sft_val = sft_examples[:380], sft_examples[380:520]
+
+
+def pad_sft_batch(
+    examples: list[tuple[list[int], list[int]]],
+    mask_prompt: bool = True,
+    max_len: int = 30,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    xs, ys = [], []
+    for full, y_m in examples:
+        x = full[:-1]
+        y = y_m if mask_prompt else full[1:]
+        pad_n = max_len - len(x)
+        xs.append(x + [PAD_ID] * pad_n)
+        ys.append(y + [-100] * pad_n)
+    return torch.tensor(xs, dtype=torch.long), torch.tensor(ys, dtype=torch.long)
+
+
+val_x, val_y_masked = pad_sft_batch(sft_val, mask_prompt=True)
+
+
+def eval_sft(model: nn.Module) -> tuple[float, float]:
+    model.eval()
+    with torch.no_grad():
+        logits = model(val_x)
+        resp_loss = F.cross_entropy(
+            logits.reshape(-1, V), val_y_masked.reshape(-1), ignore_index=-100
+        ).item()
+        pos_id, neg_id = stoi["positive"], stoi["negative"]
+        correct = 0
+        for i in range(len(sft_val)):
+            ans_pos = (val_y_masked[i] != -100).nonzero(as_tuple=True)[0][0].item()
+            true_tok = val_y_masked[i, ans_pos].item()
+            sub = logits[i, ans_pos, [pos_id, neg_id]]
+            pred_tok = pos_id if sub[0] >= sub[1] else neg_id
+            correct += int(pred_tok == true_tok)
+    model.train()
+    return resp_loss, correct / len(sft_val)
+
+
+base_resp_loss, base_acc = eval_sft(base_model)
+tr_x_unm, tr_y_unm = pad_sft_batch(sft_train, mask_prompt=False)
+tr_x_msk, tr_y_msk = pad_sft_batch(sft_train, mask_prompt=True)
+
+eval_steps = [0, 10, 20, 30, 45, 60, 75, 90]
+curves: dict[str, dict[str, list[float]]] = {}
+full_ft_model = None
+full_ft_ppl = 0.0
+
+for name, (tx, ty) in [
+    ("Unmasked SFT", (tr_x_unm, tr_y_unm)),
+    ("Prompt-masked SFT (-100)", (tr_x_msk, tr_y_msk)),
+]:
+    torch.manual_seed(42)
+    model = copy.deepcopy(base_model)
+    opt = torch.optim.AdamW(model.parameters(), lr=2.5e-3, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=90, eta_min=2.5e-4)
+    losses, accs = [base_resp_loss], [base_acc]
+    for step in range(1, 91):
+        idx = torch.randint(0, len(tx), (32,))
+        logits = model(tx[idx])
+        loss = F.cross_entropy(
+            logits.reshape(-1, V), ty[idx].reshape(-1), ignore_index=-100
+        )
+        opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if step in eval_steps:
+            rl, ac = eval_sft(model)
+            losses.append(rl)
+            accs.append(ac)
+    ppl_after = eval_lm_ppl(model, pt_val)
+    curves[name] = {"loss": losses, "acc": accs, "ppl": [ppl_after]}
+    if name.startswith("Prompt-masked"):
+        full_ft_model = model
+        full_ft_ppl = ppl_after
+    print(
+        f"{name:26s} | val_resp_loss={losses[-1]:.3f} | "
+        f"val_acc={accs[-1]:.3f} | base_review_ppl={ppl_after:.2f}"
+    )
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+for name, color, style in [
+    ("Unmasked SFT", "#d97706", "--"),
+    ("Prompt-masked SFT (-100)", "#2563eb", "-"),
+]:
+    axes[0].plot(
+        eval_steps[1:],
+        curves[name]["loss"][1:],
+        marker="o",
+        color=color,
+        linestyle=style,
+        label=name,
+    )
+    axes[1].plot(
+        eval_steps,
+        [100 * a for a in curves[name]["acc"]],
+        marker="o",
+        color=color,
+        linestyle=style,
+        label=name,
+    )
+axes[0].set_title("Validation response loss (lower is better)")
+axes[0].set_xlabel("SFT step")
+axes[0].set_ylabel("Masked response CE (nats)")
+axes[0].legend()
+axes[0].grid(alpha=0.3)
+
+axes[1].set_title("Validation sentiment accuracy (higher is better)")
+axes[1].set_xlabel("SFT step")
+axes[1].set_ylabel("Accuracy (%)")
+axes[1].set_ylim(40, 95)
+axes[1].legend()
+axes[1].grid(alpha=0.3)
+
+fig.suptitle("Prompt loss masking focuses 100% of gradients on assistant replies")
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Unmasked SFT               | val_resp_loss=0.303 | val_acc=0.721 | base_review_ppl=11.41
+Prompt-masked SFT (-100)   | val_resp_loss=0.191 | val_acc=0.871 | base_review_ppl=123.60
+```
+
+<Figure src="generated/llms/58-sft-and-lora/index/fig-01.png" alt="Two-panel chart showing prompt-masked SFT reaching 0.191 validation response loss and 87.1% accuracy compared to 0.303 loss and 72.1% accuracy for unmasked SFT across 90 training steps." caption="Prompt-masked (-100) vs. unmasked SFT on data/reviews.csv sentiment classification." />
+
+Look at BOTH halves of that result—they teach two lessons at once:
+1. **Why `-100` masking wins on the target task:** Masking prompts cuts validation response loss from `0.303` down to `0.191` and boosts sentiment accuracy by **+15 percentage points** (`72.1%` $\to$ `87.1%`)!
+2. **The hidden cost we are about to solve:** Notice `base_review_ppl` jumped from `6.28` all the way to `123.60` under full prompt-masked SFT—whereas unmasked SFT kept it at `11.41` because it was still rehearsing review text on the prompt tokens! Keep that number (`123.60`) in mind when we tackle catastrophic forgetting and LoRA in a moment.
+
+### Sequence packing and block-diagonal causal attention masks
+
+Look back at `pad_sft_batch` above. Every review prompt had a different length (12 to 28 tokens), so we padded every row to length 30 with `<|pad|>` tokens. On real SFT corpora—where context windows are 4,096 tokens but median Q&A pairs are 300 tokens—padding wastes **more than 80% of your GPU FLOPs** multiplying useless pad embeddings!
+
+The production cure is **sequence packing**: concatenate multiple short conversations end-to-end inside one fixed-length sequence (`[Doc 1 ... <|eos|>, Doc 2 ... <|eos|>, ...]`).
+
+Now stop and ask: *if you naively pack Document 1 (a glowing 5-star review of Wireless Earbuds) right before Document 2 (a 1-star complaint about a broken Robot Vacuum) inside one flat tensor, what goes wrong inside standard causal self-attention?*
+
+A standard lower-triangular causal mask lets every token in Document 2 attend to **every token in Document 1**! That silent corruption is a **cross-document attention leak**: Document 2's `<|assistant|>` token averages glowing earbud adjectives into its representation of the broken vacuum—polluting both attention weights and positional encodings.
+
+Think of the fix like **sliding opaque privacy dividers between two unrelated letters mailed inside the same envelope**. Every token in Document 2 can read earlier tokens of Document 2, but a hard $-\infty$ wall blocks it from ever peeking across the divider into Document 1. The resulting 2D mask is a **block-diagonal attention mask**:
+
+$$
+M_{i, j} = \mathbf{1}\!\left[j \le i \;\wedge\; \text{doc}(i) = \text{doc}(j)\right]
+$$
+
+In addition, modern packed trainers reset position IDs back to `0, 1, 2, ...` at the start of every packed document (`pos_ids` per document) so Document 2 never thinks it starts at token index 15!
+
+```mermaid
+flowchart TB
+    P["Packed 1D Sequence<br/>[Doc 1: t0..t5] [Doc 2: t6..t11]"] --> N["Naive Causal Mask<br/>(j &lt;= i only)"]
+    P --> B["Block-Diagonal Causal Mask<br/>(j &lt;= i AND doc_id[i] == doc_id[j])"]
+    N --> Leak["CROSS-DOCUMENT LEAK!<br/>Doc 2 attends to Doc 1 tokens"]
+    B --> Safe["Exact Isolation<br/>Doc 1 &amp; Doc 2 match unpacked forward pass"]
+```
+
+<Aside type="tip" title="Pause and predict">
+Suppose Document 1 has length $L_1 = 7$ (indices `0..6`) and Document 2 has length $L_2 = 6$ (indices `7..12`), packed into a single length-13 sequence. Under a naive lower-triangular causal mask, how many `(query, key)` pairs illegally cross from Document 2 back into Document 1?
+</Aside>
+
+Every one of the $L_2 = 6$ query positions in Document 2 attends to all $L_1 = 7$ key positions in Document 1—so $L_1 \times L_2 = 42$ illegal cross-document entries!
+
+Let's implement `build_packed_causal_mask(doc_ids)` in 3 vectorized PyTorch lines, prove zero leak numerically, and visualize the naive vs. block-diagonal masks side by side.
+
+```python
+def build_packed_causal_mask(doc_ids: torch.Tensor) -> torch.Tensor:
+    """Return bool (T, T) block-diagonal causal mask where True means attend."""
+    seq_len = doc_ids.shape[0]
+    causal = torch.tril(
+        torch.ones(seq_len, seq_len, dtype=torch.bool, device=doc_ids.device)
+    )
+    same_doc = doc_ids.unsqueeze(1) == doc_ids.unsqueeze(0)
+    return causal & same_doc
+
+
+# Two unrelated reviews packed into one sequence
+doc1 = (
+    [USER_ID]
+    + encode_words("great earbuds love quality")
+    + [ASST_ID, stoi["positive"], EOS_ID]
+)
+doc2 = (
+    [USER_ID]
+    + encode_words("broken vacuum terrible")
+    + [ASST_ID, stoi["negative"], EOS_ID]
+)
+packed_ids = torch.tensor([doc1 + doc2], dtype=torch.long)
+doc_ids = torch.tensor([0] * len(doc1) + [1] * len(doc2), dtype=torch.long)
+pos_ids = torch.tensor(
+    [list(range(len(doc1))) + list(range(len(doc2)))], dtype=torch.long
+)
+
+naive_mask = torch.tril(torch.ones(len(doc_ids), len(doc_ids), dtype=torch.bool))
+block_mask = build_packed_causal_mask(doc_ids)
+leaked_cells = int((naive_mask & ~block_mask).sum().item())
+
+# Verify exact isolation: Doc 2 logits inside packed pass == standalone Doc 2 logits!
+base_model.eval()
+with torch.no_grad():
+    standalone_doc2 = base_model(torch.tensor([doc2], dtype=torch.long))
+    packed_naive = base_model(packed_ids, attn_mask=naive_mask, pos_ids=pos_ids)[
+        :, len(doc1) :
+    ]
+    packed_block = base_model(packed_ids, attn_mask=block_mask, pos_ids=pos_ids)[
+        :, len(doc1) :
+    ]
+
+naive_err = (standalone_doc2 - packed_naive).abs().max().item()
+block_err = (standalone_doc2 - packed_block).abs().max().item()
+print(f"len(doc1)={len(doc1)}, len(doc2)={len(doc2)}, leaked_cells={leaked_cells}")
+print(
+    f"Doc 2 max logit error | naive_causal={naive_err:.4f} | "
+    f"block_diag={block_err:.2e}"
+)
+
+# Visualize Naive Causal (with leak region highlighted) vs Block-Diagonal Mask
+naive_vis = naive_mask.int().numpy()
+# Mark illegal cross-doc cells as 2 for clear color contrast
+naive_vis[(naive_mask & ~block_mask).numpy()] = 2
+block_vis = block_mask.int().numpy()
+
+fig, axes = plt.subplots(1, 2, figsize=(9.5, 4.2))
+tok_labels = [itos[i][:6] for i in (doc1 + doc2)]
+
+cmap_naive = plt.matplotlib.colors.ListedColormap(["#f1f5f9", "#2563eb", "#ef4444"])
+axes[0].imshow(naive_vis, cmap=cmap_naive, vmin=0, vmax=2)
+axes[0].axhline(len(doc1) - 0.5, color="#0f172a", lw=1.8, ls="--")
+axes[0].axvline(len(doc1) - 0.5, color="#0f172a", lw=1.8, ls="--")
+axes[0].set_title(f"Naive causal mask ({leaked_cells} cross-doc leaks in red)")
+axes[0].set_xlabel("Key position")
+axes[0].set_ylabel("Query position")
+axes[0].set_xticks(range(len(tok_labels)))
+axes[0].set_xticklabels(tok_labels, rotation=60, ha="right", fontsize=7.5)
+axes[0].set_yticks(range(len(tok_labels)))
+axes[0].set_yticklabels(tok_labels, fontsize=7.5)
+
+cmap_block = plt.matplotlib.colors.ListedColormap(["#f1f5f9", "#16a34a"])
+axes[1].imshow(block_vis, cmap=cmap_block, vmin=0, vmax=1)
+axes[1].axhline(len(doc1) - 0.5, color="#0f172a", lw=1.8, ls="--")
+axes[1].axvline(len(doc1) - 0.5, color="#0f172a", lw=1.8, ls="--")
+axes[1].set_title("Block-diagonal packed mask (0 leaks)")
+axes[1].set_xlabel("Key position")
+axes[1].set_xticks(range(len(tok_labels)))
+axes[1].set_xticklabels(tok_labels, rotation=60, ha="right", fontsize=7.5)
+axes[1].set_yticks(range(len(tok_labels)))
+axes[1].set_yticklabels(tok_labels, fontsize=7.5)
+
+fig.suptitle("Sequence packing requires a 2D block-diagonal mask + per-doc pos_ids")
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+len(doc1)=8, len(doc2)=7, leaked_cells=56
+Doc 2 max logit error | naive_causal=6.6725 | block_diag=2.38e-06
+```
+
+<Figure src="generated/llms/58-sft-and-lora/index/fig-02.png" alt="Side-by-side attention mask heatmaps for two packed documents of lengths 8 and 7: the naive causal mask shows 56 red cross-document leak cells in the lower-left rectangle, while the block-diagonal mask isolates both documents into two green lower-triangular triangles." caption="Naive causal mask (with 56 cross-document leaks) vs. block-diagonal packed causal mask." />
+
+Look at that verification line: `naive_causal=6.6725` versus `block_diag=2.38e-06` (floating-point rounding)! With just `causal & same_doc` plus reset `pos_ids`, packing two conversations into one tensor gives the **exact same logits** as running them separately—zero wasted padding FLOPs and zero cross-document contamination!
+
+### Catastrophic forgetting and parameter-efficient fine-tuning (PEFT)
+
+Go back to the surprise we spotted in Figure 1: full prompt-masked SFT boosted sentiment accuracy to `87.1%`, yet sent `base_review_ppl` soaring from `6.28` to `123.60`!
+
+Why did updating all 52,512 weights wreck general review fluency so violently? That failure mode is **catastrophic forgetting**. Every gradient step on a narrow 2-token sentiment task pulls *every* matrix in the Transformer—embeddings, attention projections, and MLPs—toward emitting only `"positive"` or `"negative"`, overwriting the broad linguistic structure learned during pre-training.
+
+At production scale, full fine-tuning has a second bottleneck: **optimizer memory**. Under standard mixed-precision AdamW, every trainable parameter requires:
+- 2 bytes for the bf16/fp16 weight,
+- 2 bytes for the gradient,
+- 4 bytes for the fp32 master weight copy,
+- 8 bytes for AdamW's fp32 first moment $m$ and second moment $v$.
+
+That totals **16 bytes per trainable parameter**—over **112 GB of VRAM** just to store weights and optimizer states for a 7B model, before a single activation is cached!
+
+<Aside type="tip" title="Pause and predict">
+Suppose you adapt a 7B-parameter base model (14 GB in bf16) using a PEFT method that freezes 99% of weights and trains only 1% (70M parameters). Roughly how much VRAM do the **trainable optimizer states + gradients + master weights** require now, compared to ~112 GB for full fine-tuning?
+</Aside>
+
+Only $70\text{M} \times 16\text{ bytes} \approx 1.1\text{ GB}$—a nearly **100× drop in optimizer memory**, on top of the 14 GB frozen base weights!
+
+This is the core idea behind **parameter-efficient fine-tuning (PEFT)**: freeze the pre-trained base weights $W_0$ so general knowledge stays intact, and learn a compact task-specific adaptation. Why does freezing 99% of parameters still work? Aghajanyan et al. and Hu et al. discovered that pre-trained language models have a remarkably low **intrinsic rank**: the weight delta $\Delta W = W_{\text{SFT}} - W_0$ needed to adapt a model to a new task lives in a tiny low-dimensional subspace rather than spanning all $d_{\text{out}} \times d_{\text{in}}$ degrees of freedom.
+
+### Low-Rank Adaptation (LoRA) from scratch
+
+Picture your pre-trained LLM as a **heavy printed reference textbook** ($W_0$). Full fine-tuning takes white-out and erases sentences across every page—expensive, slow, and destructive. **Low-Rank Adaptation (LoRA)** instead clips **transparent acetate overlay sheets** onto chosen pages: the printed textbook stays 100% frozen underneath, and you ink only tiny low-rank corrections on the overlay!
+
+Mathematically, for any frozen linear layer with weight $W_0 \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$, LoRA parameterizes the weight update $\Delta W$ as the product of two skinny matrices $A \in \mathbb{R}^{r \times d_{\text{in}}}$ and $B \in \mathbb{R}^{d_{\text{out}} \times r}$ with rank $r \ll \min(d_{\text{in}}, d_{\text{out}})$:
+
+$$
+h = W_0 x + \Delta W x = W_0 x + \frac{\alpha}{r} B(A x)
+$$
+
+Notice three critical engineering details:
+
+1. **Parameter savings:** A full $d_{\text{out}} \times d_{\text{in}}$ matrix has $d_{\text{out}} d_{\text{in}}$ parameters; LoRA trains only $r(d_{\text{in}} + d_{\text{out}})$. For a $4096 \times 4096$ projection with $r = 8$, that drops from $16.8\text{M}$ to $65.5\text{k}$—a **256× compression**!
+2. **Asymmetric initialization (Kaiming $A$, zero-initialized $B$):** At step 0, we want the adapted model to behave *identically* to the pre-trained base model ($\Delta W = \frac{\alpha}{r} BA = 0$). To achieve $\Delta W = 0$ without killing gradients, we initialize $A$ with random Kaiming uniform weights and use a **zero-initialized B matrix** ($B = 0$).
+3. **LoRA scaling factor ($\alpha / r$):** Multiplying $B(Ax)$ by $\alpha / r$ decouples the update magnitude from the rank $r$. A common practical convention sets $\alpha = 2r$ (keeping $\alpha / r = 2.0$ constant across ranks) or tunes $\alpha$ once and adjusts $r$.
+
+```mermaid
+flowchart LR
+    X["Input x<br/>(B, T, d_in)"] --> W0["Frozen Base W_0<br/>(d_out x d_in)<br/>requires_grad=False"]
+    X --> A["Trainable A<br/>(r x d_in)<br/>Kaiming init"]
+    A --> B["Trainable B<br/>(d_out x r)<br/>Zero init"]
+    B --> S["Scale by alpha / r"]
+    W0 --> Add(("+"))
+    S --> Add
+    Add --> H["Output h<br/>= W_0 x + (alpha/r) B(Ax)"]
+    H -. "After training:<br/>W_merged = W_0 + (alpha/r) B @ A" .-> M["Single Merged Linear<br/>Zero extra inference FLOPs!"]
+```
+
+<Aside type="tip" title="Pause and predict">
+Why can't we initialize **both** $A = 0$ and $B = 0$ at step 0—surely $BA$ is still zero? Write down the chain-rule gradients $\frac{\partial \mathcal{L}}{\partial B}$ and $\frac{\partial \mathcal{L}}{\partial A}$ at step 1 when $A = 0$ and $B = 0$!
+</Aside>
+
+Let $u = Ax$ and $g = \frac{\partial \mathcal{L}}{\partial (\Delta W x)}$. By the chain rule:
+- $\frac{\partial \mathcal{L}}{\partial B} = \frac{\alpha}{r} g (A x)^\top$, which is **identically zero** if $A = 0$!
+- $\frac{\partial \mathcal{L}}{\partial A} = \frac{\alpha}{r} (B^\top g) x^\top$, which is **identically zero** if $B = 0$!
+
+So initializing *both* $A = 0$ and $B = 0$ traps the adapter at a permanent zero-gradient saddle point forever! With Kaiming $A \ne 0$ and $B = 0$:
+- At step 0, $\Delta W = BA = 0$ (exact identity with the base model).
+- On step 1, $\frac{\partial \mathcal{L}}{\partial B} = \frac{\alpha}{r} g (Ax)^\top \ne 0$, so $B$ updates immediately!
+- From step 2 onward, $B \ne 0$, so $\frac{\partial \mathcal{L}}{\partial A}$ is also non-zero and both matrices co-adapt!
+
+Let's write `LoRALinear` and `apply_lora` from scratch, verify step-0 identity, and run our **rank sweep** ($r = 1, 2, 4, 8, 16$ vs. Full FT) on `data/reviews.csv`!
+
+```python
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        self.base = base
+        self.r = r
+        self.alpha = alpha
+        self.scaling = alpha / r
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.lora_A = nn.Parameter(torch.empty(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_out = self.base(x)
+        lora_out = (x @ self.lora_A.T) @ self.lora_B.T
+        return base_out + self.scaling * lora_out
+
+    def merge(self) -> nn.Linear:
+        merged = nn.Linear(
+            self.base.in_features,
+            self.base.out_features,
+            bias=self.base.bias is not None,
+        )
+        with torch.no_grad():
+            delta = self.scaling * (self.lora_B @ self.lora_A)
+            merged.weight.copy_(self.base.weight + delta)
+            if self.base.bias is not None and merged.bias is not None:
+                merged.bias.copy_(self.base.bias)
+        return merged
+
+
+def apply_lora(
+    model: nn.Module, r: int, alpha: float, target_names: tuple[str, ...]
+) -> nn.Module:
+    for p in model.parameters():
+        p.requires_grad = False
+    for parent in model.modules():
+        for name, child in list(parent.named_children()):
+            if isinstance(child, nn.Linear) and name in target_names:
+                setattr(parent, name, LoRALinear(child, r=r, alpha=alpha))
+    return model
+
+
+# Verify step-0 exact identity before any training
+probe_base = copy.deepcopy(base_model).eval()
+probe_lora = apply_lora(
+    copy.deepcopy(base_model),
+    r=4,
+    alpha=8.0,
+    target_names=("q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"),
+).eval()
+with torch.no_grad():
+    step0_diff = (probe_base(val_x[:4]) - probe_lora(val_x[:4])).abs().max().item()
+print(f"Step-0 max logit diff (base vs zero-init LoRA): {step0_diff:.2e}")
+
+
+def train_sft_cosine(
+    model: nn.Module,
+    tr_x: torch.Tensor,
+    tr_y: torch.Tensor,
+    steps: int = 90,
+    max_lr: float = 4e-3,
+) -> None:
+    params = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=max_lr, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=steps, eta_min=max_lr * 0.1
+    )
+    for _ in range(steps):
+        idx = torch.randint(0, len(tr_x), (32,))
+        logits = model(tr_x[idx])
+        loss = F.cross_entropy(
+            logits.reshape(-1, V), tr_y[idx].reshape(-1), ignore_index=-100
+        )
+        opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step()
+        sched.step()
+
+
+ALL_LINEAR = ("q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj")
+ranks = [1, 2, 4, 8, 16]
+rank_rows = []
+lora_r8_model = None
+
+for r in ranks:
+    torch.manual_seed(42)
+    m = apply_lora(
+        copy.deepcopy(base_model), r=r, alpha=float(2 * r), target_names=ALL_LINEAR
+    )
+    total_p = sum(p.numel() for p in m.parameters())
+    train_p = sum(p.numel() for p in m.parameters() if p.requires_grad)
+    train_sft_cosine(m, tr_x_msk, tr_y_msk, steps=90, max_lr=4e-3)
+    rl, acc = eval_sft(m)
+    ppl = eval_lm_ppl(m, pt_val)
+    if r == 8:
+        lora_r8_model = m
+    rank_rows.append(
+        {
+            "mode": f"r={r}",
+            "train_pct": 100 * train_p / total_p,
+            "train_params": train_p,
+            "resp_loss": rl,
+            "acc": acc,
+            "base_ppl": ppl,
+        }
+    )
+
+full_rl, full_acc = eval_sft(full_ft_model)
+rank_rows.append(
+    {
+        "mode": "Full FT",
+        "train_pct": 100.0,
+        "train_params": n_base_params,
+        "resp_loss": full_rl,
+        "acc": full_acc,
+        "base_ppl": full_ft_ppl,
+    }
+)
+rank_df = pd.DataFrame(rank_rows)
+print(rank_df.to_string(index=False))
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
+x_pos = np.arange(len(rank_df))
+colors = ["#60a5fa"] * len(ranks) + ["#ef4444"]
+
+bars = axes[0].bar(x_pos, rank_df["resp_loss"], color=colors, width=0.6)
+axes[0].set_xticks(x_pos)
+axes[0].set_xticklabels(rank_df["mode"])
+axes[0].set_ylabel("Validation response loss (nats)")
+axes[0].set_ylim(0, 0.54)
+axes[0].set_title("SFT response loss & trainable % by rank")
+axes[0].grid(axis="y", alpha=0.3)
+for bar, pct in zip(bars, rank_df["train_pct"]):
+    axes[0].text(
+        bar.get_x() + bar.get_width() / 2,
+        bar.get_height() + 0.015,
+        f"{pct:.1f}%",
+        ha="center",
+        va="bottom",
+        fontsize=8,
+    )
+
+axes[1].plot(
+    rank_df["base_ppl"][:-1],
+    100 * rank_df["acc"][:-1],
+    marker="o",
+    color="#2563eb",
+    label="LoRA (r=1..16)",
+)
+axes[1].scatter(
+    [rank_df["base_ppl"].iloc[-1]],
+    [100 * rank_df["acc"].iloc[-1]],
+    color="#ef4444",
+    s=90,
+    zorder=5,
+    label="Full FT (100%)",
+)
+for _, row in rank_df.iterrows():
+    axes[1].annotate(
+        row["mode"],
+        (row["base_ppl"], 100 * row["acc"]),
+        textcoords="offset points",
+        xytext=(6, 4),
+        fontsize=8,
+    )
+axes[1].set_xlabel("Post-SFT base review perplexity (lower = less forgetting)")
+axes[1].set_ylabel("Validation sentiment accuracy (%)")
+axes[1].set_xlim(-20, 730)
+axes[1].set_ylim(64, 91)
+axes[1].set_title("Forgetting vs. instruction accuracy trade-off")
+axes[1].legend()
+axes[1].grid(alpha=0.3)
+
+fig.suptitle("LoRA rank sweep vs. full fine-tuning (annotated with % trainable params)")
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Step-0 max logit diff (base vs zero-init LoRA): 0.00e+00
+   mode  train_pct  train_params  resp_loss    acc  base_ppl
+    r=1     2.4955          1344     0.4645 0.6643   16.7359
+    r=2     4.8696          2688     0.3953 0.7000   33.8655
+    r=4     9.2869          5376     0.3545 0.7500   54.6566
+    r=8    16.9954         10752     0.3262 0.7571  114.4850
+   r=16    29.0532         21504     0.3122 0.7786  640.4307
+Full FT   100.0000         52512     0.1912 0.8714  123.6034
+```
+
+<Figure src="generated/llms/58-sft-and-lora/index/fig-03.png" alt="Two-panel chart comparing LoRA ranks r=1, 2, 4, 8, 16 against Full FT: left bars show validation response loss dropping monotonically from 0.465 at r=1 to 0.312 at r=16 with trainable parameter percentages annotated; right scatter plots base review perplexity against sentiment accuracy." caption="LoRA rank sweep (r=1..16) vs. full fine-tuning: parameter efficiency, SFT loss, and catastrophic forgetting." />
+
+Look at the clear empirical story in Figure 3:
+- At $r = 1$ (`2.5%` trainable params), the adapter tightly constrains weight drift (`base_ppl = 16.7`, $7\times$ less forgetting than Full FT!) while already lifting accuracy to `66.4%`.
+- At $r = 4$ (`9.3%` trainable params on this tiny `d_model=48` net; on a 7B model with `d_model=4096`, $r = 8$ is under **0.3%** of weights!), accuracy reaches `75.0%` at less than half of Full FT's base perplexity (`54.7` vs. `123.6`).
+- Pushing to $r = 8$ and $r = 16$ lowers response loss further (`0.326` $\to$ `0.312`) and raises accuracy to `77.9%`, while showing diminishing returns and steeper forgetting (`base_ppl = 640.4` at $r = 16$).
+
+Now ask a practical architecture question: *which **target modules** inside each Transformer block should receive LoRA adapters?* The original 2021 LoRA paper adapted only $W_q$ and $W_v$. Later work (including QLoRA) discovered that adapting **every** linear layer—all four attention projections ($W_q, W_k, W_v, W_o$) **plus** the MLP projections (`up_proj`, `down_proj`, and `gate_proj` in SwiGLU)—dramatically outperforms `Q/V` alone. Why? Because in a Transformer block, the MLP layers hold most of the model's factual/semantic routing capacity and sit immediately before the output head!
+
+Let's verify that directly on `data/reviews.csv` at fixed $r = 8$ ($\alpha = 16.0$).
+
+```python
+target_configs = [
+    ("Q/V only", ("q_proj", "v_proj")),
+    ("Q/K/V/O", ("q_proj", "k_proj", "v_proj", "o_proj")),
+    ("Q/K/V/O + FFN", ALL_LINEAR),
+]
+target_rows = []
+for label, targets in target_configs:
+    if label == "Q/K/V/O + FFN":
+        # Reuse already-trained r=8 Attn+MLP model from the rank sweep
+        m = lora_r8_model
+    else:
+        torch.manual_seed(42)
+        m = apply_lora(
+            copy.deepcopy(base_model), r=8, alpha=16.0, target_names=targets
+        )
+        train_sft_cosine(m, tr_x_msk, tr_y_msk, steps=90, max_lr=4e-3)
+    total_p = sum(p.numel() for p in m.parameters())
+    train_p = sum(p.numel() for p in m.parameters() if p.requires_grad)
+    rl, acc = eval_sft(m)
+    target_rows.append(
+        {
+            "targets": label,
+            "train_pct": 100 * train_p / total_p,
+            "train_params": train_p,
+            "resp_loss": rl,
+            "acc": acc,
+        }
+    )
+
+target_df = pd.DataFrame(target_rows)
+print(target_df.to_string(index=False))
+
+fig, axes = plt.subplots(1, 2, figsize=(9.5, 3.9))
+x_t = np.arange(len(target_df))
+palette = ["#94a3b8", "#3b82f6", "#16a34a"]
+
+bars0 = axes[0].bar(x_t, target_df["resp_loss"], color=palette, width=0.55)
+axes[0].set_xticks(x_t)
+axes[0].set_xticklabels(target_df["targets"])
+axes[0].set_ylabel("Validation response loss (nats)")
+axes[0].set_ylim(0, 0.70)
+axes[0].set_title("Response loss by target modules (r=8)")
+axes[0].grid(axis="y", alpha=0.3)
+for b, pct in zip(bars0, target_df["train_pct"]):
+    axes[0].text(
+        b.get_x() + b.get_width() / 2,
+        b.get_height() + 0.02,
+        f"{pct:.1f}%",
+        ha="center",
+        va="bottom",
+        fontsize=8.5,
+    )
+
+bars1 = axes[1].bar(x_t, 100 * target_df["acc"], color=palette, width=0.55)
+axes[1].set_xticks(x_t)
+axes[1].set_xticklabels(target_df["targets"])
+axes[1].set_ylabel("Validation accuracy (%)")
+axes[1].set_ylim(0, 95)
+axes[1].set_title("Sentiment accuracy by target modules (r=8)")
+axes[1].grid(axis="y", alpha=0.3)
+for b, ac in zip(bars1, target_df["acc"]):
+    axes[1].text(
+        b.get_x() + b.get_width() / 2,
+        b.get_height() + 1.5,
+        f"{100 * ac:.1f}%",
+        ha="center",
+        va="bottom",
+        fontsize=8.5,
+    )
+
+fig.suptitle("Adding K/O and FFN projections unlocks full LoRA adaptation quality")
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+      targets  train_pct  train_params  resp_loss    acc
+     Q/V only     5.5268          3072     0.5915 0.4571
+      Q/K/V/O    10.4746          6144     0.3791 0.7286
+Q/K/V/O + FFN    16.9954         10752     0.3262 0.7571
+```
+
+<Figure src="generated/llms/58-sft-and-lora/index/fig-04.png" alt="Two-panel bar chart at LoRA rank 8 showing Q/V only at 0.592 loss and 45.7% accuracy, Q/K/V/O cutting loss to 0.379 and lifting accuracy to 72.9%, and Q/K/V/O plus FFN reaching 0.326 loss and 75.7% accuracy." caption="LoRA target module comparison at rank r=8: Q/V only vs. Q/K/V/O vs. Q/K/V/O + FFN." />
+
+That chart confirms the modern PEFT rule of thumb on real data: `Q/V` alone leaves response loss at `0.592` (`45.7%` accuracy); expanding to `Q/K/V/O` slashes loss to `0.379` (`72.9%`), and adding the FFN (`up_proj`, `down_proj`) lets the adapter steer the final residual stream directly before `lm_head`, reaching `0.326` loss and `75.7%` accuracy!
+
+### Adapter merging and multi-adapter hot-swapping
+
+Now put on your inference-engineering hat and ask: *after training LoRA on `Q/K/V/O + FFN`, every linear layer runs THREE matrix multiplies instead of one (`W_0 @ x`, `A @ x`, `B @ (Ax)`). How can we deploy that exact fine-tuned model with literally **zero** extra inference FLOPs or latency?*
+
+Because matrix multiplication distributes over matrix addition! There is **no nonlinearity** between $A$ and $B$:
+
+$$
+W_0 x + \frac{\alpha}{r} B(A x) = \left(W_0 + \frac{\alpha}{r} B A\right) x = W_{\text{merged}} x
+$$
+
+Computing $W_{\text{merged}} = W_0 + \frac{\alpha}{r} BA$ once after training and discarding `lora_A` and `lora_B` is called **adapter merging**—photocopying our transparent acetate overlay straight onto the textbook page! At serving time, the merged model has the *exact* architecture, parameter count, and latency of the original base model.
+
+Wait—when should you **not** merge? When you serve dozens or hundreds of different tasks or customers on one GPU! Keeping one frozen copy of $W_0$ in VRAM and dynamically routing each request through its tiny unmerged $(A_k, B_k)$ pair is **multi-adapter hot-swapping** (used by vLLM LoRA serving and S-LoRA).
+
+<Aside type="tip" title="Pause and predict">
+You host an 8B-parameter model (16 GB in bf16) for 50 enterprise tenants, and each tenant needs its own custom rank-8 LoRA adapter (~20 MB per adapter). How much VRAM is required to host 50 separately **merged** full models versus 1 frozen base model with 50 **hot-swapped** LoRA adapters?
+</Aside>
+
+Fifty merged full models require $50 \times 16\text{ GB} = 800\text{ GB}$ of VRAM (ten 80 GB GPUs!), whereas one frozen base model plus 50 hot-swapped adapters requires only $16\text{ GB} + 50 \times 0.02\text{ GB} = 17\text{ GB}$—fitting comfortably on a **single GPU**!
+
+Let's implement `merge_lora_weights(model)` and prove exact numerical equivalence to `1e-5` on `lora_r8_model`.
+
+```python
+def merge_lora_weights(model: nn.Module) -> nn.Module:
+    merged_model = copy.deepcopy(model)
+    for parent in merged_model.modules():
+        for name, child in list(parent.named_children()):
+            if isinstance(child, LoRALinear):
+                setattr(parent, name, child.merge())
+    return merged_model
+
+
+lora_r8_model.eval()
+merged_r8_model = merge_lora_weights(lora_r8_model).eval()
+
+with torch.no_grad():
+    unmerged_logits = lora_r8_model(val_x[:16])
+    merged_logits = merged_r8_model(val_x[:16])
+
+max_merge_err = (unmerged_logits - merged_logits).abs().max().item()
+exact_match = torch.allclose(unmerged_logits, merged_logits, atol=1e-5)
+unmerged_params = sum(p.numel() for p in lora_r8_model.parameters())
+merged_params = sum(p.numel() for p in merged_r8_model.parameters())
+print(
+    f"unmerged_params={unmerged_params:,} -> merged_params={merged_params:,} "
+    f"(== base {n_base_params:,})"
+)
+print(f"max_abs_diff={max_merge_err:.2e}, allclose(atol=1e-5)={exact_match}")
+```
+
+```text title="Output"
+unmerged_params=63,264 -> merged_params=52,512 (== base 52,512)
+max_abs_diff=4.65e-06, allclose(atol=1e-5)=True
+```
+
+`max_abs_diff = 4.65e-06` and `merged_params == 52,512`—bit-faithful equivalence with zero extra parameters or inference latency!
+
+### DoRA, QLoRA intuition and mapping to Hugging Face `peft`
+
+Researchers comparing full fine-tuning weight updates against LoRA updates noticed a subtle geometric gap: full fine-tuning frequently adjusts a weight column's **magnitude** independently of its **direction**, whereas a pure low-rank sum $W_0 + \frac{\alpha}{r}BA$ couples magnitude and direction tightly.
+
+**DoRA (Weight-Decomposed Low-Rank Adaptation)** fixes this by factoring every adapted linear matrix into a learnable per-output-channel **magnitude vector** $m \in \mathbb{R}^{d_{\text{out}}}$ times a column-normalized **directional matrix** updated by LoRA:
+
+$$
+W' = m \odot \frac{W_0 + \frac{\alpha}{r} B A}{\left\| W_0 + \frac{\alpha}{r} B A \right\|_c}
+$$
+
+Here $\|\cdot\|_c$ denotes the $L_2$ norm of each row of $W \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ (each output neuron's weight vector), and $m$ is initialized to $\|W_0\|_c$ while $B = 0$ so step 0 is still an exact identity! After training, $W'$ merges into a single standard weight matrix with zero extra inference overhead, just like LoRA.
+
+And what if even the *frozen* base model $W_0$ does not fit on your GPU? **QLoRA** solves that bottleneck by storing frozen $W_0$ in **4-bit NormalFloat (NF4)** with **double quantization** (quantizing the quantization constants themselves) and paged optimizers—dequantizing blocks of $W_0$ on the fly to bf16 during each forward/backward matmul while keeping the trainable LoRA $A, B$ matrices in 16-bit precision. That shrinks a 65B model from ~130 GB down to ~35 GB so it fine-tunes on a single 48 GB GPU! (You will implement INT8/NF4 quantization and dequantization math from scratch in [module 60](/llms/60-quantization-and-inference/).)
+
+Everything you just built from scratch maps 1-to-1 onto Hugging Face's production `peft` library:
+
+| From-scratch concept | Hugging Face `peft` equivalent | Notes |
+|---|---|---|
+| `r`, `alpha`, `target_names` | `LoraConfig(r=8, lora_alpha=16, target_modules=[...])` | Set `task_type="CAUSAL_LM"` |
+| `apply_lora(model, ...)` | `get_peft_model(model, config)` | Freezes base weights & injects adapters |
+| Trainable % audit | `model.print_trainable_parameters()` | Reports trainable vs. total params |
+| `merge_lora_weights(model)` | `model.merge_and_unload()` | Folds $\frac{\alpha}{r}BA$ into $W_0$ for zero-overhead serving |
+| Save tiny $(A, B)$ only | `model.save_pretrained("adapter_dir")` | Writes a few MB of adapter weights, not GBs |
+| `DoRALinear` | `LoraConfig(..., use_dora=True)` | Enables magnitude + direction decomposition |
+| QLoRA base loading | `BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4")` | Pair with `prepare_model_for_kbit_training` |
+
+Here is the idiomatic production `peft` snippet matching what you just built from scratch (display-only—does not download external checkpoints):
+
+```python norun title="Production Hugging Face peft recipe"
+from peft import LoraConfig, get_peft_model
+
+config = LoraConfig(
+    r=8,
+    lora_alpha=16,
+    lora_dropout=0.05,
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"],
+    use_dora=False,  # Flip to True for DoRA weight decomposition
+    task_type="CAUSAL_LM",
+)
+peft_model = get_peft_model(base_hf_model, config)
+peft_model.print_trainable_parameters()
+# ... train with -100 prompt-masked SFT loss ...
+merged_hf_model = peft_model.merge_and_unload()  # Zero extra inference latency
+```
+
+## Worked examples
+
+### Example 1 — Build a multi-turn ChatML formatter and `-100` label mask on `data/reviews.csv`
+
+**Goal:** Format a 2-turn customer-support dialogue grounded in `data/reviews.csv` (Turn 1: classify sentiment; Turn 2: identify the product category) and verify exact shift-by-1 `-100` masking across both turns.
+
+#### Step 1 — Write a multi-turn template encoder with turn-aware masking
+
+```python
+def encode_multiturn_sft(
+    turns: list[tuple[str, str]],
+) -> tuple[list[int], list[int]]:
+    """Build (input_ids, masked_targets) shifted by 1 for multi-turn SFT."""
+    tokens: list[int] = []
+    is_assistant: list[bool] = []
+    for role, text in turns:
+        marker = USER_ID if role == "user" else ASST_ID
+        body = encode_words(text)
+        if role == "user":
+            tokens.extend([marker] + body)
+            is_assistant.extend([False] * (1 + len(body)))
+        else:
+            # Mask <|assistant|> header; supervise reply tokens + <|eos|>
+            tokens.extend([marker] + body + [EOS_ID])
+            is_assistant.extend([False] + [True] * (len(body) + 1))
+
+    x_in = tokens[:-1]
+    y_tgt = [
+        tok if supervise else -100
+        for tok, supervise in zip(tokens[1:], is_assistant[1:])
+    ]
+    return x_in, y_tgt
+
+
+sample_row = reviews.iloc[10]
+dialogue = [
+    ("user", f"classify sentiment {sample_row['text'][:45]}"),
+    ("assistant", sample_row["sentiment"]),
+    ("user", f"category {sample_row['product']}"),
+    ("assistant", sample_row["category"]),
+]
+mt_x, mt_y = encode_multiturn_sft(dialogue)
+print(f"product={sample_row['product']!r}, total_pairs={len(mt_x)}")
+n_sup = sum(t != -100 for t in mt_y)
+n_msk = sum(t == -100 for t in mt_y)
+print(f"supervised_count={n_sup}, masked_count={n_msk}")
+```
+
+```text title="Output"
+product="Chef's Knife Set", total_pairs=21
+supervised_count=4, masked_count=17
+```
+
+Out of 21 shifted `(x_in, y_tgt)` pairs across two turns, exactly 4 positions are supervised: Turn 1's sentiment label + `<|eos|>`, and Turn 2's category label + `<|eos|>`.
+
+#### Step 2 — Audit every supervised `(input -> target)` pair
+
+```python
+pairs = [
+    (i, itos[xi], itos[yi])
+    for i, (xi, yi) in enumerate(zip(mt_x, mt_y))
+    if yi != -100
+]
+for pos, src_tok, tgt_tok in pairs:
+    print(f"pos={pos:2d}: input={src_tok:13s} -> supervised_target={tgt_tok}")
+```
+
+```text title="Output"
+pos=10: input=<|assistant|> -> supervised_target=neutral
+pos=11: input=neutral       -> supervised_target=<|eos|>
+pos=19: input=<|assistant|> -> supervised_target=home
+pos=20: input=home          -> supervised_target=<|eos|>
+```
+
+Every supervised transition starts at `<|assistant|>` predicting the answer token and ends with the answer token predicting `<|eos|>`. Not a single user word or role header leaks into the loss!
+
+**Common mistakes:**
+
+- Masking based on `x_in` instead of `tokens[1:]`: that shifts the mask by one position, accidentally grading the model on predicting `<|assistant|>` and ignoring `<|eos|>`.
+- Masking earlier assistant turns (`Turn 1`) in multi-turn SFT: you throw away valid supervision unless you explicitly want to train only on the final turn.
+
+### Example 2 — Pack product-summary prompts from `data/products.csv` with zero cross-document leak
+
+**Goal:** Pack four variable-length product-summary SFT examples from `data/products.csv` into one fixed-length sequence, measure token utilization gain vs. padding, and prove that corrupting Document 1 leaves Document 2's logits untouched.
+
+#### Step 1 — Pack four product examples and measure utilization vs. padding
+
+```python
+def pack_examples(
+    seqs: list[list[int]], max_slot: int = 36
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    packed, doc_ids, pos_ids = [], [], []
+    for d_idx, seq in enumerate(seqs):
+        if len(packed) + len(seq) > max_slot:
+            break
+        packed.extend(seq)
+        doc_ids.extend([d_idx] * len(seq))
+        pos_ids.extend(range(len(seq)))
+    n_real = len(packed)
+    pad_n = max_slot - n_real
+    packed.extend([PAD_ID] * pad_n)
+    doc_ids.extend([-1] * pad_n)  # Distinct pad sentinel
+    pos_ids.extend([0] * pad_n)
+    return (
+        torch.tensor([packed], dtype=torch.long),
+        torch.tensor(doc_ids, dtype=torch.long),
+        torch.tensor([pos_ids], dtype=torch.long),
+    )
+
+
+prod_seqs = [
+    [USER_ID]
+    + encode_words(f"summarize {r['product']}")
+    + [ASST_ID]
+    + encode_words(r["category"])
+    + [EOS_ID]
+    for _, r in products.iloc[:4].iterrows()
+]
+padded_util = sum(len(s) for s in prod_seqs) / (len(prod_seqs) * 36)
+p_ids, p_docs, p_pos = pack_examples(prod_seqs, max_slot=36)
+packed_util = int((p_docs >= 0).sum().item()) / 36
+print(f"lengths={[len(s) for s in prod_seqs]}")
+print(
+    f"padding_utilization={100 * padded_util:.1f}% vs "
+    f"packed_utilization={100 * packed_util:.1f}%"
+)
+```
+
+```text title="Output"
+lengths=[7, 8, 10, 9]
+padding_utilization=23.6% vs packed_utilization=94.4%
+```
+
+Packing all four short product summaries into a single 36-token slot jumps real-token utilization **4×**, from `23.6%` up to `94.4%`!
+
+#### Step 2 — Perturb Document 1 and verify zero cross-document leak into Document 2
+
+```python
+mask_pack = build_packed_causal_mask(p_docs)
+# Mutate Document 1's content tokens drastically
+p_ids_mut = p_ids.clone()
+p_ids_mut[0, 1:4] = stoi["terrible"]
+
+base_model.eval()
+with torch.no_grad():
+    out_orig = base_model(p_ids, attn_mask=mask_pack, pos_ids=p_pos)
+    out_mut = base_model(p_ids_mut, attn_mask=mask_pack, pos_ids=p_pos)
+    out_naive_orig = base_model(p_ids, pos_ids=p_pos)
+    out_naive_mut = base_model(p_ids_mut, pos_ids=p_pos)
+
+doc2_slice = p_docs == 1
+block_drift = (out_orig[0, doc2_slice] - out_mut[0, doc2_slice]).abs().max().item()
+naive_drift = (
+    (out_naive_orig[0, doc2_slice] - out_naive_mut[0, doc2_slice]).abs().max().item()
+)
+print(
+    f"Doc 2 drift when Doc 1 mutated | naive={naive_drift:.4f} | "
+    f"block_diag={block_drift:.2e}"
+)
+```
+
+```text title="Output"
+Doc 2 drift when Doc 1 mutated | naive=3.7687 | block_diag=0.00e+00
+```
+
+Perturbing Document 1 corrupts Document 2 by `3.7687` logit units under a naive causal mask, while our block-diagonal mask keeps drift at an exact `0.00e+00`!
+
+**Common mistakes:**
+
+- Resetting the attention mask without resetting `pos_ids`: Document 2 will not leak tokens from Document 1, yet it will still receive shifted positional embeddings (`pos=7, 8, ...` instead of `0, 1, ...`).
+- Assigning `doc_id = 0` to trailing `<|pad|>` tokens: that lets padding attend to Document 0; always give padding a distinct sentinel ID (`-1`) or mask pads explicitly.
+
+### Example 3 — Diagnose LoRA initialization: `(Kaiming A, zero B)` vs. `(zero A, zero B)` vs. `(Kaiming A, Kaiming B)`
+
+**Goal:** Empirically prove why LoRA must initialize $A$ randomly and $B$ to zeros by comparing step-0 output drift and step-1/step-2 gradient norms across all three initialization schemes.
+
+#### Step 1 — Run 2 steps on a single linear layer under all three init schemes
+
+```python
+torch.manual_seed(42)
+x_toy = torch.randn(8, 16)
+y_toy = torch.randn(8, 16)
+base_lin = nn.Linear(16, 16, bias=False)
+base_ref = base_lin(x_toy).detach()
+
+for scheme in ["kaiming_A_zero_B", "zero_A_zero_B", "kaiming_A_kaiming_B"]:
+    torch.manual_seed(42)
+    layer = LoRALinear(copy.deepcopy(base_lin), r=4, alpha=8.0)
+    if scheme == "zero_A_zero_B":
+        nn.init.zeros_(layer.lora_A)
+        nn.init.zeros_(layer.lora_B)
+    elif scheme == "kaiming_A_kaiming_B":
+        nn.init.kaiming_uniform_(layer.lora_B, a=math.sqrt(5))
+
+    step0_err = (layer(x_toy).detach() - base_ref).abs().max().item()
+    opt = torch.optim.SGD([layer.lora_A, layer.lora_B], lr=0.1)
+
+    grads = []
+    for _ in range(2):
+        opt.zero_grad()
+        loss = F.mse_loss(layer(x_toy), y_toy)
+        loss.backward()
+        grads.append(
+            (layer.lora_A.grad.norm().item(), layer.lora_B.grad.norm().item())
+        )
+        opt.step()
+
+    print(
+        f"{scheme:20s} | step0_drift={step0_err:.3f} | "
+        f"s1(gA={grads[0][0]:.3f}, gB={grads[0][1]:.3f}) | "
+        f"s2(gA={grads[1][0]:.3f}, gB={grads[1][1]:.3f})"
+    )
+```
+
+```text title="Output"
+kaiming_A_zero_B     | step0_drift=0.000 | s1(gA=0.000, gB=0.634) | s2(gA=0.057, gB=0.599)
+zero_A_zero_B        | step0_drift=0.000 | s1(gA=0.000, gB=0.000) | s2(gA=0.000, gB=0.000)
+kaiming_A_kaiming_B  | step0_drift=2.433 | s1(gA=1.601, gB=0.850) | s2(gA=0.924, gB=0.564)
+```
+
+Look at those three rows side by side:
+- `kaiming_A_zero_B`: exact `0.000` step-0 drift, immediate `gB = 0.634` on step 1, and healthy `gA = 0.057` by step 2!
+- `zero_A_zero_B`: dead forever (`gA = 0.000, gB = 0.000` on every step!).
+- `kaiming_A_kaiming_B`: injects huge random noise (`step0_drift = 2.433`) straight into the pre-trained residual stream before step 1 even happens!
+
+#### Step 2 — Confirm the exact same rule holds for `(zero A, Kaiming B)`
+
+```python
+torch.manual_seed(42)
+rev_layer = LoRALinear(copy.deepcopy(base_lin), r=4, alpha=8.0)
+nn.init.zeros_(rev_layer.lora_A)
+nn.init.kaiming_uniform_(rev_layer.lora_B, a=math.sqrt(5))
+loss = F.mse_loss(rev_layer(x_toy), y_toy)
+loss.backward()
+rev_drift = (rev_layer(x_toy).detach() - base_ref).abs().max().item()
+rev_ga = rev_layer.lora_A.grad.norm().item()
+rev_gb = rev_layer.lora_B.grad.norm().item()
+print(
+    f"zero_A_kaiming_B: step0_drift={rev_drift:.3f}, "
+    f"s1(gA={rev_ga:.3f}, gB={rev_gb:.3f})"
+)
+```
+
+```text title="Output"
+zero_A_kaiming_B: step0_drift=0.000, s1(gA=1.261, gB=0.000)
+```
+
+Zeroing *either* $A$ or $B$ (but never both!) preserves step-0 identity while allowing immediate step-1 gradients. Standard LoRA zeroes $B$ so the incoming activation $Ax$ is already projected into a diverse $r$-dimensional basis on step 1.
+
+**Common mistakes:**
+
+- Using `nn.init.zeros_` on both `lora_A` and `lora_B`: the adapter silently stays frozen at zero loss reduction.
+- Forgetting to freeze `base.weight` (`p.requires_grad = False`): PyTorch will update both $W_0$ and $(A, B)$, wiping out PEFT memory savings.
+
+### Example 4 — Fine-tune a second LoRA adapter for product-category routing on `data/reviews.csv` and `data/products.csv`
+
+**Goal:** Reuse the exact same frozen `base_model` to train a brand-new rank-8 LoRA adapter that routes customer reviews to their product category (`electronics`, `clothing`, `home`, `sports`, `beauty`, `books`).
+
+#### Step 1 — Format a 6-way category SFT dataset from `data/reviews.csv`
+
+```python
+cat_names = sorted(products["category"].str.lower().unique().tolist())
+cat_ids = [stoi[c] for c in cat_names]
+
+cat_pool = reviews.iloc[1500:2200].reset_index(drop=True)
+cat_examples = []
+for _, row in cat_pool.iterrows():
+    prompt = (
+        [USER_ID]
+        + encode_words(f"category {row['product']} {row['title']}")[:14]
+        + [ASST_ID]
+    )
+    resp = [stoi[row["category"].lower()], EOS_ID]
+    full = prompt + resp
+    y_m = [-100] * (len(prompt) - 1) + resp
+    cat_examples.append((full, y_m))
+
+cat_tr_x, cat_tr_y = pad_sft_batch(cat_examples[:520], mask_prompt=True, max_len=18)
+cat_va_x, cat_va_y = pad_sft_batch(cat_examples[520:700], mask_prompt=True, max_len=18)
+print(f"categories={cat_names}, train={len(cat_tr_x)}, val={len(cat_va_x)}")
+```
+
+```text title="Output"
+categories=['beauty', 'books', 'clothing', 'electronics', 'home', 'sports'], train=520, val=180
+```
+
+#### Step 2 — Train the category LoRA adapter and measure validation accuracy
+
+```python
+def eval_category_sft(model: nn.Module) -> tuple[float, float]:
+    model.eval()
+    with torch.no_grad():
+        logits = model(cat_va_x)
+        loss = F.cross_entropy(
+            logits.reshape(-1, V), cat_va_y.reshape(-1), ignore_index=-100
+        ).item()
+        correct = 0
+        for i in range(len(cat_va_x)):
+            pos = (cat_va_y[i] != -100).nonzero(as_tuple=True)[0][0].item()
+            true_tok = cat_va_y[i, pos].item()
+            pred_idx = logits[i, pos, cat_ids].argmax().item()
+            correct += int(cat_ids[pred_idx] == true_tok)
+    model.train()
+    return loss, correct / len(cat_va_x)
+
+
+base_cat_loss, base_cat_acc = eval_category_sft(base_model)
+torch.manual_seed(42)
+lora_cat_model = apply_lora(
+    copy.deepcopy(base_model), r=8, alpha=16.0, target_names=ALL_LINEAR
+)
+train_sft_cosine(lora_cat_model, cat_tr_x, cat_tr_y, steps=140, max_lr=8e-3)
+cat_loss, cat_acc = eval_category_sft(lora_cat_model)
+print(
+    f"base_model     | cat_loss={base_cat_loss:.3f} | "
+    f"cat_acc={100 * base_cat_acc:.1f}%"
+)
+print(
+    f"lora_cat (r=8) | cat_loss={cat_loss:.3f} | "
+    f"cat_acc={100 * cat_acc:.1f}%"
+)
+```
+
+```text title="Output"
+base_model     | cat_loss=8.380 | cat_acc=12.2%
+lora_cat (r=8) | cat_loss=0.758 | cat_acc=41.7%
+```
+
+Training only 10,752 adapter parameters on top of the frozen base model cuts masked response cross-entropy by **11×** (`8.380` $\to$ `0.758`) and more than triples 6-way category accuracy (`12.2%` $\to$ `41.7%`, well above the `16.7%` random baseline even with our tiny 225-word vocabulary)!
+
+**Common mistakes:**
+
+- Evaluating multi-class generation accuracy by checking `logits.argmax()` across the full vocabulary without inspecting whether the model actually learned to emit `<|eos|>` right after the class token—always check both masked response cross-entropy (which grades `<|eos|>`) and label accuracy.
+
+### Example 5 — Extract, hot-swap, and merge two LoRA adapters on one shared frozen base model
+
+**Goal:** Extract lightweight `state_dict` payloads for both our **sentiment** adapter (`lora_r8_model`) and **category** adapter (`lora_cat_model`), hot-swap them onto a *single* shared `TinyGPT` instance in memory, and verify exact merge fidelity.
+
+#### Step 1 — Extract tiny adapter-only state dicts (just `lora_A` and `lora_B`)
+
+```python
+def extract_lora_state(model: nn.Module) -> dict[str, torch.Tensor]:
+    return {
+        k: v.detach().clone()
+        for k, v in model.state_dict().items()
+        if "lora_A" in k or "lora_B" in k
+    }
+
+
+def load_lora_state(model: nn.Module, adapter_state: dict[str, torch.Tensor]) -> None:
+    missing, unexpected = model.load_state_dict(adapter_state, strict=False)
+    assert not unexpected, f"Unexpected keys: {unexpected}"
+    assert all("lora_" not in k for k in missing), "Missing LoRA keys!"
+
+
+sent_adapter = extract_lora_state(lora_r8_model)
+cat_adapter = extract_lora_state(lora_cat_model)
+adapter_elems = sum(t.numel() for t in sent_adapter.values())
+print(
+    f"adapter_tensors={len(sent_adapter)}, adapter_params={adapter_elems:,} "
+    f"({100 * adapter_elems / n_base_params:.1f}% of base)"
+)
+```
+
+```text title="Output"
+adapter_tensors=24, adapter_params=10,752 (20.5% of base)
+```
+
+Only 24 tiny tensors (`lora_A` and `lora_B` across 12 targeted linear layers) need to be saved per task!
+
+#### Step 2 — Hot-swap adapters on one shared base model and verify merged equivalence
+
+```python
+# One single shared base model with LoRA slots
+shared_server = apply_lora(
+    copy.deepcopy(base_model), r=8, alpha=16.0, target_names=ALL_LINEAR
+)
+
+load_lora_state(shared_server, sent_adapter)
+_, sent_acc_swapped = eval_sft(shared_server)
+
+load_lora_state(shared_server, cat_adapter)
+_, cat_acc_swapped = eval_category_sft(shared_server)
+
+# Merge category adapter and verify exact logit match
+merged_cat = merge_lora_weights(shared_server).eval()
+shared_server.eval()
+with torch.no_grad():
+    cat_merge_diff = (
+        (shared_server(cat_va_x[:16]) - merged_cat(cat_va_x[:16])).abs().max().item()
+    )
+
+print(
+    f"hot-swapped sentiment_acc={100*sent_acc_swapped:.1f}%, "
+    f"category_acc={100*cat_acc_swapped:.1f}%"
+)
+print(f"category merge max_abs_diff={cat_merge_diff:.2e}")
+```
+
+```text title="Output"
+hot-swapped sentiment_acc=75.7%, category_acc=41.7%
+category merge max_abs_diff=8.17e-06
+```
+
+One shared frozen base model serves both tasks at full adapter accuracy by swapping just 10,752 parameters in microseconds—and merges cleanly to `8.17e-06` (`< 1e-5`) whenever you want zero-overhead single-tenant deployment!
+
+**Common mistakes:**
+
+- Calling `load_state_dict(..., strict=True)` when loading an adapter-only payload: `strict=True` fails because frozen base weights are intentionally absent from the adapter file. Always use `strict=False` and assert that no `lora_` key is missing and `unexpected` is empty.
+
+### Example 6 — Implement `DoRALinear` from scratch and inspect magnitude vs. direction updates
+
+**Goal:** Build `DoRALinear` (Weight-Decomposed Low-Rank Adaptation) from scratch, verify exact step-0 identity against `base(x)`, and verify that its learnable magnitude vector $m$ and low-rank directional delta $\Delta V$ both adapt during training.
+
+#### Step 1 — Implement `DoRALinear` and check step-0 identity
+
+```python
+class DoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        self.base = base
+        self.scaling = alpha / r
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.lora_A = nn.Parameter(torch.empty(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+        # Per-output-channel magnitude vector m initialized to ||W_0||_2 per row
+        with torch.no_grad():
+            row_norm = self.base.weight.norm(p=2, dim=1)
+        self.m = nn.Parameter(row_norm.clone())
+
+    def effective_weight(self) -> torch.Tensor:
+        w_dir = self.base.weight + self.scaling * (self.lora_B @ self.lora_A)
+        # Detach denominator norm in standard DoRA approximation for memory savings
+        w_norm = w_dir.norm(p=2, dim=1, keepdim=True).detach().clamp(min=1e-8)
+        return self.m.unsqueeze(1) * (w_dir / w_norm)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.effective_weight(), self.base.bias)
+
+
+torch.manual_seed(42)
+base_dora_lin = nn.Linear(32, 24, bias=False)
+dora = DoRALinear(copy.deepcopy(base_dora_lin), r=4, alpha=8.0)
+x_probe = torch.randn(6, 32)
+step0_dora_diff = (dora(x_probe) - base_dora_lin(x_probe)).abs().max().item()
+print(f"DoRA step-0 max diff={step0_dora_diff:.2e}, m_shape={tuple(dora.m.shape)}")
+```
+
+```text title="Output"
+DoRA step-0 max diff=1.19e-07, m_shape=(24,)
+```
+
+At step 0, `m * (W_0 / ||W_0||) = W_0` up to floating-point rounding (`1.19e-07`), preserving exact base-model behavior!
+
+#### Step 2 — Train `DoRALinear` for 25 steps and measure magnitude vs. direction shift
+
+```python
+m_init = dora.m.detach().clone()
+target_y = 1.5 * base_dora_lin(x_probe).detach() + 0.1 * torch.randn(6, 24)
+opt_dora = torch.optim.Adam([dora.m, dora.lora_A, dora.lora_B], lr=2e-2)
+for _ in range(25):
+    opt_dora.zero_grad()
+    loss = F.mse_loss(dora(x_probe), target_y)
+    loss.backward()
+    opt_dora.step()
+
+m_ratio = (dora.m.detach() / m_init).mean().item()
+dir_delta_norm = (dora.scaling * (dora.lora_B @ dora.lora_A)).norm().item()
+print(
+    f"final_mse={loss.item():.4f}, mean(m_after/m_init)={m_ratio:.3f}, "
+    f"||delta_dir||_F={dir_delta_norm:.3f}"
+)
+```
+
+```text title="Output"
+final_mse=0.0056, mean(m_after/m_init)=1.365, ||delta_dir||_F=0.965
+```
+
+Because the target primarily scaled outputs by `1.5x`, DoRA's magnitude vector $m$ directly absorbs the bulk of the rescaling (`1.365x`) while the low-rank directional branch captures the remaining residual rotation (`||delta_dir||_F = 0.965`)!
+
+**Common mistakes:**
+
+- Normalizing along `dim=0` instead of `dim=1` on a PyTorch `nn.Linear` weight of shape `(d_out, d_in)`: in PyTorch `F.linear(x, W)` computes $x W^\top$, so each output neuron's weight vector is a **row** (`dim=1`), not a column!
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Omitting `<\|eos\|>` from SFT assistant targets | Model answers correctly, then rambles or hallucinates fake `<\|user\|>` turns until `max_new_tokens` | Append `<\|eos\|>` to every assistant turn and keep it **unmasked** in `y_tgt` |
+| Off-by-one prompt loss mask | Model gets graded on predicting `<\|assistant\|>` and ignores `<\|eos\|>` | Build the boolean response mask on full `tokens` first, then slice `tokens[1:]` and `mask[1:]` together |
+| Packing sequences with a standard causal mask | Silent cross-document attention leaks degrade accuracy on shorter packed prompts | Combine `torch.tril` with `doc_ids[:, None] == doc_ids[None, :]` and reset `pos_ids` per document |
+| Initializing both `lora_A` and `lora_B` to zero | Training loss stays completely flat; `lora_A.grad` and `lora_B.grad` remain `0.0` forever | Use Kaiming uniform init on `lora_A` and zero init on `lora_B` only |
+| Targeting only `Q` and `V` on hard formatting tasks | Validation loss plateaus far above full fine-tuning even at high rank $r$ | Target all linear projections: `q_proj`, `k_proj`, `v_proj`, `o_proj`, and MLP (`up_proj`/`down_proj`/`gate_proj`) |
+| Forgetting to freeze base weights before AdamW | Full-model VRAM usage and catastrophic forgetting despite adding LoRA modules | Set `p.requires_grad = False` on all base parameters and pass only `[p for p in model.parameters() if p.requires_grad]` to AdamW |
+| Changing rank $r$ while holding `alpha` constant accidentally | Doubling $r$ halves $\alpha / r$, making higher ranks appear under-trained | Keep $\alpha / r$ consistent (e.g., $\alpha = 2r$) or use rsLoRA scaling $\alpha / \sqrt{r}$ when sweeping $r$ |
+| Merging adapters twice in place | `W_0` receives $2 \times \frac{\alpha}{r}BA$, silently doubling the adapter's effect | Merge into a fresh `nn.Linear` (replacing `LoRALinear`) or set a `merged = True` guard flag |
+
+## Where this is used beyond data science
+
+- **Multi-tenant SaaS copilots:** Cloud platforms host a single frozen foundation model in GPU memory and hot-swap per-customer LoRA adapters (legal tone, medical terminology, brand voice) on every API request without multiplying GPU cluster cost.
+- **Repository-specific IDE coding assistants:** Engineering teams fine-tune lightweight LoRA adapters on internal frameworks, APIs, and style guides so autocomplete respects private conventions while preserving general programming fluency.
+- **Customer-support ticket triage and CRM routing:** Operations teams run small merged 3B–8B LoRA models for sub-50 ms routing, intent extraction, and summary generation—getting full fine-tuning quality at base-model inference cost.
+- **Private on-device and edge assistants:** Smartphones and laptops store one quantized base model in flash storage and dynamically load tiny 10–30 MB task adapters (mail drafting, calendar summarization, notification triage) inside tight RAM budgets.
+
+## Summary
+
+- **Supervised fine-tuning (SFT)** turns a pre-trained document-completer into an instruction-following assistant by training on chat-templated `(prompt, response)` pairs delimited by atomic **role markers** (`<|user|>`, `<|assistant|>`, `<|eos|>`).
+- **Prompt loss masking** (`ignore_index=-100`) grades only assistant response tokens and `<|eos|>`, preventing the model from wasting gradient capacity memorizing user prompts.
+- **Sequence packing** eliminates padding waste, provided you pair it with a 2D **block-diagonal attention mask** (`causal & same_doc`) and per-document `pos_ids` to stop **cross-document attention leaks**.
+- Full fine-tuning risks **catastrophic forgetting** and requires ~16 bytes/param in AdamW states; **LoRA** freezes $W_0$ and learns $\Delta W = \frac{\alpha}{r}BA$ using Kaiming $A$ and **zero-initialized $B$** for exact step-0 identity and immediate step-1 gradients.
+- Targeting **all linear layers** (`Q/K/V/O + FFN`) significantly outperforms `Q/V` alone, and **adapter merging** ($W_{\text{merged}} = W_0 + \frac{\alpha}{r}BA$) eliminates 100% of inference overhead while **hot-swapping** enables multi-tenant serving on one shared base model.
+- **DoRA** decouples weight magnitude $m$ from low-rank direction, **QLoRA** shrinks base weights to 4-bit NF4, and every component maps cleanly onto Hugging Face `peft`.
+
+## Self-check questions
+
+**Q1.** Why does a pre-trained base model often continue a user's question with another question rather than answering it?
+
+<details>
+<summary>Answer</summary>
+
+Pre-training optimizes next-token prediction over raw documents (articles, books, reviews), where a question is often followed by related questions or more prose. Until SFT trains the model on `<|user|> ... <|assistant|> answer <|eos|>` trajectories, it treats the prompt as a document prefix to continue rather than an instruction to obey.
+
+</details>
+
+**Q2.** In a shifted SFT sequence `x_in = tokens[:-1]`, `y_tgt = tokens[1:]`, why is the `<|assistant|>` token masked to `-100` in `y_tgt` while `<|eos|>` is kept unmasked?
+
+<details>
+<summary>Answer</summary>
+
+Masking `<|assistant|>` in `y_tgt` prevents grading the model on predicting when the user stops speaking (the transition *into* `<|assistant|>`), while still feeding `<|assistant|>` as an input token in `x_in` to predict the first response token. Keeping `<|eos|>` unmasked is essential so the model learns when to stop generating.
+
+</details>
+
+**Q3.** How does a 2D block-diagonal causal mask stop cross-document leaks during sequence packing, and why must you also reset `pos_ids`?
+
+<details>
+<summary>Answer</summary>
+
+Intersecting the lower-triangular causal mask with `doc_ids[:, None] == doc_ids[None, :]` sets attention logits to $-\infty$ for every `(query, key)` pair from different documents, preventing later packed examples from reading earlier ones. Resetting `pos_ids` back to `0, 1, 2, ...` at each document boundary ensures positional embeddings (or RoPE angles) match an unpacked forward pass.
+
+</details>
+
+**Q4.** How many parameters does a rank-$r$ LoRA adapter add to a single linear layer $W_0 \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$, and what fraction of $W_0$ is that when $d_{\text{in}} = d_{\text{out}} = 4096$ and $r = 16$?
+
+<details>
+<summary>Answer</summary>
+
+It adds $r(d_{\text{in}} + d_{\text{out}})$ parameters: $16 \times (4096 + 4096) = 131{,}072$, compared to $4096^2 = 16{,}777{,}216$ in $W_0$—just $131{,}072 / 16{,}777{,}216 = 0.78\%$ ($2r / d = 32 / 4096$).
+
+</details>
+
+**Q5.** What goes wrong if you initialize both LoRA matrices $A$ and $B$ to zero, versus initializing both randomly with Kaiming uniform?
+
+<details>
+<summary>Answer</summary>
+
+If both $A = 0$ and $B = 0$, the chain-rule gradients $\partial\mathcal{L}/\partial B \propto g(Ax)^\top$ and $\partial\mathcal{L}/\partial A \propto (B^\top g)x^\top$ are both identically zero, trapping the adapter permanently at zero. If both are random, $\Delta W = \frac{\alpha}{r}BA \ne 0$ at step 0, injecting random noise that corrupts the pre-trained base model before training starts.
+
+</details>
+
+**Q6.** Why does applying LoRA to `Q/K/V/O + FFN` usually beat applying LoRA to `Q/V` only?
+
+<details>
+<summary>Answer</summary>
+
+Attention `Q/V` projections account for only a small slice of a Transformer block's parameters and representational routing; adding `K/O` and especially the FFN (`up_proj`, `down_proj`, `gate_proj`) lets the low-rank updates directly reshape the block's nonlinear feature transformations and final residual stream before `lm_head`.
+
+</details>
+
+**Q7.** Why does adapter merging (`W_merged = W_0 + (alpha / r) * (B @ A)`) produce zero extra inference FLOPs and match the unmerged LoRA output to floating-point precision?
+
+<details>
+<summary>Answer</summary>
+
+Because there is no activation function between $A$ and $B$, linearity guarantees $W_0 x + \frac{\alpha}{r} B(Ax) = (W_0 + \frac{\alpha}{r}BA)x$. Folding the product into $W_{\text{merged}}$ once after training turns the two-branch module back into a single standard `nn.Linear` matrix multiply.
+
+</details>
+
+**Q8.** When should a production team choose multi-adapter hot-swapping over adapter merging?
+
+<details>
+<summary>Answer</summary>
+
+When serving many distinct specialized tasks or customer tenants on top of the same base model. Storing one shared frozen base model plus $K$ tiny unmerged adapters uses almost the same VRAM as a single model, whereas storing $K$ merged full checkpoints multiplies memory usage by $K$.
+
+</details>
+
+**Q9.** What geometric limitation of standard LoRA does DoRA address?
+
+<details>
+<summary>Answer</summary>
+
+Standard LoRA couples weight magnitude and direction updates inside a single low-rank additive matrix $\Delta W = \frac{\alpha}{r}BA$. DoRA explicitly separates a learnable per-output-channel magnitude vector $m$ from a unit-norm directional matrix updated by LoRA, matching full fine-tuning's update geometry more closely.
+
+</details>
+
+**Q10.** How does QLoRA fit a 65B-parameter fine-tuning job onto a single 48 GB GPU without losing 16-bit adapter precision?
+
+<details>
+<summary>Answer</summary>
+
+QLoRA quantizes the *frozen* base weights $W_0$ to 4-bit NormalFloat (NF4) with double quantization (roughly 0.5 bytes/param instead of 2 bytes/param), dequantizes blocks temporarily to bf16 during matrix multiplication, and keeps all trainable LoRA $A, B$ weights, gradients, and optimizer states in 16-bit/32-bit precision.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m58" />
+
+## Next steps
+
+- Sharpen your mastery with 25 graded coding, debugging, and prediction problems in [58. Supervised fine-tuning and LoRA — Exercises](/llms/58-sft-and-lora/exercises/).
+- Build and benchmark the *LoRA SFT & Adapter-Merge Studio* end to end in [58. Supervised fine-tuning and LoRA — Mini-project](/llms/58-sft-and-lora/project/).
+- Bookmark formulas, masking rules, rank-budget math, and `peft` mappings on the [58. Supervised fine-tuning and LoRA — Cheat sheet](/llms/58-sft-and-lora/cheatsheet/).
+- Continue to [59. Alignment, reward modeling and DPO](/llms/59-alignment-and-dpo/) to align your SFT assistant with human preferences.

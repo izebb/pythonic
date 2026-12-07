@@ -1,0 +1,1118 @@
+---
+title: "53. Tokenization from scratch"
+description: Build a byte-level BPE tokenizer from scratch with regex pre-tokenization, special tokens, WordPiece and Unigram comparisons, and diagnostics for fertility, Unicode NFC/NFD traps, and LLM blind spots.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+Welcome to Part 7. Before a Transformer can look up a single embedding vector (Module 54) or compute a single attention weight (Module 55), it hits an awkward wall: neural networks only multiply floating-point numbers, never Python strings. You might think converting text into integers is a boring preprocessing detail. It is not. **Tokenization** silently decides how much text fits inside a context window, how fast quadratic $O(T^2)$ self-attention runs, how fairly a model bills English versus accented or non-Latin scripts, and why even frontier LLMs stumble when asked to count the `"r"`s in `"strawberry"` or add two 6-digit numbers.
+
+In this module you will build a complete, lossless **byte-level Byte Pair Encoding (BPE)** tokenizer from scratch in pure Python, test every design choice on real course data, and diagnose the subtle traps that bite production LLM pipelines.
+
+## What you will learn
+
+- Diagnose why character-level tokenizers blow up sequence length and why word-level tokenizers suffer **out-of-vocabulary (OOV)** failure on typos, inflections, and new domains.
+- Use **UTF-8** bytes as a universal 256-symbol base alphabet that guarantees **round-trip losslessness** (`decode(encode(text)) == text`) with zero `<UNK>` tokens on any Unicode string.
+- Apply GPT-style **regex pre-tokenization** so subword merges never glue punctuation or unrelated words together.
+- Implement **Byte Pair Encoding (BPE)** training, deterministic tie-breaking, lowest-rank **merge table** encoding, and safe **special token** handling (`<|bos|>`, `<|eos|>`, `<|pad|>`).
+- Contrast BPE against **WordPiece** (likelihood-ratio scoring) and **Unigram / SentencePiece** (top-down pruning with **Viterbi segmentation**).
+- Audit real-world tokenizer pathologies: **compression ratio**, **tokenizer fertility**, **Unicode normalization (NFC vs. NFD)** drift, **leading-space asymmetry**, and character-counting or arithmetic blind spots.
+
+## Prerequisites
+
+- Classical NLP preprocessing and bag-of-words baselines: [41. NLP fundamentals](/machine-learning/41-nlp-fundamentals/).
+- Entropy, cross-entropy, and mutual information intuition: [50. Information theory for machine learning](/foundations-deep-dive/50-information-theory/).
+- Python strings, regexes, and Unicode basics: [02. Strings and text](/python-foundations/02-strings-and-text/).
+- The course datasets `data/reviews.csv`, `data/products.csv`, `data/messy_names.txt`, and `data/logs/app.log`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one setup block for the lesson page. It loads the four text-rich course datasets you will inspect and tokenize across the concepts and worked examples.
+
+```python
+from collections import Counter
+import re
+import unicodedata
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+np.set_printoptions(precision=4, suppress=True)
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 3)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv")
+with open("data/messy_names.txt", encoding="utf-8") as fh:
+    messy_names = [line.rstrip("\n") for line in fh]
+with open("data/logs/app.log", encoding="utf-8") as fh:
+    log_lines = [line.rstrip("\n") for line in fh]
+```
+
+### Why raw text fails: character-level vs. word-level vs. subword
+
+Suppose you have 3,000 customer reviews in `data/reviews.csv` and you need to turn every string into a list of integers `list[int]` for a language model. What is the simplest scheme you could possibly invent?
+
+Two obvious extremes come to mind right away:
+
+1. **Character-level:** give every distinct character its own integer ID (`'a' -> 0`, `'b' -> 1`, ...). Your vocabulary stays tiny (~70–100 symbols for ASCII English), and typos like `"batery"` or `"qualty"` never crash the lookup.
+2. **Word-level:** split on whitespace and assign every distinct word an integer ID (`'quality' -> 412`). Sequences become $5\times$ shorter than character sequences!
+
+So why does *neither* extreme power modern LLMs?
+
+<Aside type="tip" title="Pause and predict">
+Suppose an average review is 90 characters long (about 16 words). If self-attention compute scales quadratically as $O(T^2)$ with sequence length $T$, roughly how many times more attention work does character-level encoding require compared to word-level encoding? And on the flip side, what happens to a word-level lookup table trained on `data/reviews.csv` when a customer writes `"definately"`, `"CHARGE."`, or a brand-new product name `"Ultrabook"`?
+</Aside>
+
+Both extremes break on opposite ends of the same trade-off:
+
+- **Character-level stretches $T$ too far.** Going from $T = 16$ words to $T = 90$ characters multiplies $T^2$ by $(90/16)^2 \approx 31.6\times$! Worse, the model must waste early layers just spelling out basic English words like `"the"` and `"quality"` from raw letters.
+- **Word-level explodes vocabulary $V$ and leaks information through `<UNK>`.** Every spelling variant (`"run"`, `"runs"`, `"running"`, `"ran"`), every capitalization (`"QUALITY"`, `"Quality"`), every punctuation attachment (`"great."`, `"great!"`), and every typo (`"recieved"`, `"qualty"`) demands a separate slot in the embedding table. Anything unseen at test time becomes **out-of-vocabulary (OOV)** and collapses into a single `<UNK>` ID—erasing the difference between `"Ultrabook"` and `"defective"`.
+
+**Subword tokenization** threads the needle. Keep common words (`" quality"`, `" price"`) as single whole tokens so $T$ stays short, while breaking rare words, inflections, and typos into reusable chunks (`["rec", "iev", "ed"]` or `["Ultra", "book"]`) so the vocabulary stays bounded (typically $V \in [32\,000, 128\,000]$) and nothing ever turns into `<UNK>`.
+
+```mermaid
+flowchart TD
+    Q["How should we turn raw text into integer IDs?"]
+    Q --> C["Character-level"]
+    Q --> W["Word-level"]
+    Q --> S["Subword (Byte-level BPE)"]
+
+    C --> C1["Tiny vocab (V ~ 100)"]
+    C1 --> C2["Huge sequence length T -> O(T^2) attention blowup"]
+
+    W --> W1["Short sequence length T"]
+    W1 --> W2["Huge vocab V + OOV <UNK> on typos & new words"]
+
+    S --> S1["256 base UTF-8 bytes -> 0% OOV guaranteed"]
+    S1 --> S2["Frequent words = 1 token; rare words = reusable pieces"]
+    S2 --> S3["Sweet spot: bounded V and compact T"]
+```
+
+| Strategy | Typical vocab size $V$ | Relative seq. length $T$ | OOV rate | Handles typos & new scripts? |
+|---|---:|---:|---:|---|
+| Character-level (Unicode) | $100$–$150\,000$ | Very long ($1.0\times$ chars) | Low (still OOV on unseen code points) | Splits into chars, wastes context |
+| Word-level (whitespace) | $100\,000$–$1\,000\,000+$ | Short ($\approx 0.18\times$ chars) | High on typos, slang, new domains | No—collapses to `<UNK>` |
+| **Byte-level subword (BPE)** | **$32\,000$–$128\,000$** | **Compact ($\approx 0.25\times$ chars)** | **$0\%$ (exact lossless)** | **Yes—falls back cleanly to raw bytes** |
+
+### UTF-8 and the 256-brick universal byte alphabet
+
+Even a character-level tokenizer has a hidden trap: Unicode defines over 150,000 characters across Latin, Cyrillic, Arabic, CJK, math symbols, and emoji. If your character vocabulary only saw ASCII reviews during training, a single `★` or `👍` still triggers `<UNK>`.
+
+How can we shrink the base alphabet to a tiny, fixed set that can express *every possible Python string in existence* without a single `<UNK>`?
+
+Look one layer below Unicode characters: **UTF-8 bytes**. **UTF-8** encodes every Unicode code point into $1$ to $4$ bytes, and every byte is an integer in `0..255`. Think of those 256 byte values as a **universal 256-brick alphabet**: just as every LEGO sculpture—castle, spaceship, or smiley face—ultimately reduces to a finite catalog of base bricks, *every* string in English, Vietnamese, Turkish, Python source code, or emoji decomposes cleanly into bytes `0..255`.
+
+<Aside type="tip" title="Pause and predict">
+How many UTF-8 bytes do `"A"`, `"é"`, `"€"`, and `"👍"` each occupy? And what about `"José"` (4 composed characters) versus `"Jose\u0301"` (the letter `e` followed by a separate combining accent mark)?
+</Aside>
+
+Let's inspect the exact UTF-8 byte layouts in Python:
+
+```python
+samples = ["A", "é", "€", "👍", "José", "Jose\u0301"]
+for text in samples:
+    raw = text.encode("utf-8")
+    print(f"{text!r:10s} chars={len(text)} bytes={len(raw)} ids={list(raw)}")
+```
+
+```text title="Output"
+'A'        chars=1 bytes=1 ids=[65]
+'é'        chars=1 bytes=2 ids=[195, 169]
+'€'        chars=1 bytes=3 ids=[226, 130, 172]
+'👍'        chars=1 bytes=4 ids=[240, 159, 145, 141]
+'José'     chars=4 bytes=5 ids=[74, 111, 115, 195, 169]
+'José'    chars=5 bytes=6 ids=[74, 111, 115, 101, 204, 129]
+```
+
+Notice two huge consequences right away:
+
+1. **Zero OOV forever:** Starting a tokenizer with `vocab = {i: bytes([i]) for i in range(256)}` guarantees **round-trip losslessness** (`decode(encode(s)) == s`) for every valid UTF-8 string—including emoji, typos, HTML entities, and rare accents.
+2. **A subtle cost disparity:** Plain ASCII (`'A'`) costs 1 byte, accented Latin (`'é'`) costs 2 bytes, currency symbols (`'€'`) cost 3 bytes, and emoji (`'👍'`) cost 4 bytes. Notice too that `'José'` (5 bytes) and `'Jose\u0301'` (6 bytes) look identical on screen yet produce *different* byte streams—a trap we will audit directly on `data/messy_names.txt`.
+
+### Regex pre-tokenization: invisible fence lines
+
+Now suppose you start with raw UTF-8 bytes and merge the most frequent adjacent byte pairs across a whole corpus of reviews. Stop and ask: *what is the very first thing raw BPE will merge if you don't stop it?*
+
+In English prose, periods, commas, and spaces sit right next to common letters (`"e."`, `"s."`, `"y. "`, `". The "`). Without guardrails, raw BPE happily glues punctuation onto the ends of words, creating separate vocabulary stamps for `"dog"`, `"dog."`, `"dog,"`, `"dog!"`, and `"dog?"`! That wastes precious vocabulary slots on redundant punctuation copies and forces the model to re-learn that `"dog."` means the same thing as `"dog"`.
+
+GPT-2, GPT-4, and Llama solve this with **pre-tokenization**: before counting byte pairs or encoding text, a regular expression slices the string into isolated chunks. Picture pre-tokenization as drawing **invisible fence lines** around words, contractions, digits, punctuation, and whitespace—BPE is free to carve merges *inside* each fenced yard, never *across* a fence.
+
+<Aside type="tip" title="Pause and predict">
+When a GPT-style regex pre-tokenizer splits `"Chef's Knife Set! 123456"`, which pieces stay together and where do the invisible fence lines fall? Where does the space before `"Knife"` go—attached to `"Chef's"` or attached to `"Knife"`?
+</Aside>
+
+Let's define a compact, GPT-4-inspired pre-tokenization regex using Python's built-in `re` module and test that it partitions every string losslessly (`"".join(PRETOKEN_RE.findall(s)) == s`):
+
+```python
+PRETOKEN_RE = re.compile(
+    r"'(?:s|t|re|ve|m|ll|d|S|T|RE|VE|M|LL|D)"  # English contractions
+    r"| ?[^\W\d_]+"  # optional leading space + Unicode letters
+    r"| ?\d{1,3}"  # optional leading space + 1-to-3 digit chunks
+    r"| ?[^\s\w]+"  # optional leading space + punctuation / symbols
+    r"| ?_+"  # optional leading space + underscores
+    r"|\s+(?!\S)"  # trailing whitespace runs
+    r"|\s+"  # any remaining whitespace
+)
+
+for phrase in ["Chef's Knife Set! 123456", "  josé  GARCÍA ", "Café — 5★ 👍"]:
+    chunks = PRETOKEN_RE.findall(phrase)
+    assert "".join(chunks) == phrase
+    print(f"{phrase!r:28s} -> {chunks}")
+```
+
+```text title="Output"
+"Chef's Knife Set! 123456"   -> ['Chef', "'s", ' Knife', ' Set', '!', ' 123', '456']
+'  josé  GARCÍA '            -> [' ', ' josé', ' ', ' GARCÍA', ' ']
+'Café — 5★ 👍'                -> ['Café', ' —', ' 5', '★', ' 👍']
+```
+
+Look closely at three smart design choices packed into those seven lines:
+
+1. **Leading spaces attach to the following word** (`' Knife'`, `' Set'`). That eliminates standalone `' '` tokens between every pair of words, cutting sequence length nearly in half—at the cost of **leading-space asymmetry** (`'quality'` vs. `' quality'`).
+2. **Digits split into 1–3 digit chunks** (`' 123'`, `'456'`), matching GPT-4's `cl100k_base` design so a tokenizer never wastes vocabulary on random 5-digit order IDs while still keeping 100s and years compact.
+3. **Every Unicode character matches some branch** (`[^\W\d_]` letters, `\d` digits, `_`, `\s` whitespace, or `[^\s\w]` punctuation/symbols/combining marks), so joining the chunks always reproduces the exact input string.
+
+### Byte Pair Encoding (BPE): carving shorthand stamps
+
+With our 256-brick UTF-8 base alphabet and regex fence lines in place, how do we actually compress a corpus?
+
+Think of **Byte Pair Encoding (BPE)** as **carving custom rubber shorthand stamps** for a printing press. You start with 256 individual single-byte stamps (`0..255`). You scan every pre-tokenized chunk in your training corpus, count every adjacent pair of stamps `(a, b)`, and find the single pair that appears most often—say `('h', 'e')`. You carve a brand-new stamp `256 = 'he'`, record `(104, 101) -> 256` in your **merge table**, and stamp `256` everywhere `(104, 101)` occurred. Then you recount and repeat $M$ times until your vocabulary reaches $V = 256 + M$.
+
+Wait: what if two pairs tie for the highest count? If you break ties arbitrarily (for example depending on hash iteration order), two runs could produce different vocabularies. Always break ties deterministically—here by choosing the lexicographically smallest `(a, b)` tuple:
+
+$$
+(a^*, b^*) = \arg\min_{(a, b)} \big(-\text{count}(a, b),\; a,\; b\big)
+$$
+
+And now comes the single most important subtlety in BPE—the one that trips up almost every first-time implementation:
+
+<Aside type="tip" title="Pause and predict">
+Suppose your trained merge table has four rules in rank order: rank 256 merges `'a'+'b' -> 'ab'`, rank 257 merges `'b'+'c' -> 'bc'`, rank 258 merges `'c'+'d' -> 'cd'`, and rank 259 merges `'a'+'bc' -> 'abc'`. When encoding the unseen string `"abcd"`, what does **greedy longest-match** from the left produce (`['abc', 'd']`) versus **lowest-rank merge-priority BPE** (`['ab', 'cd']`)? Why must a BPE encoder follow training rank order?
+</Aside>
+
+During **encoding**, you must **not** greedily grab the longest matching token from the vocabulary! Instead, for each pre-tokenized chunk, you start from raw UTF-8 byte IDs and repeatedly find the adjacent pair currently present in the chunk that has the **lowest merge rank** (earliest creation ID in `merges`), replace all non-overlapping occurrences of that pair with its merged ID, and repeat until no adjacent pair exists in `merges`. Replaying merges in training rank order ensures that test-time segmentation matches the exact sequence of merges the language model saw during training.
+
+```mermaid
+flowchart LR
+    subgraph Train["Training (Offline, once)"]
+        T1["Corpus -> Regex chunks"] --> T2["Count unique chunk freqs"]
+        T2 --> T3["Count adjacent pairs (a, b)"]
+        T3 --> T4["Pick max-freq pair (min tuple tie-break)"]
+        T4 --> T5["Mint new_id = 256 + step; update chunks"]
+        T5 -->|"Repeat M merges"| T3
+    end
+
+    subgraph Encode["Encoding (Online, per prompt)"]
+        E1["Split special tokens safely"] --> E2["Regex pre-tokenize normal text"]
+        E2 --> E3["Convert each chunk to UTF-8 bytes"]
+        E3 --> E4["Find adjacent pair with LOWEST rank in merges"]
+        E4 --> E5["Replace pair with merged ID"]
+        E5 -->|"Until no pair in merges"| E4
+    end
+
+    Train -->|"Ordered merge table"| Encode
+```
+
+What about **special tokens** such as `<|bos|>` (beginning of sequence), `<|eos|>` (end of sequence), and `<|pad|>` (batch padding)? They are *not* learned from byte frequencies—you register them after BPE merges with IDs starting at `256 + M`. Before running regex pre-tokenization on an input string, you split the string around any *allowed* special tokens using a compiled regex so `<|eos|>` becomes a single integer ID instead of being shredded into `['<', '|', 'e', 'os', '|', '>']`.
+
+Crucially, in production APIs you expose an `allowed_special` toggle: if a user writes the literal string `"Do not emit <|eos|> here"` in a chat prompt, disallowing or ignoring unapproved special tokens prevents prompt-injection attacks from prematurely terminating generation!
+
+### WordPiece, Unigram, and SentencePiece compared
+
+BPE is the engine behind GPT-2, GPT-4 (`tiktoken`), Llama 3, and Qwen—but it is not the only subword family you will encounter in production models. Why did BERT choose **WordPiece** and why did T5, ALBERT, and early Llama choose **Unigram / SentencePiece**?
+
+- **BPE (bottom-up, raw frequency):** merges the pair $(a, b)$ with the largest raw count $\text{freq}(a, b)$. Simple, fast, and heavily compresses ubiquitous strings, though common letters (`'e'`, `'r'`, `'i'`) can dominate early merges even when they do not strongly belong together.
+- **WordPiece (bottom-up, likelihood-ratio / PMI):** instead of raw pair count, WordPiece scores each adjacent pair by how much more often $(a, b)$ appears together than expected by chance if $a$ and $b$ were independent:
+
+$$
+\text{score}_{\text{WP}}(a, b) = \frac{\text{freq}(a, b)}{\text{freq}(a)\,\text{freq}(b)}
+$$
+
+Recall **pointwise mutual information** from [module 50](/foundations-deep-dive/50-information-theory/): $\text{PMI}(a, b) = \log \frac{P(a, b)}{P(a)P(b)}$. Because $\text{score}_{\text{WP}}(a, b) \propto \exp(\text{PMI}(a, b))$, WordPiece rewards pairs that *mutually predict each other* (like `'q'` + `'u'` or `'W'` + `'A'` in `WARNING`) over pairs whose pieces just happen to be everywhere (`'e'` + `'r'`). At inference time, WordPiece uses greedy longest-match-first within each word, prefixing continuation pieces with `##` (for example `["play", "##ing"]`).
+- **Unigram language model (top-down, EM pruning):** flips BPE upside down! Start with a *huge* seed vocabulary of candidate substrings, assign each subword $x_i$ a unigram probability $P(x_i)$, and compute the most probable segmentation of every word using **Viterbi segmentation** (dynamic programming maximizing $\prod_i P(x_i)$). Then compute how much corpus log-likelihood $\mathcal{L} = \sum_{s} \log P(s)$ would drop if each token were deleted, prune the bottom 10–20% least-useful tokens, re-estimate probabilities via EM, and repeat until reaching target size $V$. Because Unigram assigns explicit probabilities to *multiple* valid segmentations, it even supports **subword regularization** (sampling alternate splits during training to make models robust to typos).
+- **SentencePiece (framework, not a separate algorithm):** treats the raw input as a stream of Unicode characters where space becomes an explicit printable marker `▁` (`U+2581`), eliminating language-specific whitespace pre-tokenizers (critical for Chinese and Japanese). SentencePiece can run *either* Unigram or BPE underneath.
+
+| Algorithm | Direction | Training objective | Inference decoding | Prominent models |
+|---|---|---|---|---|
+| **Byte-level BPE** | Bottom-up (merge) | Max raw pair count $\text{freq}(a, b)$ | Lowest-rank merge priority | GPT-2, GPT-4, Llama 3, Qwen |
+| **WordPiece** | Bottom-up (merge) | Max $\frac{\text{freq}(a, b)}{\text{freq}(a)\,\text{freq}(b)}$ | Greedy longest-match (`##` prefix) | BERT, DistilBERT, Electra |
+| **Unigram** | Top-down (prune) | Maximize corpus $\sum \log P(x)$ via EM | Viterbi dynamic programming | T5, ALBERT, XLNet, mBART |
+| **SentencePiece** | Framework (BPE or Unigram) | Language-agnostic `▁` space marker | Depends on BPE vs. Unigram backend | Llama 1/2 (BPE), T5 (Unigram), Gemma |
+
+### Tokenizer diagnostics: compression ratio, fertility, and Unicode traps
+
+How do you measure whether a tokenizer is actually *good*—especially when your users don't all write clean American English prose? Two numbers tell most of the story:
+
+1. **Compression ratio (bytes per token):**
+
+$$
+\text{Compression Ratio} = \frac{\text{Total UTF-8 bytes}}{\text{Total emitted tokens}}
+$$
+
+Higher is better. Raw bytes have a compression ratio of $1.0$; a well-trained English LLM tokenizer typically reaches $3.5$–$4.5$ bytes per token.
+
+2. **Tokenizer fertility (tokens per word):**
+
+$$
+\text{Fertility} = \frac{\text{Total emitted tokens}}{\text{Total whitespace-delimited words}}
+$$
+
+Think of **fertility** as **how many LEGO bricks a language needs to build one word**. A fertility of $1.1$ means almost every word is a single brick; a fertility of $6.4$ means each word shatters into six tiny bricks! High fertility hurts you three ways at once: it shrinks your effective context window by $6\times$, slows autoregressive generation by $6\times$ (models emit one token per forward pass), and bills API users $6\times$ more per sentence.
+
+And watch out for **Unicode normalization (NFC vs. NFD)**:
+
+- In **NFC** (Composed), `"é"` is a single code point `U+00E9` (2 UTF-8 bytes).
+- In **NFD** (Decomposed, common on macOS filenames and copied PDFs), `"e\u0301"` is *two* code points: ASCII `'e'` plus combining acute accent `U+0301` (3 UTF-8 bytes).
+
+To human eyes, `"José García"` and `"José García"` are identical. To a byte-level regex tokenizer, the NFD combining mark is *not* a letter, so it slices `"José"` right in half into `['Jose', '́']`, inflating token count and breaking exact matching unless you normalize with `unicodedata.normalize("NFC", text)` first!
+
+### Why tokenizers create real-world LLM blind spots
+
+Because an LLM *never* sees raw characters—only opaque token IDs—tokenization directly causes several famous LLM quirks:
+
+1. **Leading-space asymmetry:** `"quality"` (at the start of a string) and `" quality"` (mid-sentence) receive completely different token IDs. If a prompt template accidentally drops or adds a trailing space before generation, the model's next-token probabilities shift noticeably.
+2. **Character counting (`"strawberry"`):** A tokenizer might split `"strawberry"` into `["str", "aw", "berry"]` or `["st", "raw", "b", "er", "ry"]`. The model receives integer IDs like `[412, 891, 1024]`, not ten individual letters—counting how many `"r"`s sit inside token `1024` requires memorized spelling knowledge rather than direct character inspection.
+3. **Multi-digit arithmetic:** Splitting `123456` into `['123', '456']` (or `['12', '345', '6']` depending on corpus merges) breaks column alignment! Adding `123456 + 7890` requires aligning ones with ones and tens with tens—easy when digits are single tokens, awkward when numbers are chunked into arbitrary 2- or 3-digit blocks.
+4. **Domain shift & code/log fragmentation:** A tokenizer trained on English product reviews compresses reviews cleanly ($\approx 1.8$ tokens/word), yet shatters structured API logs (`172.16.4.9 POST /api/v1/predict`) or accented names into $6$–$9$ tokens per whitespace word.
+
+---
+
+## Worked examples
+
+### Example 1 — Benchmark character-level vs. word-level tokenization on reviews
+
+**Goal:** Quantify the exact sequence-length vs. OOV trade-off between character-level and word-level tokenizers on an 80/20 split of `data/reviews.csv` and verify how typos and domain shift break word-level vocabularies.
+
+#### Step 1 — Split reviews and build character and word vocabularies
+
+Train both vocabularies strictly on the first 2,400 reviews and evaluate on the held-out 600 reviews (plus `data/products.csv` as a domain-shift test).
+
+```python
+train_reviews = reviews["text"].iloc[:2400].tolist()
+test_reviews = reviews["text"].iloc[2400:].tolist()
+product_names = products["product"].tolist()
+
+char_vocab = sorted({ch for text in train_reviews for ch in text})
+word_vocab = sorted({w for text in train_reviews for w in text.split()})
+char_set = set(char_vocab)
+word_set = set(word_vocab)
+
+print(f"Train reviews: {len(train_reviews):,} | Test reviews: {len(test_reviews):,}")
+print(f"Char vocab size: {len(char_vocab):,} | Word vocab size: {len(word_vocab):,}")
+```
+
+```text title="Output"
+Train reviews: 2,400 | Test reviews: 600
+Char vocab size: 72 | Word vocab size: 728
+```
+
+Already notice the scale difference on this compact review corpus: the character vocabulary needs only 72 symbols, while naive whitespace words already take 728 entries (more than $10\times$ larger) because punctuation and uppercase variants (`"GREAT!"`, `"great."`, `"great"`) each claim a separate ID.
+
+#### Step 2 — Measure sequence lengths, $O(T^2)$ attention cost, and OOV rates
+
+Now compare average sequence length $T$, quadratic attention cost ratio $(T_{\text{char}} / T_{\text{word}})^2$, and OOV rate on held-out reviews versus out-of-domain product catalog names.
+
+```python
+test_chars = [ch for text in test_reviews for ch in text]
+test_words = [w for text in test_reviews for w in text.split()]
+oov_test_words = [w for w in test_words if w not in word_set]
+
+prod_words = [w for name in product_names for w in name.split()]
+oov_prod_words = [w for w in prod_words if w not in word_set]
+
+mean_char_len = len(test_chars) / len(test_reviews)
+mean_word_len = len(test_words) / len(test_reviews)
+attn_ratio = (mean_char_len / mean_word_len) ** 2
+
+print(f"Mean test length: {mean_char_len:.1f} chars vs {mean_word_len:.1f} words")
+print(f"Quadratic O(T^2) attention multiplier (char/word): {attn_ratio:.1f}x")
+print(
+    f"Word OOV on test reviews: {len(oov_test_words)}/{len(test_words)} "
+    f"({len(oov_test_words) / len(test_words):.2%})"
+)
+print(
+    f"Word OOV on products.csv: {len(oov_prod_words)}/{len(prod_words)} "
+    f"({len(oov_prod_words) / len(prod_words):.2%})"
+)
+print("Sample test OOV tokens:", sorted(set(oov_test_words))[:8])
+```
+
+```text title="Output"
+Mean test length: 90.1 chars vs 16.1 words
+Quadratic O(T^2) attention multiplier (char/word): 31.3x
+Word OOV on test reviews: 19/9667 (0.20%)
+Word OOV on products.csv: 82/89 (92.13%)
+Sample test OOV tokens: ['BROKE', 'CHARGE.', 'EVEN', 'FOREVER', "I'D", 'MINE', 'NOTCH.', 'ORDER']
+```
+
+Look at those two numbers side by side: character-level sequences force **$31.3\times$ more attention work** than word-level sequences, yet a word-level vocabulary trained on 2,400 reviews fails on **92.13%** of words the instant you feed it `data/products.csv`—and even in-domain it drops shouted or punctuated words like `'BROKE'`, `'CHARGE.'`, and `"I'D"` into `<UNK>`.
+
+**Common mistakes:**
+
+- Evaluating OOV rate on the *training* split instead of a held-out or shifted split—training OOV is always $0\%$ by definition.
+- Comparing character and word sequence lengths linearly ($5.6\times$) and forgetting that standard Transformer self-attention scales as $O(T^2)$ ($31.3\times$).
+
+---
+
+### Example 2 — Train byte-level BPE on reviews and sweep vocabulary size
+
+**Goal:** Implement a fast, deterministic byte-level BPE trainer and encoder from scratch, sweep vocabulary size from $V = 256$ to $V = 756$ on `data/reviews.csv`, plot the compression curve, and verify 100% lossless round-trip on unseen Unicode text.
+
+#### Step 1 — Implement weighted-chunk BPE training, encoding, and decoding
+
+Instead of rescanning all 2,400 full review strings on every merge step, count unique pre-tokenized byte chunks once (`Counter[tuple[int, ...]]`). Updating only the unique chunks that contain the winning pair makes training hundreds of merges take fractions of a second in pure Python.
+
+```python
+def merge_sequence(
+    seq: tuple[int, ...], pair: tuple[int, int], new_id: int
+) -> tuple[int, ...]:
+    """Replace all non-overlapping occurrences of pair with new_id."""
+    p0, p1 = pair
+    out: list[int] = []
+    i = 0
+    n = len(seq)
+    while i < n:
+        if i + 1 < n and seq[i] == p0 and seq[i + 1] == p1:
+            out.append(new_id)
+            i += 2
+        else:
+            out.append(seq[i])
+            i += 1
+    return tuple(out)
+
+
+def train_bpe(
+    texts: list[str],
+    num_merges: int,
+    pattern: re.Pattern[str] | None = PRETOKEN_RE,
+) -> tuple[dict[tuple[int, int], int], dict[int, bytes]]:
+    """Train deterministic byte-level BPE with lexicographic tie-breaking."""
+    chunk_freqs: Counter[tuple[int, ...]] = Counter()
+    for text in texts:
+        chunks = pattern.findall(text) if pattern is not None else [text]
+        for chunk in chunks:
+            if chunk:
+                chunk_freqs[tuple(chunk.encode("utf-8"))] += 1
+
+    merges: dict[tuple[int, int], int] = {}
+    vocab: dict[int, bytes] = {i: bytes([i]) for i in range(256)}
+
+    for step in range(num_merges):
+        pair_counts: Counter[tuple[int, int]] = Counter()
+        for seq, freq in chunk_freqs.items():
+            for a, b in zip(seq, seq[1:]):
+                pair_counts[(a, b)] += freq
+        if not pair_counts:
+            break
+        best_pair = min(pair_counts, key=lambda p: (-pair_counts[p], p))
+        new_id = 256 + step
+        merges[best_pair] = new_id
+        vocab[new_id] = vocab[best_pair[0]] + vocab[best_pair[1]]
+
+        updated: Counter[tuple[int, ...]] = Counter()
+        p0 = best_pair[0]
+        for seq, freq in chunk_freqs.items():
+            if len(seq) >= 2 and p0 in seq:
+                seq = merge_sequence(seq, best_pair, new_id)
+            updated[seq] += freq
+        chunk_freqs = updated
+
+    return merges, vocab
+
+
+def encode_chunk(chunk_bytes: bytes, merges: dict[tuple[int, int], int]) -> list[int]:
+    """Encode one byte chunk by repeatedly applying the lowest-rank merge."""
+    ids = tuple(chunk_bytes)
+    while len(ids) >= 2:
+        best_pair: tuple[int, int] | None = None
+        best_rank: int | None = None
+        for pair in zip(ids, ids[1:]):
+            rank = merges.get(pair)
+            if rank is not None and (best_rank is None or rank < best_rank):
+                best_rank = rank
+                best_pair = pair
+        if best_pair is None or best_rank is None:
+            break
+        ids = merge_sequence(ids, best_pair, best_rank)
+    return list(ids)
+
+
+def encode_bpe(
+    text: str,
+    merges: dict[tuple[int, int], int],
+    pattern: re.Pattern[str] | None = PRETOKEN_RE,
+) -> list[int]:
+    """Pre-tokenize text and BPE-encode every chunk."""
+    chunks = pattern.findall(text) if pattern is not None else [text]
+    out: list[int] = []
+    for chunk in chunks:
+        if chunk:
+            out.extend(encode_chunk(chunk.encode("utf-8"), merges))
+    return out
+
+
+def decode_bpe(ids: list[int], vocab: dict[int, bytes]) -> str:
+    """Decode token IDs back to a UTF-8 string."""
+    return b"".join(vocab[i] for i in ids).decode("utf-8", errors="replace")
+
+
+merges_500, vocab_500 = train_bpe(train_reviews, num_merges=500)
+first_eight = [vocab_500[256 + i].decode("utf-8", "replace") for i in range(8)]
+print(f"Trained vocab size: {len(vocab_500)} (256 bytes + {len(merges_500)} merges)")
+print("First 8 learned merges:", first_eight)
+```
+
+```text title="Output"
+Trained vocab size: 756 (256 bytes + 500 merges)
+First 8 learned merges: ['he', ' t', 'er', ' a', ' s', ' i', ' w', 'The']
+```
+
+Look at those first eight carved rubber stamps: `'he'`, `' t'`, `'er'`, `' a'`, `' s'`, `' i'`, `' w'`, and `'The'` (built hierarchically from `'T'` + stamp `'he'`!). That hierarchical composition—early stamps becoming building blocks for later stamps—is why merge-rank order is sacred.
+
+#### Step 2 — Sweep vocabulary size and plot compression vs. sequence length
+
+Because `merges_500` stores merges in exact creation order (`256..755`), slicing prefixes `{p: r for p, r in merges_500.items() if r < 256 + m}` lets us evaluate every vocabulary size from $V = 256$ to $V = 756$ without retraining!
+
+```python
+raw_test_bytes = sum(len(t.encode("utf-8")) for t in test_reviews)
+merge_grid = [0, 25, 50, 100, 150, 200, 300, 400, 500]
+vocab_sizes = [256 + m for m in merge_grid]
+mean_lens: list[float] = []
+comp_ratios: list[float] = []
+
+for m in merge_grid:
+    sub_merges = {p: r for p, r in merges_500.items() if r < 256 + m}
+    tok_counts = [len(encode_bpe(t, sub_merges)) for t in test_reviews]
+    mean_lens.append(float(np.mean(tok_counts)))
+    comp_ratios.append(raw_test_bytes / sum(tok_counts))
+
+for v, ml, cr in zip(vocab_sizes[::2], mean_lens[::2], comp_ratios[::2]):
+    attn_saving = (mean_lens[0] / ml) ** 2
+    print(
+        f"V={v:3d} | mean_len={ml:5.2f} tok | "
+        f"compression={cr:.2f} B/tok | O(T^2) speedup={attn_saving:5.2f}x"
+    )
+
+fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.8))
+axes[0].plot(vocab_sizes, mean_lens, marker="o", color="#1f77b4", lw=2)
+axes[0].set_title("Held-out Sequence Length vs. Vocab Size")
+axes[0].set_xlabel("Vocabulary size V (256 base bytes + merges)")
+axes[0].set_ylabel("Mean tokens per review (T)")
+axes[0].grid(alpha=0.3)
+
+axes[1].plot(vocab_sizes, comp_ratios, marker="s", color="#d95f02", lw=2)
+axes[1].set_title("Compression Ratio (Bytes / Token)")
+axes[1].set_xlabel("Vocabulary size V")
+axes[1].set_ylabel("UTF-8 bytes per token")
+axes[1].grid(alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+V=256 | mean_len=90.08 tok | compression=1.00 B/tok | O(T^2) speedup= 1.00x
+V=306 | mean_len=59.53 tok | compression=1.51 B/tok | O(T^2) speedup= 2.29x
+V=406 | mean_len=43.00 tok | compression=2.09 B/tok | O(T^2) speedup= 4.39x
+V=556 | mean_len=32.31 tok | compression=2.79 B/tok | O(T^2) speedup= 7.77x
+V=756 | mean_len=25.16 tok | compression=3.58 B/tok | O(T^2) speedup=12.82x
+```
+
+<Figure src="generated/llms/53-tokenization/index/fig-01.png" alt="Two-panel line chart on held-out reviews showing mean tokens per review falling sharply from 90.08 at vocabulary size 256 to 25.16 at vocabulary size 756, while compression ratio rises from 1.00 to 3.58 UTF-8 bytes per token with diminishing marginal returns." caption="BPE vocabulary size vs. held-out sequence length and compression ratio on data/reviews.csv (600 test reviews)." />
+
+With just 500 merges ($V = 756$), mean sequence length collapses from `90.08` bytes down to `25.16` tokens—a **$3.58\times$ compression ratio** and a **$12.82\times$ reduction in quadratic $O(T^2)$ attention cost**—and notice the classic diminishing-returns elbow: the first 150 merges already capture more than half the compression gain.
+
+#### Step 3 — Verify 100% lossless round-trip on unseen reviews and Unicode stress strings
+
+Check that every held-out review *and* an out-of-distribution Unicode stress string round-trip without losing a single byte.
+
+```python
+stress_strings = [
+    "Café — 5★ rating! Naïve? 👍",
+    "Björk Guðmundsdóttir & NGUYỄN văn an",
+    "recieved teh qualty batery!!!",
+]
+all_ok = all(
+    decode_bpe(encode_bpe(t, merges_500), vocab_500) == t for t in test_reviews
+)
+stress_ok = all(
+    decode_bpe(encode_bpe(s, merges_500), vocab_500) == s for s in stress_strings
+)
+print(f"600 held-out reviews round-trip exact: {all_ok}")
+print(f"Unicode & typo stress round-trip exact: {stress_ok}")
+```
+
+```text title="Output"
+600 held-out reviews round-trip exact: True
+Unicode & typo stress round-trip exact: True
+```
+
+Zero `<UNK>` tokens, zero lost characters—even on emoji, Icelandic letters, Vietnamese diacritics, and misspelled reviews that never appeared during training.
+
+**Common mistakes:**
+
+- Using `max(pair_counts, key=pair_counts.get)` without a deterministic tie-breaker—two equal-count pairs can flip order depending on dictionary insertion order.
+- Decoding individual tokens with `vocab[i].decode("utf-8")` *before* concatenating bytes! A multi-byte UTF-8 character like `👍` splits across four byte tokens `[240, 159, 145, 141]`; decoding one byte at a time throws `UnicodeDecodeError`, whereas concatenating `b"".join(...)` first decodes cleanly.
+
+---
+
+### Example 3 — Add GPT-style regex pre-tokenization and inspect token structure
+
+**Goal:** Compare raw BPE (no regex fences) against regex-pretokenized BPE on `data/reviews.csv` and `data/products.csv`, and visualize the resulting token length distribution and Zipf rank-frequency curve.
+
+#### Step 1 — Contrast raw BPE vs. regex-pretokenized BPE merges
+
+Train a raw BPE tokenizer (`pattern=None`) on the first 300 reviews and compare its learned merges against our regex-pretokenized tokenizer (`vocab_500`).
+
+```python
+raw_merges, raw_vocab = train_bpe(train_reviews[:300], num_merges=150, pattern=None)
+
+
+def cross_punct_tokens(vocab: dict[int, bytes]) -> list[str]:
+    bad: list[str] = []
+    for tid, raw in vocab.items():
+        if tid < 256:
+            continue
+        s = raw.decode("utf-8", errors="replace")
+        if any(c.isalpha() for c in s) and any(c in ".,!?;:" for c in s):
+            bad.append(s)
+    return bad
+
+
+raw_bad = cross_punct_tokens(raw_vocab)
+reg_bad = cross_punct_tokens(vocab_500)
+print(f"Raw BPE (150 merges) cross-punctuation tokens: {len(raw_bad)}")
+print("  Examples:", raw_bad)
+print(f"Regex BPE (500 merges) cross-punctuation tokens: {len(reg_bad)}")
+```
+
+```text title="Output"
+Raw BPE (150 merges) cross-punctuation tokens: 8
+  Examples: ['. The ', 'e. ', 's.', 's. ', 'y. ', 'e, ', 'y.', 'e. The ']
+Regex BPE (500 merges) cross-punctuation tokens: 0
+```
+
+Without regex fences, BPE immediately mints junk cross-boundary tokens like `'. The '` and `'e. The '` within its very first 150 merges. With regex fences, **zero** tokens glue letters to punctuation across all 500 merges!
+
+#### Step 2 — Plot token byte-length distribution and Zipf token frequency curve
+
+Encode all 600 held-out reviews with our 500-merge regex BPE tokenizer and plot two foundational diagnostics: how long the vocabulary's stamps are in bytes, and whether emitted token frequencies follow a Zipf-like power law.
+
+```python
+encoded_test = [encode_bpe(t, merges_500) for t in test_reviews]
+tok_freq = Counter(tid for seq in encoded_test for tid in seq)
+sorted_counts = np.array(sorted(tok_freq.values(), reverse=True))
+ranks = np.arange(1, len(sorted_counts) + 1)
+
+used_byte_lens = [len(vocab_500[tid]) for tid in tok_freq]
+all_merged_lens = [len(vocab_500[tid]) for tid in range(256, len(vocab_500))]
+
+top5 = [
+    (vocab_500[tid].decode("utf-8", "replace"), cnt)
+    for tid, cnt in tok_freq.most_common(5)
+]
+print(f"Active vocab on test set: {len(tok_freq)}/{len(vocab_500)} tokens")
+print(f"Median merged token length: {np.median(all_merged_lens):.1f} bytes")
+print("Top 5 test tokens:", top5)
+
+fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.8))
+bins = np.arange(1, max(all_merged_lens) + 2) - 0.5
+axes[0].hist(all_merged_lens, bins=bins, color="#2ca02c", edgecolor="white", alpha=0.85)
+axes[0].set_title("Learned Merge Token Lengths (500 Merges)")
+axes[0].set_xlabel("Token length (UTF-8 bytes)")
+axes[0].set_ylabel("Number of merged tokens")
+axes[0].grid(axis="y", alpha=0.3)
+
+axes[1].loglog(ranks, sorted_counts, color="#7570b3", lw=2)
+axes[1].set_title("Test Token Frequency vs. Rank (Log-Log Zipf Curve)")
+axes[1].set_xlabel("Token frequency rank (log scale)")
+axes[1].set_ylabel("Occurrences on 600 test reviews (log scale)")
+axes[1].grid(True, which="both", alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Active vocab on test set: 451/756 tokens
+Median merged token length: 4.0 bytes
+Top 5 test tokens: [('.', 1596), (' is', 362), (' the', 335), (' The', 318), (' it', 243)]
+```
+
+<Figure src="generated/llms/53-tokenization/index/fig-02.png" alt="Two-panel chart: left panel shows a right-skewed histogram of learned merge token lengths peaking around 3 to 5 UTF-8 bytes and extending up to 14 bytes; right panel shows a log-log Zipf-like rank-frequency curve descending smoothly from 1,596 occurrences at rank 1 down to 1 occurrence near rank 451." caption="Token length distribution of the 500 learned merges (left) and Zipf rank-frequency curve on 600 held-out reviews (right)." />
+
+Notice how BPE naturally produces a smooth Zipf-like frequency curve without leaving huge swaths of dead tokens: 451 of 756 tokens are actively used on just 600 short reviews, and the most frequent merged stamps (`' is'`, `' the'`, `' The'`, `' it'`) are complete leading-space English words while punctuation (`'.'`) stays cleanly isolated.
+
+**Common mistakes:**
+
+- Forgetting a fallback branch in a custom regex—if any character is skipped by `re.findall`, your tokenizer silently drops characters and breaks round-trip losslessness. Always test `assert "".join(pattern.findall(s)) == s`.
+
+---
+
+### Example 4 — Handle special tokens safely and prove merge-rank order beats greedy longest-match
+
+**Goal:** Prove with a minimal counterexample why BPE must apply lowest-rank merges rather than greedy longest-match, and build safe special-token encoding (`<|bos|>`, `<|eos|>`, `<|pad|>`) for structured review records.
+
+#### Step 1 — Construct a concrete lowest-rank vs. greedy longest-match counterexample
+
+<Aside type="tip" title="Pause and predict">
+With the tiny 4-rule merge table `('a','b')->256`, `('b','c')->257`, `('c','d')->258`, `('a','bc')->259`, trace `"abcd"` by hand under both algorithms before running the code. Which rule fires first under BPE merge-rank order?
+</Aside>
+
+```python
+toy_merges = {
+    (ord("a"), ord("b")): 256,  # 'ab'  (rank 256)
+    (ord("b"), ord("c")): 257,  # 'bc'  (rank 257)
+    (ord("c"), ord("d")): 258,  # 'cd'  (rank 258)
+    (ord("a"), 257): 259,  # 'abc' (rank 259, length 3!)
+}
+toy_vocab = {i: bytes([i]) for i in range(256)}
+for (left, right), new_id in toy_merges.items():
+    toy_vocab[new_id] = toy_vocab[left] + toy_vocab[right]
+
+
+def encode_greedy_longest(text: str, vocab: dict[int, bytes]) -> list[str]:
+    raw = text.encode("utf-8")
+    valid = set(vocab.values())
+    max_len = max(len(tok) for tok in valid)
+    pieces: list[str] = []
+    i = 0
+    while i < len(raw):
+        for size in range(min(max_len, len(raw) - i), 0, -1):
+            piece = raw[i : i + size]
+            if piece in valid:
+                pieces.append(piece.decode("utf-8"))
+                i += size
+                break
+    return pieces
+
+
+bpe_ids = encode_chunk(b"abcd", toy_merges)
+bpe_pieces = [toy_vocab[i].decode("utf-8") for i in bpe_ids]
+greedy_pieces = encode_greedy_longest("abcd", toy_vocab)
+print("BPE lowest-rank order:", bpe_pieces)
+print("Greedy longest-match :", greedy_pieces)
+```
+
+```text title="Output"
+BPE lowest-rank order: ['ab', 'cd']
+Greedy longest-match : ['abc', 'd']
+```
+
+Look at why they diverge: greedy longest-match spots the 3-byte token `'abc'` at index 0 and immediately consumes it, leaving `'d'` stranded. True BPE checks all adjacent pairs in `['a', 'b', 'c', 'd']`: `('a', 'b')` has rank `256 < 257`, so `'a'` and `'b'` merge *first* into `'ab'`, preventing `'bc'` from ever forming, and then `('c', 'd')` merges into `'cd'`. If your serving tokenizer used greedy longest-match while training used BPE rank order, your model would receive out-of-distribution token IDs!
+
+#### Step 2 — Register special tokens with safe `allowed_special` splitting
+
+Add `<|bos|>`, `<|eos|>`, and `<|pad|>` right after the 500 merges, and support both trusted framing (`allowed_special="all"`) and untrusted user input (`allowed_special="none"`).
+
+```python
+SPECIAL_TOKENS = {
+    "<|bos|>": 756,
+    "<|eos|>": 757,
+    "<|pad|>": 758,
+}
+vocab_with_special = {
+    **vocab_500,
+    **{tid: tok.encode("utf-8") for tok, tid in SPECIAL_TOKENS.items()},
+}
+special_re = re.compile(
+    "(" + "|".join(re.escape(k) for k in SPECIAL_TOKENS) + ")"
+)
+
+
+def encode_with_special(
+    text: str,
+    merges: dict[tuple[int, int], int],
+    special_tokens: dict[str, int],
+    allowed_special: str = "none",
+) -> list[int]:
+    """Encode text while safely guarding special tokens."""
+    if allowed_special == "none":
+        return encode_bpe(text, merges)
+    if allowed_special != "all":
+        raise ValueError("allowed_special must be 'none' or 'all'")
+    ids: list[int] = []
+    for part in special_re.split(text):
+        if not part:
+            continue
+        if part in special_tokens:
+            ids.append(special_tokens[part])
+        else:
+            ids.extend(encode_bpe(part, merges))
+    return ids
+
+
+sample_record = "<|bos|>Great quality!<|eos|>"
+trusted_ids = encode_with_special(
+    sample_record, merges_500, SPECIAL_TOKENS, allowed_special="all"
+)
+untrusted_ids = encode_with_special(
+    sample_record, merges_500, SPECIAL_TOKENS, allowed_special="none"
+)
+print(f"Trusted (allowed='all')  : {len(trusted_ids)} tokens -> {trusted_ids}")
+print(f"Untrusted (allowed='none'): {len(untrusted_ids)} tokens (specials escaped)")
+assert decode_bpe(trusted_ids, vocab_with_special) == sample_record
+assert decode_bpe(untrusted_ids, vocab_with_special) == sample_record
+```
+
+```text title="Output"
+Trusted (allowed='all')  : 5 tokens -> [756, 554, 310, 33, 757]
+Untrusted (allowed='none'): 17 tokens (specials escaped)
+```
+
+Both modes round-trip losslessly, yet only `allowed_special="all"` emits the true control IDs `756` (`<|bos|>`) and `757` (`<|eos|>`). When you concatenate untrusted user text inside a prompt template, encode the template markers with `allowed_special="all"` and the user payload with `allowed_special="none"`!
+
+**Common mistakes:**
+
+- Letting user input flow through `allowed_special="all"`—a malicious user typing `<|eos|>` can prematurely end the model's turn or spoof system-role boundaries.
+- Putting special tokens *into* the BPE training corpus so BPE partially merges `<|` or `|>` with ordinary punctuation.
+
+---
+
+### Example 5 — Compare BPE pair frequency against WordPiece likelihood-ratio scoring on logs
+
+**Goal:** Run one merge-selection step of both BPE and WordPiece on alphabetic words extracted from `data/logs/app.log` to see concretely why WordPiece prioritizes tightly coupled subwords over high-frequency background letters.
+
+#### Step 1 — Count character unigrams and adjacent pairs on `data/logs/app.log`
+
+Extract alphabetic tokens from all 500 lines of `data/logs/app.log` and compute both raw pair frequency $\text{freq}(a, b)$ and WordPiece likelihood-ratio score $\text{freq}(a, b) / (\text{freq}(a)\,\text{freq}(b))$.
+
+```python
+log_word_counts = Counter(
+    word for line in log_lines for word in re.findall(r"[A-Za-z]+", line)
+)
+char_unigrams: Counter[str] = Counter()
+char_pairs: Counter[tuple[str, str]] = Counter()
+
+for word, count in log_word_counts.items():
+    for ch in word:
+        char_unigrams[ch] += count
+    for a, b in zip(word, word[1:]):
+        char_pairs[(a, b)] += count
+
+total_log_words = sum(log_word_counts.values())
+print(f"Unique log words: {len(log_word_counts)} | Total words: {total_log_words:,}")
+```
+
+```text title="Output"
+Unique log words: 114 | Total words: 5,520
+```
+
+#### Step 2 — Rank top candidates under BPE vs. WordPiece scoring
+
+Apply a minimum pair frequency of 20 for WordPiece (preventing 1-off typos from achieving trivially high ratios) and print the top 5 candidates side by side.
+
+```python
+bpe_top5 = sorted(char_pairs.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+wp_scores = {
+    pair: cnt / (char_unigrams[pair[0]] * char_unigrams[pair[1]])
+    for pair, cnt in char_pairs.items()
+    if cnt >= 20
+}
+wp_top5 = sorted(wp_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+
+print("BPE top 5 (raw frequency):")
+for (a, b), cnt in bpe_top5:
+    sc = cnt / (char_unigrams[a] * char_unigrams[b])
+    print(f"  {a + b!r:6s} freq={cnt:4d} | wp_score={sc:.6f}")
+
+print("WordPiece top 5 (likelihood ratio, freq >= 20):")
+for (a, b), sc in wp_top5:
+    print(f"  {a + b!r:6s} freq={char_pairs[(a, b)]:4d} | wp_score={sc:.6f}")
+```
+
+```text title="Output"
+BPE top 5 (raw frequency):
+  'pi'   freq= 771 | wp_score=0.000319
+  'ap'   freq= 742 | wp_score=0.000201
+  'er'   freq= 504 | wp_score=0.000158
+  'IN'   freq= 472 | wp_score=0.002004
+  'FO'   freq= 447 | wp_score=0.001751
+WordPiece top 5 (likelihood ratio, freq >= 20):
+  'WA'   freq=  25 | wp_score=0.029412
+  'AR'   freq=  25 | wp_score=0.018182
+  'GE'   freq= 294 | wp_score=0.002733
+  'ET'   freq= 294 | wp_score=0.002246
+  'ST'   freq=  97 | wp_score=0.002223
+```
+
+Look how starkly the two objectives disagree on the exact same dataset:
+
+- **BPE** grabs `'pi'` (771), `'ap'` (742), and `'er'` (504) because `/api/` and `user` repeat constantly, even though `'e'`, `'r'`, `'a'`, and `'i'` are scattered across dozens of unrelated words.
+- **WordPiece** promotes `'WA'` (`0.0294`) and `'AR'` (`0.0182`) from `WARNING`—and `'GE'`/`'ET'` from `GET`—to the very top because `'W'` almost *never* occurs without `'A'`, giving it a massive likelihood ratio!
+
+**Common mistakes:**
+
+- Running WordPiece scoring without a minimum-count floor: a rare pair occurring once where both characters appear once gets a perfect score of $1 / (1 \times 1) = 1.0$, swamping genuine subwords.
+
+---
+
+### Example 6 — Audit fertility, NFC vs. NFD traps, and LLM blind spots across domains
+
+**Goal:** Measure **fertility** and **byte-cost disparity** across five text regimes (`reviews.csv`, `products.csv`, `messy_names.txt`, 6-digit numbers, and `app.log`), prove how **Unicode NFC vs. NFD** silently breaks tokenization on `data/messy_names.txt`, and demonstrate leading-space asymmetry and `"strawberry"` fragmentation.
+
+#### Step 1 — Inspect NFC vs. NFD drift on `data/messy_names.txt`
+
+<Aside type="tip" title="Pause and predict">
+In `data/messy_names.txt`, lines 8 (`"José García"`) and 13 (`"Zoë O'Brien"`) are stored in NFD form. Before running the code, predict whether the raw NFD lines produce *more* or *fewer* tokens than their NFC counterparts under our regex byte-BPE tokenizer—and why.
+</Aside>
+
+```python
+for idx, raw_name in enumerate(messy_names, start=1):
+    nfc_name = unicodedata.normalize("NFC", raw_name)
+    if raw_name != nfc_name:
+        ids_raw = encode_bpe(raw_name, merges_500)
+        ids_nfc = encode_bpe(nfc_name, merges_500)
+        print(
+            f"Line {idx:2d} NFD: {len(raw_name.encode('utf-8'))}B, "
+            f"{len(ids_raw)} tok | chunks={PRETOKEN_RE.findall(raw_name)}"
+        )
+        print(
+            f"Line {idx:2d} NFC: {len(nfc_name.encode('utf-8'))}B, "
+            f"{len(ids_nfc)} tok | chunks={PRETOKEN_RE.findall(nfc_name)}"
+        )
+```
+
+```text title="Output"
+Line  8 NFD: 15B, 14 tok | chunks=['Jose', '́', ' Garci', '́', 'a']
+Line  8 NFC: 13B, 12 tok | chunks=['José', ' García']
+Line 13 NFD: 13B, 10 tok | chunks=['Zoe', '̈', ' O', "'", 'Brien']
+Line 13 NFC: 12B, 9 tok | chunks=['Zoë', ' O', "'", 'Brien']
+```
+
+Look at Line 8: visually identical `"José García"` shatters into **5 regex chunks and 14 tokens** in NFD versus **2 chunks and 12 tokens** in NFC! Normalizing inputs to `NFC` before tokenization keeps duplicate customer records aligned to the exact same token IDs.
+
+#### Step 2 — Inspect leading-space asymmetry, `"strawberry"`, and multi-digit numbers
+
+```python
+probes = ["quality", " quality", "strawberry", "123456", "123 + 456"]
+for probe in probes:
+    ids = encode_bpe(probe, merges_500)
+    pieces = [vocab_500[i].decode("utf-8", "replace") for i in ids]
+    print(f"{probe!r:14s} -> {len(ids):2d} tok: {pieces}")
+```
+
+```text title="Output"
+'quality'      ->  3 tok: ['qu', 'al', 'ity']
+' quality'     ->  1 tok: [' quality']
+'strawberry'   ->  7 tok: ['str', 'a', 'w', 'b', 'er', 'r', 'y']
+'123456'       ->  6 tok: ['1', '2', '3', '4', '5', '6']
+'123 + 456'    ->  9 tok: ['1', '2', '3', ' ', '+', ' ', '4', '5', '6']
+```
+
+Look at `'quality'` (`3` tokens) vs. `' quality'` (`1` token): one leading space collapses three pieces into a single integer ID! Meanwhile `'strawberry'` splits into 7 chunks where two `'r'`s hide inside `'str'` and `'er'` while the third sits alone as `'r'`—the exact mechanism behind LLM letter-counting blind spots.
+
+#### Step 3 — Benchmark fertility and byte-cost disparity across five domains
+
+Compare fertility (tokens per word) and compression (bytes per token) across in-domain reviews, catalog product names, accented Unicode names (`data/messy_names.txt`), 6-digit numbers, and API logs (`data/logs/app.log`).
+
+```python
+six_digit_nums = [f"{100000 + i * 7919} {200000 + i * 3571}" for i in range(50)]
+nfc_names = [unicodedata.normalize("NFC", s) for s in messy_names]
+corpora = [
+    ("Reviews\n(in-domain)", test_reviews),
+    ("Products\n(catalog)", product_names),
+    ("Messy names\n(Unicode NFC)", nfc_names),
+    ("Numbers\n(6-digit)", six_digit_nums),
+    ("API logs\n(structured)", log_lines[:100]),
+]
+
+labels: list[str] = []
+fertilities: list[float] = []
+bytes_per_tok: list[float] = []
+bytes_per_word: list[float] = []
+
+for label, texts in corpora:
+    words = sum(len(t.split()) for t in texts)
+    toks = sum(len(encode_bpe(t, merges_500)) for t in texts)
+    nbytes = sum(len(t.encode("utf-8")) for t in texts)
+    labels.append(label)
+    fertilities.append(toks / words)
+    bytes_per_tok.append(nbytes / toks)
+    bytes_per_word.append(nbytes / words)
+    clean_lbl = label.replace("\n", " ")
+    print(
+        f"{clean_lbl:28s} | fertility={toks / words:4.2f} tok/word "
+        f"| {nbytes / toks:4.2f} B/tok | {nbytes / words:4.2f} B/word"
+    )
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
+x = np.arange(len(labels))
+colors = ["#1f77b4", "#2ca02c", "#d95f02", "#e7298a", "#7570b3"]
+
+axes[0].bar(x, fertilities, color=colors, alpha=0.88)
+axes[0].axhline(1.0, color="black", linestyle="--", lw=1, label="Ideal (1 tok/word)")
+axes[0].set_xticks(x, labels, fontsize=8.5)
+axes[0].set_ylabel("Fertility (tokens / word)")
+axes[0].set_title("Tokenizer Fertility Across Domains & Scripts")
+axes[0].legend(fontsize=8)
+axes[0].grid(axis="y", alpha=0.3)
+
+axes[1].bar(x, bytes_per_tok, color=colors, alpha=0.88)
+axes[1].axhline(1.0, color="black", linestyle="--", lw=1, label="Raw byte floor")
+axes[1].set_xticks(x, labels, fontsize=8.5)
+axes[1].set_ylabel("Compression (UTF-8 bytes / token)")
+axes[1].set_title("Compression Ratio Drop Under Domain & Script Shift")
+axes[1].legend(fontsize=8)
+axes[1].grid(axis="y", alpha=0.3)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Reviews (in-domain)          | fertility=1.56 tok/word | 3.58 B/tok | 5.59 B/word
+Products (catalog)           | fertility=4.38 tok/word | 1.51 B/tok | 6.63 B/word
+Messy names (Unicode NFC)    | fertility=6.23 tok/word | 1.22 B/tok | 7.60 B/word
+Numbers (6-digit)            | fertility=6.50 tok/word | 1.00 B/tok | 6.50 B/word
+API logs (structured)        | fertility=8.42 tok/word | 1.18 B/tok | 9.94 B/word
+```
+
+<Figure src="generated/llms/53-tokenization/index/fig-03.png" alt="Two-panel bar chart comparing five domains: in-domain reviews have low fertility (1.56 tokens per word) and high compression (3.58 bytes per token), whereas accented Unicode names (6.23 tokens per word), 6-digit numbers (6.50 tokens per word), and structured API logs (8.42 tokens per word) suffer severe fragmentation down to 1.00 to 1.22 bytes per token." caption="Fertility (tokens per word) and compression ratio disparity of a reviews-trained byte-BPE tokenizer across five text domains." />
+
+Look at the real-world equity and cost consequence right in that chart: an English review averages `1.56` LEGO bricks per word (`3.58` bytes/token), while accented international names (`messy_names.txt`) need `6.23` bricks per word ($4\times$ as many tokens!) and structured API logs need `8.42` bricks per word ($5.4\times$ as many tokens!). That is why multilingual and code-capable LLMs explicitly balance non-English scripts, digits, and source code in their tokenizer training mixture—and why you should always benchmark fertility on *your* target domain before shipping.
+
+**Common mistakes:**
+
+- Benchmarking a tokenizer solely on clean English training prose and missing a $4\times$–$8\times$ token explosion on customer names, JSON logs, or non-English users in production.
+- Ignoring Unicode normalization (`NFC` vs. `NFD`) when deduplicating or caching prompts.
+
+---
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Encoding with greedy longest-match instead of BPE merge-rank order | Token IDs silently diverge from training splits (e.g., `['abc', 'd']` vs. `['ab', 'cd']`) | Always apply the adjacent pair with the lowest rank in `merges` at every step |
+| Training BPE without regex pre-tokenization | Vocabulary fills up with punctuation variants (`'e. '`, `'. The '`, `'dog!'`) | Split text with a lossless regex pre-tokenizer before counting or applying merges |
+| Decoding each token ID individually as UTF-8 | `UnicodeDecodeError` whenever a multi-byte character (`é`, `👍`) spans multiple byte tokens | Join raw `bytes` across the full token sequence first, then call `.decode("utf-8", errors="replace")` once |
+| Passing untrusted user text with `allowed_special="all"` | Prompt injection via literal `<\|eos\|>` or role markers breaks generation boundaries | Encode untrusted user strings with `allowed_special="none"`, reserving special tokens for trusted framing |
+| Skipping Unicode `NFC` normalization on user text | Visually identical strings (`"José"` vs. `"Jose\u0301"`) get different token IDs and higher fertility | Normalize inputs with `unicodedata.normalize("NFC", text)` before tokenization when canonical identity matters |
+| Breaking BPE pair-count ties nondeterministically | Retraining on the same corpus produces incompatible merge tables | Break ties with `min(pair_counts, key=lambda p: (-pair_counts[p], p))` |
+| Measuring tokenizer efficiency only on English ASCII | Surprise $4\times$–$8\times$ latency and API cost spikes on multilingual text, JSON, or logs | Audit **fertility** (tokens/word) and **bytes/token** across every production language and data format |
+
+## Where this is used beyond data science
+
+- **Data compression and binary storage:** Byte Pair Encoding was invented by Philip Gage in 1994 as a general-purpose file compression algorithm—decades before neural language models adopted it.
+- **Search engines and full-text indexing:** Subword and n-gram tokenizers let search indexes match compound words, morphological variants, and typos without exploding inverted-index RAM.
+- **API billing meters and rate limiters:** LLM gateways run fast Rust/C++ BPE tokenizers (like `tiktoken`) on the request edge to enforce context limits, estimate latency, and meter token usage before touching a GPU.
+- **Code editors, static analyzers, and log parsers:** Regex pre-tokenization and whitespace-aware token streams underpin syntax highlighters, diff engines, and log-compression pipelines.
+
+## Summary
+
+- Character-level tokenization causes quadratic $O(T^2)$ attention blowups, while word-level tokenization suffers huge vocabularies and catastrophic OOV failure (`92.1%` OOV on `data/products.csv` when trained on `data/reviews.csv`).
+- **Byte-level BPE** starts from the 256 raw **UTF-8** bytes, guaranteeing $0\%$ OOV and exact **round-trip losslessness** on any Unicode string, emoji, or typo.
+- **Regex pre-tokenization** places invisible fence lines around words, contractions, 1–3 digit numbers, punctuation, and whitespace so merges never fuse cross-boundary tokens like `'. The '`.
+- During **BPE encoding**, always merge the adjacent pair with the **lowest merge rank** (never greedy longest-match), and isolate **special tokens** (`<|bos|>`, `<|eos|>`, `<|pad|>`) behind an explicit `allowed_special` guard.
+- **WordPiece** replaces raw pair frequency with the likelihood-ratio score $\text{freq}(a, b) / (\text{freq}(a)\,\text{freq}(b))$ (closely linked to PMI), while **Unigram** prunes a large seed vocabulary top-down via EM and decodes with **Viterbi segmentation**.
+- Always audit **compression ratio**, **fertility**, **NFC vs. NFD** drift, **leading-space asymmetry**, and number/character fragmentation across all target domains.
+
+## Self-check questions
+
+**Q1.** Why does character-level tokenization hurt Transformer speed so much more than the linear $5.6\times$ increase in sequence length suggests?
+
+<details>
+<summary>Answer</summary>
+
+Standard Transformer self-attention computes pairwise interactions across every pair of positions, scaling as $O(T^2)$. Increasing sequence length $T$ by $5.6\times$ increases attention compute and memory by $5.6^2 \approx 31.3\times$.
+
+</details>
+
+**Q2.** How does byte-level BPE eliminate `<UNK>` tokens completely without needing a 150,000-entry Unicode character table?
+
+<details>
+<summary>Answer</summary>
+
+Every Unicode code point encodes cleanly into 1 to 4 UTF-8 bytes in `0..255`. By initializing the base vocabulary with all 256 single-byte values, any unseen symbol, typo, or emoji decomposes into base byte IDs and reassembles losslessly on decode.
+
+</details>
+
+**Q3.** What happens if you decode each BPE token ID into a Python `str` individually and then concatenate strings, instead of concatenating raw `bytes` first?
+
+<details>
+<summary>Answer</summary>
+
+Multi-byte UTF-8 characters (like `'é'` or `'👍'`) can span multiple byte tokens. Decoding one byte token in isolation fails with `UnicodeDecodeError` (or emits replacement characters ``) because a single byte is an incomplete UTF-8 sequence. Always join raw bytes with `b"".join(vocab[i] for i in ids)` and call `.decode("utf-8", errors="replace")` once at the end.
+
+</details>
+
+**Q4.** Why do GPT-style tokenizers run a regex pre-tokenizer before learning or applying BPE merges?
+
+<details>
+<summary>Answer</summary>
+
+Pre-tokenization draws boundaries around words, contractions, 1–3 digit chunks, punctuation, and whitespace so BPE never merges across them. Without it, frequent boundary pairs like `'e. '` or `'. The '` waste vocabulary slots on redundant punctuation-attached copies of words.
+
+</details>
+
+**Q5.** Why is greedy longest-match encoding *not* equivalent to standard BPE encoding?
+
+<details>
+<summary>Answer</summary>
+
+BPE merges follow the chronological rank order recorded during training: an earlier pair like `('a', 'b')` (rank 256) must merge before a later pair like `('b', 'c')` (rank 257), which can block a longer 3-byte token `'abc'` (rank 259) from ever forming. Greedy longest-match ignores merge rank and picks `'abc'`, producing token IDs the model was not trained on.
+
+</details>
+
+**Q6.** Why should production tokenizers default to `allowed_special="none"` when encoding user-supplied text?
+
+<details>
+<summary>Answer</summary>
+
+If untrusted user text is encoded with `allowed_special="all"`, a user who writes a literal `<|eos|>` or system-delimiter string can inject real control token IDs, truncating generation or spoofing prompt boundaries. Keeping `allowed_special="none"` splits literal control strings into ordinary byte tokens.
+
+</details>
+
+**Q7.** How does WordPiece's merge criterion differ mathematically from BPE's, and what concept from Module 50 does it mirror?
+
+<details>
+<summary>Answer</summary>
+
+BPE maximizes raw adjacent pair frequency $\text{freq}(a, b)$, whereas WordPiece maximizes the likelihood-ratio score $\text{freq}(a, b) / (\text{freq}(a)\,\text{freq}(b))$. Dividing by the product of unigram frequencies mirrors pointwise mutual information ($\text{PMI}(a, b) = \log \frac{P(a, b)}{P(a)P(b)}$), favoring pairs that strongly co-occur relative to their individual frequencies.
+
+</details>
+
+**Q8.** How does Unigram tokenization differ in direction and decoding algorithm from BPE?
+
+<details>
+<summary>Answer</summary>
+
+BPE is bottom-up (growing the vocabulary by merging pairs and decoding via merge-rank replay), whereas Unigram is top-down: it starts from a large candidate vocabulary, iteratively prunes subwords that least reduce corpus log-likelihood via EM, and finds the highest-probability segmentation at inference time using Viterbi dynamic programming.
+
+</details>
+
+**Q9.** Two customer records both display `"José García"`, yet one encodes into 12 tokens and the other into 14 tokens. What is the most likely culprit and the fix?
+
+<details>
+<summary>Answer</summary>
+
+One string is in Unicode NFC form (composed `'é'`, 2 bytes) and the other is in NFD form (decomposed `'e'` + combining acute accent `U+0301`, 3 bytes), where the combining mark also splits the regex word chunk. Fix it by applying `unicodedata.normalize("NFC", text)` before tokenization.
+
+</details>
+
+**Q10.** Why does a reviews-trained tokenizer produce `1` token for `" quality"` but `3` tokens for `"quality"`, and why does this matter for LLM prompting?
+
+<details>
+<summary>Answer</summary>
+
+GPT-style regex pre-tokenization attaches leading spaces to words (`' quality'`). Because `"quality"` almost always appears mid-sentence after a space, BPE merges `' quality'` into one token while sentence-initial `'quality'` remains split into `['qu', 'al', 'ity']`. Accidentally adding or omitting a trailing space in a prompt template changes token boundaries and shifts next-token probabilities.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m53" />
+
+## Next steps
+
+- Practice building, debugging, and analyzing tokenizers across 25 graded tasks in [53. Tokenization from scratch — Exercises](/llms/53-tokenization/exercises/).
+- Assemble a persistent, JSON-serializable tokenizer suite and multi-domain benchmark report in [53. Tokenization from scratch — Mini-project](/llms/53-tokenization/project/).
+- Keep every regex, BPE routine, formula, and diagnostic on one page in [53. Tokenization from scratch — Cheat sheet](/llms/53-tokenization/cheatsheet/).
+- Move on to turning token IDs into geometry and order in [54. Embeddings and positional encodings](/llms/54-embeddings-and-positions/).

@@ -1,0 +1,2043 @@
+---
+title: "55. Attention mechanisms from scratch — Exercises"
+description: Practice scaled dot-product attention, variance scaling, causal/padding/sliding-window masks, Multi-Head Attention with RoPE, GQA/MQA, cross-attention, and tiled online-softmax FlashAttention across 25 graded exercises.
+sidebar:
+  order: 2
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Practice every attention building block from [module 55](/llms/55-attention-mechanisms/) across 8 warm-up, 12 core, and 5 challenge exercises. Every exercise runs in a fresh namespace after the shared setup block below.
+
+## Setup
+
+Run this setup once before starting the exercises.
+
+```python setup
+import math
+import re
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.set_printoptions(precision=4, suppress=True)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv")
+```
+
+## Warm-up
+
+### M55-W01 · Compute scaled dot-product attention on a tiny 3-token matrix
+
+<Badge text="Warm-up" variant="tip" />
+
+Given fixed $Q, K, V \in \mathbb{R}^{3 \times 4}$ tensors below, compute scaled dot-product attention $\text{softmax}(Q K^\top / \sqrt{d_k}) V$ without calling `F.scaled_dot_product_attention`. Print the first row of attention weights (rounded to 4 decimals) and the first row of the output (rounded to 4 decimals).
+
+```text title="Expected output"
+Row 0 weights: [0.5065, 0.1863, 0.3072]
+Row 0 output:  [6.6008, 3.3992]
+```
+
+```python norun title="Starter"
+q = torch.tensor([[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 0.0]])
+k = torch.tensor([[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0], [0.5, 0.5, 0.5, 0.5]])
+v = torch.tensor([[10.0, 0.0], [0.0, 10.0], [5.0, 5.0]])
+# TODO: compute scaled scores, softmax weights, and output = weights @ v
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Here $d_k = 4$, so divide `q @ k.T` by `math.sqrt(4)` (`2.0`).
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Apply `F.softmax(scores, dim=-1)` across keys (last dimension), then multiply `weights @ v`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+q = torch.tensor([[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 0.0]])
+k = torch.tensor([[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0], [0.5, 0.5, 0.5, 0.5]])
+v = torch.tensor([[10.0, 0.0], [0.0, 10.0], [5.0, 5.0]])
+
+d_k = q.shape[-1]
+scores = (q @ k.T) / math.sqrt(d_k)
+weights = F.softmax(scores, dim=-1)
+out = weights @ v
+
+print("Row 0 weights:", [round(x, 4) for x in weights[0].tolist()])
+print("Row 0 output: ", [round(x, 4) for x in out[0].tolist()])
+
+assert torch.allclose(weights.sum(dim=-1), torch.ones(3), atol=1e-6)
+assert out.shape == (3, 2)
+```
+
+```text title="Output"
+Row 0 weights: [0.5065, 0.1863, 0.3072]
+Row 0 output:  [6.6008, 3.3992]
+```
+
+**How it works:**
+
+1. `q @ k.T` produces a `(3, 3)` matrix of dot products; dividing by $\sqrt{4} = 2$ scales the logits.
+2. Row-wise softmax turns row `0`'s scores `[1.0, 0.0, 0.5]` into normalized weights that blend the rows of `v`.
+
+</details>
+
+### M55-W02 · Predict the output: temperature scaling and softmax sharpness
+
+<Badge text="Warm-up" variant="tip" />
+
+**Predict the output:** Look at the code below, which divides the exact same logit vector `logits = [2.0, 1.0, 0.0]` by three denominators (`0.5`, `1.0`, `4.0`). Before running it, predict which denominator gives the **largest** maximum weight and which gives the **highest** Shannon entropy, then verify.
+
+**Acceptance criteria:**
+
+- Write down the order of `max_w` (largest to smallest) and `entropy` (smallest to largest) across `denom in (0.5, 1.0, 4.0)` before running the solution.
+- Your ordering and qualitative prediction match the `Output` block in the solution.
+
+```python norun title="Starter"
+logits = torch.tensor([2.0, 1.0, 0.0])
+for denom in (0.5, 1.0, 4.0):
+    w = F.softmax(logits / denom, dim=-1)
+    ent = float(-(w * w.log()).sum())
+    print(f"denom={denom:3.1f} | max_w={float(w.max()):.4f} | entropy={ent:.4f}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Dividing logits by a smaller number (`0.5`) multiplies logits by `2`, making the gap between the top score and runner-up twice as wide.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Sharper distributions (higher `max_w`) have *lower* Shannon entropy, while flatter distributions approach uniform entropy $\ln 3 \approx 1.0986$ nats.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+logits = torch.tensor([2.0, 1.0, 0.0])
+entropies = []
+max_ws = []
+for denom in (0.5, 1.0, 4.0):
+    w = F.softmax(logits / denom, dim=-1)
+    ent = float(-(w * w.log()).sum())
+    entropies.append(ent)
+    max_ws.append(float(w.max()))
+    print(f"denom={denom:3.1f} | max_w={float(w.max()):.4f} | entropy={ent:.4f}")
+
+assert max_ws[0] > max_ws[1] > max_ws[2]
+assert entropies[0] < entropies[1] < entropies[2]
+```
+
+```text title="Output"
+denom=0.5 | max_w=0.8668 | entropy=0.4411
+denom=1.0 | max_w=0.6652 | entropy=0.8324
+denom=4.0 | max_w=0.4192 | entropy=1.0781
+```
+
+**How it works:**
+
+1. Dividing by `0.5` sharpens the logits to `[4.0, 2.0, 0.0]`, pushing `max_w` up to `0.8668` and entropy down to `0.4411`.
+2. Dividing by `4.0` compresses the logits to `[0.5, 0.25, 0.0]`, flattening weights toward uniform (`entropy = 1.0781` vs. $\ln 3 \approx 1.0986$).
+
+</details>
+
+### M55-W03 · Verify empirically that $\text{Var}(q \cdot k) \approx d_k$
+
+<Badge text="Warm-up" variant="tip" />
+
+Draw `2000` independent random standard-normal pairs `q, k` for each dimension `d_k in (16, 64, 256)` using `torch.manual_seed(42)`. Compute the empirical variance of the unscaled dot products `(q * k).sum(dim=-1)` and of the scaled dot products divided by `math.sqrt(d_k)`. Print one line per dimension.
+
+```text title="Expected output"
+d_k= 16 | var(raw)= 16.16 | var(scaled)=1.010
+d_k= 64 | var(raw)= 62.68 | var(scaled)=0.979
+d_k=256 | var(raw)=248.77 | var(scaled)=0.972
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+for dk in (16, 64, 256):
+    # TODO: sample q, k of shape (2000, dk) and print unscaled vs scaled variance
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`(q * k).sum(dim=-1)` computes all 2,000 dot products in one vectorized line.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Call `float(dots.var())` and `float((dots / math.sqrt(dk)).var())`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+for dk in (16, 64, 256):
+    q = torch.randn(2000, dk)
+    k = torch.randn(2000, dk)
+    dots = (q * k).sum(dim=-1)
+    v_raw = float(dots.var())
+    v_scl = float((dots / math.sqrt(dk)).var())
+    print(f"d_k={dk:3d} | var(raw)={v_raw:6.2f} | var(scaled)={v_scl:.3f}")
+    assert abs(v_scl - 1.0) < 0.12
+```
+
+```text title="Output"
+d_k= 16 | var(raw)= 16.16 | var(scaled)=1.010
+d_k= 64 | var(raw)= 62.68 | var(scaled)=0.979
+d_k=256 | var(raw)=248.77 | var(scaled)=0.972
+```
+
+**How it works:**
+
+1. Each product $q_j k_j$ has variance $1$, so summing $d_k$ independent terms yields variance $\approx d_k$.
+2. Dividing by $\sqrt{d_k}$ divides variance by $(\sqrt{d_k})^2 = d_k$, bringing it back to $\approx 1.0$ for every width.
+
+</details>
+
+### M55-W04 · Build a causal mask for a real product review
+
+<Badge text="Warm-up" variant="tip" />
+
+Tokenize review `R00004` (`"The sizing is so comfortable."`) into lowercase word tokens (`re.findall(r"[a-z']+", ...)`). Create a `(T, T)` boolean causal mask (`True` where `j > i`), apply it with `float("-inf")` to a `(T, T)` matrix of all zeros, and run `F.softmax(..., dim=-1)`. Print the token list and each row's rounded weights.
+
+```text title="Expected output"
+Tokens: ['the', 'sizing', 'is', 'so', 'comfortable']
+pos 0 (the        ): [1.0, 0.0, 0.0, 0.0, 0.0]
+pos 1 (sizing     ): [0.5, 0.5, 0.0, 0.0, 0.0]
+pos 2 (is         ): [0.333, 0.333, 0.333, 0.0, 0.0]
+pos 3 (so         ): [0.25, 0.25, 0.25, 0.25, 0.0]
+pos 4 (comfortable): [0.2, 0.2, 0.2, 0.2, 0.2]
+```
+
+```python norun title="Starter"
+text = reviews.loc[reviews["review_id"] == "R00004", "text"].iloc[0]
+tokens = re.findall(r"[a-z']+", text.lower())
+# TODO: build causal mask, apply to zeros(T, T), run softmax, and print each row
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)` to mask strictly above the main diagonal.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+When all allowed logits equal `0.0`, row `i` assigns equal weight `1 / (i + 1)` to positions `0..i` and `0.0` to future positions.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+text = reviews.loc[reviews["review_id"] == "R00004", "text"].iloc[0]
+tokens = re.findall(r"[a-z']+", text.lower())
+T = len(tokens)
+mask = torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)
+scores = torch.zeros(T, T).masked_fill(mask, float("-inf"))
+weights = F.softmax(scores, dim=-1)
+
+print("Tokens:", tokens)
+for i, tok in enumerate(tokens):
+    row = [round(x, 3) for x in weights[i].tolist()]
+    print(f"pos {i} ({tok:11s}): {row}")
+
+assert float(weights.triu(diagonal=1).sum()) == 0.0
+assert torch.allclose(weights.sum(dim=-1), torch.ones(T), atol=1e-6)
+```
+
+```text title="Output"
+Tokens: ['the', 'sizing', 'is', 'so', 'comfortable']
+pos 0 (the        ): [1.0, 0.0, 0.0, 0.0, 0.0]
+pos 1 (sizing     ): [0.5, 0.5, 0.0, 0.0, 0.0]
+pos 2 (is         ): [0.333, 0.333, 0.333, 0.0, 0.0]
+pos 3 (so         ): [0.25, 0.25, 0.25, 0.25, 0.0]
+pos 4 (comfortable): [0.2, 0.2, 0.2, 0.2, 0.2]
+```
+
+**How it works:**
+
+1. `diagonal=1` keeps the main diagonal (`j == i`) unmasked so every token can attend to itself and all earlier tokens.
+2. Pre-softmax $-\infty$ forces exact zeros in the upper triangle while preserving exact row sums of `1.0`.
+
+</details>
+
+### M55-W05 · Fix the bug: post-softmax zeroing leaks future scores
+
+<Badge text="Warm-up" variant="tip" />
+
+**Fix the bug:** The starter code tries to enforce causal attention on `scores` by applying `F.softmax` first and multiplying by a lower-triangular matrix afterward. Fix it so masking happens *before* softmax with `float("-inf")`, and print the repaired row sums and row `0` weight on token `0`.
+
+```text title="Expected output"
+Row sums: [1.0, 1.0, 1.0]
+Row 0 weights: [1.0, 0.0, 0.0]
+Row 1 weights: [0.2689, 0.7311, 0.0]
+```
+
+```python norun title="Starter"
+scores = torch.tensor([[1.0, 5.0, 2.0], [0.5, 1.5, 4.0], [1.0, 1.0, 1.0]])
+tril = torch.tril(torch.ones(3, 3))
+# BUG: masking after softmax leaks future logits and breaks row sums!
+weights = F.softmax(scores, dim=-1) * tril
+# TODO: replace with pre-softmax additive -inf masking
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Build a boolean upper-triangular mask `torch.triu(torch.ones(3, 3, dtype=torch.bool), diagonal=1)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Call `F.softmax(scores.masked_fill(mask, float("-inf")), dim=-1)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+scores = torch.tensor([[1.0, 5.0, 2.0], [0.5, 1.5, 4.0], [1.0, 1.0, 1.0]])
+mask = torch.triu(torch.ones(3, 3, dtype=torch.bool), diagonal=1)
+weights = F.softmax(scores.masked_fill(mask, float("-inf")), dim=-1)
+
+row_sums = [round(x, 4) for x in weights.sum(dim=-1).tolist()]
+print("Row sums:", row_sums)
+print("Row 0 weights:", [round(x, 4) for x in weights[0].tolist()])
+print("Row 1 weights:", [round(x, 4) for x in weights[1].tolist()])
+
+assert torch.allclose(weights.sum(dim=-1), torch.ones(3), atol=1e-6)
+assert float(weights[0, 0]) == 1.0
+```
+
+```text title="Output"
+Row sums: [1.0, 1.0, 1.0]
+Row 0 weights: [1.0, 0.0, 0.0]
+Row 1 weights: [0.2689, 0.7311, 0.0]
+```
+
+**How it works:**
+
+1. Setting `scores[i, j] = -inf` for `j > i` removes future exponentials from softmax's denominator completely.
+2. Row `0` now places `1.0` on token `0` regardless of how huge the future logit `5.0` is.
+
+</details>
+
+### M55-W06 · Split `(B, T, C)` into heads and merge back losslessly
+
+<Badge text="Warm-up" variant="tip" />
+
+Write two helper functions `split_heads(x, n_heads)` and `merge_heads(x)` that convert `(B, T, d_model)` $\to$ `(B, H, T, d_head)` and back. Verify on a random `(2, 7, 32)` tensor with `n_heads=4` that `merge_heads(split_heads(x, 4))` matches `x` exactly and that token `t=3`, head `h=2` holds channels `16..23` of `x[:, 3, :]`.
+
+```text title="Expected output"
+Split shape: (2, 4, 7, 8) | Merged shape: (2, 7, 32)
+Channel slice intact: True | Exact roundtrip: True
+```
+
+```python norun title="Starter"
+def split_heads(x: torch.Tensor, n_heads: int) -> torch.Tensor:
+    # TODO: (B, T, C) -> (B, H, T, d_head)
+    raise NotImplementedError
+
+
+def merge_heads(x: torch.Tensor) -> torch.Tensor:
+    # TODO: (B, H, T, d_head) -> (B, T, C)
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+In `split_heads`, unpack `B, T, C = x.shape`, compute `d_head = C // n_heads`, and return `x.view(B, T, n_heads, d_head).transpose(1, 2)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+In `merge_heads`, call `x.transpose(1, 2).contiguous().view(B, T, H * d_head)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def split_heads(x: torch.Tensor, n_heads: int) -> torch.Tensor:
+    B, T, C = x.shape
+    return x.view(B, T, n_heads, C // n_heads).transpose(1, 2)
+
+
+def merge_heads(x: torch.Tensor) -> torch.Tensor:
+    B, H, T, D = x.shape
+    return x.transpose(1, 2).contiguous().view(B, T, H * D)
+
+
+torch.manual_seed(42)
+x = torch.randn(2, 7, 32)
+h = split_heads(x, 4)
+x_back = merge_heads(h)
+
+slice_ok = bool(torch.equal(h[:, 2, 3, :], x[:, 3, 16:24]))
+roundtrip_ok = bool(torch.equal(x, x_back))
+print("Split shape:", tuple(h.shape), "| Merged shape:", tuple(x_back.shape))
+print("Channel slice intact:", slice_ok, "| Exact roundtrip:", roundtrip_ok)
+
+assert slice_ok and roundtrip_ok
+```
+
+```text title="Output"
+Split shape: (2, 4, 7, 8) | Merged shape: (2, 7, 32)
+Channel slice intact: True | Exact roundtrip: True
+```
+
+**How it works:**
+
+1. Viewing as `(B, T, H, d_head)` splits the channel axis cleanly into contiguous `d_head` slices before transposing `T` and `H`.
+2. `.contiguous()` ensures memory layout is C-contiguous after `.transpose(1, 2)` before calling `.view(B, T, C)`.
+
+</details>
+
+### M55-W07 · Predict the output: parameter count of 1-head vs. 8-head MHA
+
+<Badge text="Warm-up" variant="tip" />
+
+**Predict the output:** Compare two bias-free attention modules with `d_model = 256`: one has `n_heads = 1` (`d_head = 256`) and the other has `n_heads = 8` (`d_head = 32`). Before running the code, predict the exact parameter count of each layer (across $W_Q, W_K, W_V, W_O$) and their ratio.
+
+**Acceptance criteria:**
+
+- Write down your predicted parameter count for `1`-head MHA, `8`-head MHA, and the ratio `params_8 / params_1`.
+- Your predictions match the `Output` block inside the solution.
+
+```python norun title="Starter"
+def mha_param_count(d_model: int, n_heads: int) -> int:
+    d_head = d_model // n_heads
+    # Each head projects d_model -> d_head for Q, K, V, plus W_O: (n_heads*d_head) -> d_model
+    per_head_qkv = 3 * d_model * d_head
+    w_o = (n_heads * d_head) * d_model
+    return n_heads * per_head_qkv + w_o
+
+
+p1 = mha_param_count(256, 1)
+p8 = mha_param_count(256, 8)
+print(f"1-head params: {p1} | 8-head params: {p8} | ratio: {p8 / p1:.1f}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Substitute `n_heads * d_head = d_model` into the sum.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Both layers have $4 \times 256^2$ parameters.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def mha_param_count(d_model: int, n_heads: int) -> int:
+    d_head = d_model // n_heads
+    per_head_qkv = 3 * d_model * d_head
+    w_o = (n_heads * d_head) * d_model
+    return n_heads * per_head_qkv + w_o
+
+
+p1 = mha_param_count(256, 1)
+p8 = mha_param_count(256, 8)
+print(f"1-head params: {p1} | 8-head params: {p8} | ratio: {p8 / p1:.1f}")
+
+assert p1 == p8 == 4 * 256 * 256
+```
+
+```text title="Output"
+1-head params: 262144 | 8-head params: 262144 | ratio: 1.0
+```
+
+**How it works:**
+
+1. Splitting `d_model` into $H$ heads of width `d_model / H` partitions the same $d_{\text{model}} \times d_{\text{model}}$ matrices—no extra weights are added.
+2. You gain $8$ specialized subspaces for free at the exact same $262{,}144$ parameter budget.
+
+</details>
+
+### M55-W08 · Compute KV-cache memory in GB across MHA, GQA, and MQA
+
+<Badge text="Warm-up" variant="tip" />
+
+Write `kv_cache_gb(n_layers, n_kv_heads, d_head, seq_len, dtype_bytes=2)` and evaluate a 40-layer model (`d_head = 128`, `seq_len = 32768`, FP16) for MHA (`n_kv_heads = 40`), GQA-8 (`n_kv_heads = 8`), and MQA (`n_kv_heads = 1`). Print each memory footprint in GB and its reduction factor versus MHA.
+
+```text title="Expected output"
+MHA   (H_kv=40) | 25.00 GB |  1.0x reduction
+GQA-8 (H_kv= 8) |  5.00 GB |  5.0x reduction
+MQA   (H_kv= 1) |  0.62 GB | 40.0x reduction
+```
+
+```python norun title="Starter"
+def kv_cache_gb(
+    n_layers: int, n_kv_heads: int, d_head: int, seq_len: int, dtype_bytes: int = 2
+) -> float:
+    # TODO: return 2 * n_layers * n_kv_heads * d_head * seq_len * dtype_bytes / 1024**3
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Remember the leading factor of `2` because you cache *both* Keys and Values.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Divide total bytes by `1024 ** 3` to convert to GiB (reported as GB in GPU memory specs).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def kv_cache_gb(
+    n_layers: int, n_kv_heads: int, d_head: int, seq_len: int, dtype_bytes: int = 2
+) -> float:
+    total_bytes = 2 * n_layers * n_kv_heads * d_head * seq_len * dtype_bytes
+    return total_bytes / (1024**3)
+
+
+base = kv_cache_gb(40, 40, 128, 32768)
+for name, h_kv in [("MHA", 40), ("GQA-8", 8), ("MQA", 1)]:
+    gb = kv_cache_gb(40, h_kv, 128, 32768)
+    print(f"{name:5s} (H_kv={h_kv:2d}) | {gb:5.2f} GB | {base / gb:4.1f}x reduction")
+
+assert math.isclose(base, 25.0, rel_tol=1e-6)
+assert math.isclose(kv_cache_gb(40, 8, 128, 32768), 5.0, rel_tol=1e-6)
+```
+
+```text title="Output"
+MHA   (H_kv=40) | 25.00 GB |  1.0x reduction
+GQA-8 (H_kv= 8) |  5.00 GB |  5.0x reduction
+MQA   (H_kv= 1) |  0.62 GB | 40.0x reduction
+```
+
+**How it works:**
+
+1. KV-cache size scales strictly linearly with `n_kv_heads`: cutting `H_kv` from `40` to `8` cuts memory from `25.00 GB` to `5.00 GB` ($5\times$).
+2. Going all the way to MQA (`H_kv = 1`) reduces the 32K KV cache to `0.62 GB` ($40\times$ smaller).
+
+</details>
+
+## Core
+
+### M55-C01 · Measure softmax gradient decay as $d_k$ increases
+
+<Badge text="Core" variant="note" />
+
+Using `torch.manual_seed(42)`, generate `q, k` of shape `(32, 12, dk)` and `v, target` of shape `(32, 12, 8)` for `dk in (8, 64, 512)`. Detach the score tensor `s` with `requires_grad_(True)`, run softmax and `loss = (w @ v - target).pow(2).sum(dim=-1).mean()`, call `loss.backward()`, and compare mean `s.grad.norm(dim=-1)` unscaled vs. scaled by $1/\sqrt{d_k}$. Assert that unscaled gradients decay monotonically while scaled gradients stay within 15% of each other.
+
+```text title="Expected output"
+d_k=  8 | grad_unscaled=5.8390e-03 | grad_scaled=4.8896e-03
+d_k= 64 | grad_unscaled=3.0118e-03 | grad_scaled=5.1705e-03
+d_k=512 | grad_unscaled=1.3604e-03 | grad_scaled=5.1110e-03
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+# TODO: loop over dk in (8, 64, 512), compare unscaled vs scaled softmax logit grad norm
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Create `s = (q @ k.transpose(-2, -1))` (divided by `math.sqrt(dk)` in the scaled branch), then call `s = s.detach().requires_grad_(True)` before `F.softmax(s, dim=-1)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Read `float(s.grad.norm(dim=-1).mean())` after `loss.backward()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+un_grads, sc_grads = [], []
+for dk in (8, 64, 512):
+    q = torch.randn(32, 12, dk)
+    k = torch.randn(32, 12, dk)
+    v = torch.randn(32, 12, 8)
+    target = torch.randn(32, 12, 8)
+
+    g_pair = []
+    for scaled in (False, True):
+        s = q @ k.transpose(-2, -1)
+        if scaled:
+            s = s / math.sqrt(dk)
+        s = s.detach().requires_grad_(True)
+        w = F.softmax(s, dim=-1)
+        loss = (w @ v - target).pow(2).sum(dim=-1).mean()
+        loss.backward()
+        g_pair.append(float(s.grad.norm(dim=-1).mean()))
+
+    un_grads.append(g_pair[0])
+    sc_grads.append(g_pair[1])
+    print(f"d_k={dk:3d} | grad_unscaled={g_pair[0]:.4e} | grad_scaled={g_pair[1]:.4e}")
+
+assert un_grads[0] > un_grads[1] > un_grads[2]
+assert max(sc_grads) / min(sc_grads) < 1.15
+```
+
+```text title="Output"
+d_k=  8 | grad_unscaled=5.8390e-03 | grad_scaled=4.8896e-03
+d_k= 64 | grad_unscaled=3.0118e-03 | grad_scaled=5.1705e-03
+d_k=512 | grad_unscaled=1.3604e-03 | grad_scaled=5.1110e-03
+```
+
+**How it works:**
+
+1. As `d_k` climbs from `8` to `512`, raw logits push softmax into one-hot saturation where its Jacobian shrinks, driving `grad_unscaled` steadily down.
+2. Dividing by $\sqrt{d_k}$ keeps logit variance near `1` so `grad_scaled` remains essentially invariant across all three widths.
+
+</details>
+
+### M55-C02 · Build a key-padding mask for variable-length reviews
+
+<Badge text="Core" variant="note" />
+
+Load reviews `R00004`, `R00015`, and `R00013` from `data/reviews.csv`, tokenize each into lowercase words, and pad their lengths to the batch maximum (`0` = `<PAD>`, `1` = real token indicator). Compute bidirectional attention weights over random `(3, 1, T, T)` scores (`torch.manual_seed(42)`) using a key-padding mask so real queries assign `0.0` weight to `<PAD>` keys. Print each review's length and verify total weight placed on `<PAD>` keys is `0.0`.
+
+```text title="Expected output"
+R00004 (len= 5) | PAD key mass=0.0 | rows sum to 1: True
+R00015 (len= 6) | PAD key mass=0.0 | rows sum to 1: True
+R00013 (len=15) | PAD key mass=0.0 | rows sum to 1: True
+```
+
+```python norun title="Starter"
+rids = ("R00004", "R00015", "R00013")
+# TODO: tokenize, build valid_mask (B, T), mask padded keys before softmax, verify 0.0 leak
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Broadcast the `(B, T)` boolean `pad_mask = ~valid` to `(B, 1, 1, T)` so it masks padded columns (keys) across every head and query.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Verify for each sample `i` with length `L` that `w[i, 0, :L, L:].sum()` equals `0.0` and `w[i, 0, :L, :L].sum(dim=-1)` equals all `1.0`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+rids = ("R00004", "R00015", "R00013")
+texts = [reviews.loc[reviews["review_id"] == rid, "text"].iloc[0] for rid in rids]
+tok_lists = [re.findall(r"[a-z']+", txt.lower()) for txt in texts]
+lens = [len(t) for t in tok_lists]
+max_t = max(lens)
+valid = torch.zeros((len(rids), max_t), dtype=torch.bool)
+for i, ln in enumerate(lens):
+    valid[i, :ln] = True
+
+torch.manual_seed(42)
+scores = torch.randn(len(rids), 1, max_t, max_t)
+pad_block = ~valid[:, None, None, :]
+weights = F.softmax(scores.masked_fill(pad_block, float("-inf")), dim=-1)
+
+for i, (rid, ln) in enumerate(zip(rids, lens)):
+    leak = float(weights[i, 0, :ln, ln:].sum())
+    row_ok = bool(torch.allclose(weights[i, 0, :ln].sum(dim=-1), torch.ones(ln)))
+    print(f"{rid} (len={ln:2d}) | PAD key mass={leak:.1f} | rows sum to 1: {row_ok}")
+    assert leak == 0.0 and row_ok
+```
+
+```text title="Output"
+R00004 (len= 5) | PAD key mass=0.0 | rows sum to 1: True
+R00015 (len= 6) | PAD key mass=0.0 | rows sum to 1: True
+R00013 (len=15) | PAD key mass=0.0 | rows sum to 1: True
+```
+
+**How it works:**
+
+1. `~valid[:, None, None, :]` aligns with the key axis (last dimension), blocking every `<PAD>` column for every query in that sequence.
+2. Each real token still has at least one valid key (itself), so no row is all-`-\infty` and all real rows normalize cleanly to `1.0`.
+
+</details>
+
+### M55-C03 · Fix the bug: NaN outputs on all-masked query rows
+
+<Badge text="Core" variant="note" />
+
+**Fix the bug:** In a combined causal + key-padding mask (or a completely empty sequence), if an entire query row is masked to `-inf`, `F.softmax` returns `NaN`. Fix `safe_masked_softmax(scores, mask)` so all-masked rows output exact zeros instead of `NaN`, while partially masked rows match standard `F.softmax`.
+
+```text title="Expected output"
+Row 0: [0.2689, 0.7311, 0.0]
+Row 1: [0.0, 0.0, 0.0]
+Any NaN in output or grad: False
+```
+
+```python norun title="Starter"
+def safe_masked_softmax(scores: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    # BUG: returns NaN if every key in a row has mask == True!
+    return F.softmax(scores.masked_fill(mask, float("-inf")), dim=-1)
+
+
+scores = torch.tensor([[1.0, 2.0, 3.0], [0.5, -0.5, 1.5]])
+mask = torch.tensor([[False, False, True], [True, True, True]])
+# TODO: fix safe_masked_softmax so row 1 returns [0.0, 0.0, 0.0] with no NaNs
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Detect all-masked rows with `all_masked = mask.all(dim=-1, keepdim=True)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Avoid even producing `NaN` inside `softmax` (which breaks autograd!) by setting `safe_scores = torch.where(all_masked, torch.zeros_like(scores), scores.masked_fill(mask, float("-inf")))` before `F.softmax`, then zeroing out `all_masked` rows afterward with `torch.where`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def safe_masked_softmax(scores: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    all_masked = mask.all(dim=-1, keepdim=True)
+    filled = scores.masked_fill(mask, float("-inf"))
+    safe_in = torch.where(all_masked, torch.zeros_like(filled), filled)
+    probs = F.softmax(safe_in, dim=-1)
+    return torch.where(all_masked, torch.zeros_like(probs), probs)
+
+
+scores = torch.tensor([[1.0, 2.0, 3.0], [0.5, -0.5, 1.5]], requires_grad=True)
+mask = torch.tensor([[False, False, True], [True, True, True]])
+w = safe_masked_softmax(scores, mask)
+w.sum().backward()
+
+print("Row 0:", [round(x, 4) for x in w[0].detach().tolist()])
+print("Row 1:", [round(x, 4) for x in w[1].detach().tolist()])
+print("Any NaN in output or grad:", bool(w.isnan().any() or scores.grad.isnan().any()))
+
+assert not bool(w.isnan().any())
+assert not bool(scores.grad.isnan().any())
+assert float(w[1].detach().sum()) == 0.0
+```
+
+```text title="Output"
+Row 0: [0.2689, 0.7311, 0.0]
+Row 1: [0.0, 0.0, 0.0]
+Any NaN in output or grad: False
+```
+
+**How it works:**
+
+1. Replacing all-masked inputs with finite zeros *before* `F.softmax` guarantees that neither forward outputs nor backward gradients ever encounter `0 / 0 = NaN`.
+2. The second `torch.where` zeros out the all-masked rows cleanly afterward.
+
+</details>
+
+### M55-C04 · Build a causal sliding-window mask ($W = 4$)
+
+<Badge text="Core" variant="note" />
+
+Write `sliding_window_mask(seq_len, window_size)` returning a `(seq_len, seq_len)` boolean mask (`True` = blocked) that allows only $i - W \lt j \le i$. Apply it to a `(10, 10)` matrix of zeros, run softmax, and print the active key indices for query positions `0`, `3`, `6`, and `9`, plus the total number of unmasked cells versus full causal attention.
+
+```text title="Expected output"
+Query 0: active keys [0]
+Query 3: active keys [0, 1, 2, 3]
+Query 6: active keys [3, 4, 5, 6]
+Query 9: active keys [6, 7, 8, 9]
+Unmasked cells: window=34 vs full causal=55
+```
+
+```python norun title="Starter"
+def sliding_window_mask(seq_len: int, window_size: int) -> torch.Tensor:
+    # TODO: block j > i and i - j >= window_size
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Create `i = torch.arange(seq_len)[:, None]` and `j = torch.arange(seq_len)[None, :]`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Return `(j > i) | ((i - j) >= window_size)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def sliding_window_mask(seq_len: int, window_size: int) -> torch.Tensor:
+    i = torch.arange(seq_len)[:, None]
+    j = torch.arange(seq_len)[None, :]
+    return (j > i) | ((i - j) >= window_size)
+
+
+T, W = 10, 4
+win_mask = sliding_window_mask(T, W)
+weights = F.softmax(torch.zeros(T, T).masked_fill(win_mask, float("-inf")), dim=-1)
+
+for q_pos in (0, 3, 6, 9):
+    active = (weights[q_pos] > 0).nonzero().squeeze(-1).tolist()
+    print(f"Query {q_pos}: active keys {active}")
+
+unmasked_win = int((~win_mask).sum())
+unmasked_causal = T * (T + 1) // 2
+print(f"Unmasked cells: window={unmasked_win} vs full causal={unmasked_causal}")
+
+assert unmasked_win == 34
+assert (weights[9] > 0).nonzero().squeeze(-1).tolist() == [6, 7, 8, 9]
+```
+
+```text title="Output"
+Query 0: active keys [0]
+Query 3: active keys [0, 1, 2, 3]
+Query 6: active keys [3, 4, 5, 6]
+Query 9: active keys [6, 7, 8, 9]
+Unmasked cells: window=34 vs full causal=55
+```
+
+**How it works:**
+
+1. For positions $i \lt W$, the window covers all past tokens `0..i`; for $i \ge W$, each query attends to exactly `W = 4` keys `[i-3, i-2, i-1, i]`.
+2. Unmasked entries grow as $O(T \cdot W)$ instead of $O(T^2 / 2)$.
+
+</details>
+
+### M55-C05 · Apply RoPE to $Q$ and $K$ and verify relative-distance invariance
+
+<Badge text="Core" variant="note" />
+
+Implement `apply_rope(x, base=10000.0)` for `(B, H, T, d_head)` tensors. Verify two defining properties on a random `(1, 2, 12, 16)` pair `q, k`: (1) rotating preserves every vector's L2 norm (`||RoPE(x)|| == ||x||`), and (2) placing identical `(q0, k0)` vectors at positions `(2, 5)` yields the exact same dot product as placing them at `(7, 10)` (both have relative distance `3`).
+
+```text title="Expected output"
+Max norm diff: 9.54e-07
+dot(2,5)=-7.17123 | dot(7,10)=-7.17123 | diff=9.54e-07
+dot(2,6)=-8.09382 (different distance)
+```
+
+```python norun title="Starter"
+def apply_rope(x: torch.Tensor, base: float = 10000.0) -> torch.Tensor:
+    # TODO: pairwise 2D rotation across even/odd feature pairs
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `freqs = 1.0 / (base ** (torch.arange(0, half, dtype=x.dtype) / half))` and `angles = torch.outer(pos, freqs)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Rotate each pair `(x_even, x_odd)` via `(x_even * cos - x_odd * sin, x_even * sin + x_odd * cos)` and re-interleave with `torch.stack(..., dim=-1).flatten(-2)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def apply_rope(x: torch.Tensor, base: float = 10000.0) -> torch.Tensor:
+    _, _, T, d_head = x.shape
+    half = d_head // 2
+    idx = torch.arange(0, half, dtype=x.dtype, device=x.device)
+    freqs = 1.0 / (base ** (idx / half))
+    angles = torch.outer(torch.arange(T, dtype=x.dtype, device=x.device), freqs)
+    cos = angles.cos()[None, None, :, :]
+    sin = angles.sin()[None, None, :, :]
+    xe, xo = x[..., 0::2], x[..., 1::2]
+    return torch.stack((xe * cos - xo * sin, xe * sin + xo * cos), dim=-1).flatten(-2)
+
+
+torch.manual_seed(42)
+q0 = torch.randn(16)
+k0 = torch.randn(16)
+q = q0.view(1, 1, 1, 16).repeat(1, 1, 12, 1)
+k = k0.view(1, 1, 1, 16).repeat(1, 1, 12, 1)
+
+rq, rk = apply_rope(q), apply_rope(k)
+norm_diff = float((rq.norm(dim=-1) - q.norm(dim=-1)).abs().max())
+dot_2_5 = float((rq[0, 0, 2] * rk[0, 0, 5]).sum())
+dot_7_10 = float((rq[0, 0, 7] * rk[0, 0, 10]).sum())
+dot_2_6 = float((rq[0, 0, 2] * rk[0, 0, 6]).sum())
+
+diff_rel = abs(dot_2_5 - dot_7_10)
+print(f"Max norm diff: {norm_diff:.2e}")
+print(f"dot(2,5)={dot_2_5:.5f} | dot(7,10)={dot_7_10:.5f} | diff={diff_rel:.2e}")
+print(f"dot(2,6)={dot_2_6:.5f} (different distance)")
+
+assert norm_diff < 1e-5
+assert diff_rel < 1e-5
+assert abs(dot_2_5 - dot_2_6) > 1e-2
+```
+
+```text title="Output"
+Max norm diff: 9.54e-07
+dot(2,5)=-7.17123 | dot(7,10)=-7.17123 | diff=9.54e-07
+dot(2,6)=-8.09382 (different distance)
+```
+
+**How it works:**
+
+1. Because every 2D rotation matrix $R(\theta)$ is orthogonal, RoPE preserves vector norms identically.
+2. Since $R(m)^\top R(n) = R(n - m)$, the dot product depends purely on relative offset $n - m = 3$, matching `(2, 5)` and `(7, 10)` to machine precision.
+
+</details>
+
+### M55-C06 · Fix the bug: direct `.view(B, H, T, d_head)` head scrambling
+
+<Badge text="Core" variant="note" />
+
+**Fix the bug:** The starter function splits a `(1, 4, 8)` tensor `x` (where token `t` is filled with constant value `float(t)`) into `2` heads via `x.view(B, H, T, d_head)` directly. Inspect why that scrambles tokens across heads, fix it with `.view(B, T, H, d_head).transpose(1, 2)`, and verify that every coordinate of token `t` inside both heads equals `float(t)`.
+
+```text title="Expected output"
+Buggy head 0 token means: [0.0, 0.0, 1.0, 1.0]
+Fixed head 0 token means: [0.0, 1.0, 2.0, 3.0]
+Fixed head 1 token means: [0.0, 1.0, 2.0, 3.0]
+```
+
+```python norun title="Starter"
+B, T, H, D = 1, 4, 2, 4
+x = torch.arange(T, dtype=torch.float32).view(1, T, 1).expand(B, T, H * D).contiguous()
+# BUG: viewing directly as (B, H, T, D) mixes token positions across heads!
+heads_bug = x.view(B, H, T, D)
+# TODO: compute heads_ok properly and verify every token t has constant value t in both heads
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Print `heads_bug[0, 0]` to see that head `0` mistakenly grabs tokens `0` and `1` twice instead of tokens `0, 1, 2, 3`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Use `heads_ok = x.view(B, T, H, D).transpose(1, 2)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+B, T, H, D = 1, 4, 2, 4
+x = torch.arange(T, dtype=torch.float32).view(1, T, 1).expand(B, T, H * D).contiguous()
+
+heads_bug = x.view(B, H, T, D)
+heads_ok = x.view(B, T, H, D).transpose(1, 2)
+
+print("Buggy head 0 token means:", [float(heads_bug[0, 0, t].mean()) for t in range(T)])
+print("Fixed head 0 token means:", [float(heads_ok[0, 0, t].mean()) for t in range(T)])
+print("Fixed head 1 token means:", [float(heads_ok[0, 1, t].mean()) for t in range(T)])
+
+expected = torch.arange(T, dtype=torch.float32).view(1, 1, T, 1).expand(B, H, T, D)
+assert not torch.equal(heads_bug, expected)
+assert torch.equal(heads_ok, expected)
+```
+
+```text title="Output"
+Buggy head 0 token means: [0.0, 0.0, 1.0, 1.0]
+Fixed head 0 token means: [0.0, 1.0, 2.0, 3.0]
+Fixed head 1 token means: [0.0, 1.0, 2.0, 3.0]
+```
+
+**How it works:**
+
+1. In `(B, T, C)` memory layout, token `0`'s 8 channels sit first, then token `1`'s 8 channels; calling `.view(B, 2, 4, 4)` directly stuffs tokens `0` and `1` into head `0` and tokens `2` and `3` into head `1`!
+2. Splitting the channel axis first via `.view(B, T, H, D)` and then calling `.transpose(1, 2)` keeps every token intact across all heads.
+
+</details>
+
+### M55-C07 · Implement `MultiHeadSelfAttention` and run the future-perturbation test
+
+<Badge text="Core" variant="note" />
+
+Build a causal `MultiHeadSelfAttention(d_model=24, n_heads=3)` `nn.Module` (without bias). Run it on a random `(2, 10, 24)` input (`torch.manual_seed(42)`), then add `+5.0` to token `t = 6` and re-run. Verify that outputs at positions `0..5` change by `0.0` while positions `6..9` change strictly (`> 0.1`).
+
+```text title="Expected output"
+Output shape: (2, 10, 24) | pre-t6 diff: 0.0e+00 | post-t6 diff: 1.8216
+```
+
+```python norun title="Starter"
+class MultiHeadSelfAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        # TODO: define w_q, w_k, w_v, w_o (bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # TODO: split heads, causal scaled dot-product attention, merge, w_o
+        raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Scale dot products by `math.sqrt(self.d_head)` where `self.d_head = d_model // n_heads`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Wrap inference in `with torch.no_grad():` and compare `out_a[:, :6]` against `out_b[:, :6]`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class MultiHeadSelfAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.d_head = d_model // n_heads
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, d_model, bias=False)
+        self.w_v = nn.Linear(d_model, d_model, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, C = x.shape
+        q = self.w_q(x).view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x).view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(x).view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        ones = torch.ones(T, T, dtype=torch.bool, device=x.device)
+        mask = torch.triu(ones, diagonal=1)
+        ctx = F.softmax(scores.masked_fill(mask, float("-inf")), dim=-1) @ v
+        return self.w_o(ctx.transpose(1, 2).contiguous().view(B, T, C))
+
+
+torch.manual_seed(42)
+mha = MultiHeadSelfAttention(d_model=24, n_heads=3)
+x = torch.randn(2, 10, 24)
+x_pert = x.clone()
+x_pert[:, 6, :] += 5.0
+
+with torch.no_grad():
+    y1 = mha(x)
+    y2 = mha(x_pert)
+
+pre_diff = float((y1[:, :6] - y2[:, :6]).abs().max())
+post_diff = float((y1[:, 6:] - y2[:, 6:]).abs().max())
+print(
+    f"Output shape: {tuple(y1.shape)} | pre-t6 diff: {pre_diff:.1e} "
+    f"| post-t6 diff: {post_diff:.4f}"
+)
+
+assert pre_diff == 0.0 and post_diff > 0.1
+```
+
+```text title="Output"
+Output shape: (2, 10, 24) | pre-t6 diff: 0.0e+00 | post-t6 diff: 1.8216
+```
+
+**How it works:**
+
+1. Because every score with $j \gt i$ receives $-\infty$ before softmax, token `6` has zero influence on outputs `0..5`.
+2. Tokens `6..9` attend to token `6`, so perturbing it changes their outputs cleanly.
+
+</details>
+
+### M55-C08 · Refactor MHA into Grouped-Query Attention and prove MHA/MQA equivalence
+
+<Badge text="Core" variant="note" />
+
+**Refactor:** Generalize `MultiHeadSelfAttention` into `GroupedQueryAttention(d_model, n_heads, n_kv_heads)`. Instantiate `d_model=32, n_heads=8` with `n_kv_heads=8` (MHA), `n_kv_heads=2` (GQA), and `n_kv_heads=1` (MQA). Verify that copying weights from a single-KV-head reference into `n_kv_heads=1` produces `0.00e+00` error, and print parameter counts across all three configurations.
+
+```text title="Expected output"
+MHA   (H_kv=8) | params=4096 | out=(2, 8, 32)
+GQA-2 (H_kv=2) | params=2560 | out=(2, 8, 32)
+MQA   (H_kv=1) | params=2304 | out=(2, 8, 32)
+MQA vs explicit 1-KV broadcast max diff: 0.00e+00
+```
+
+```python norun title="Starter"
+class GroupedQueryAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int) -> None:
+        super().__init__()
+        # TODO: project Q to d_model, K/V to n_kv_heads * d_head, expand via repeat_interleave
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `group = n_heads // n_kv_heads` and expand `k` and `v` via `k.repeat_interleave(group, dim=1)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Compare the output of `gqa_mqa` against manual broadcasting `k_raw.expand(B, 8, T, d_head)` to confirm MQA equivalence.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class GroupedQueryAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int) -> None:
+        super().__init__()
+        assert d_model % n_heads == 0 and n_heads % n_kv_heads == 0
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.group = n_heads // n_kv_heads
+        self.d_head = d_model // n_heads
+        kv_dim = n_kv_heads * self.d_head
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, kv_dim, bias=False)
+        self.w_v = nn.Linear(d_model, kv_dim, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, C = x.shape
+        q = self.w_q(x).view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x).view(B, T, self.n_kv_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(x).view(B, T, self.n_kv_heads, self.d_head).transpose(1, 2)
+        k = k.repeat_interleave(self.group, dim=1)
+        v = v.repeat_interleave(self.group, dim=1)
+        ctx = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return self.w_o(ctx.transpose(1, 2).contiguous().view(B, T, C))
+
+
+torch.manual_seed(42)
+x = torch.randn(2, 8, 32)
+for label, h_kv in [("MHA", 8), ("GQA-2", 2), ("MQA", 1)]:
+    mod = GroupedQueryAttention(32, 8, h_kv)
+    n_p = sum(p.numel() for p in mod.parameters())
+    with torch.no_grad():
+        y = mod(x)
+    print(f"{label:5s} (H_kv={h_kv}) | params={n_p:4d} | out={tuple(y.shape)}")
+    assert y.shape == (2, 8, 32)
+
+# Verify MQA output matches explicit single-head broadcast
+mqa = GroupedQueryAttention(32, 8, 1)
+with torch.no_grad():
+    y_mqa = mqa(x)
+    q_m = mqa.w_q(x).view(2, 8, 8, 4).transpose(1, 2)
+    k_m = mqa.w_k(x).view(2, 8, 1, 4).transpose(1, 2).expand(2, 8, 8, 4)
+    v_m = mqa.w_v(x).view(2, 8, 1, 4).transpose(1, 2).expand(2, 8, 8, 4)
+    y_ref = mqa.w_o(
+        F.scaled_dot_product_attention(q_m, k_m, v_m, is_causal=True)
+        .transpose(1, 2)
+        .contiguous()
+        .view(2, 8, 32)
+    )
+diff_mqa = float((y_mqa - y_ref).abs().max())
+print(f"MQA vs explicit 1-KV broadcast max diff: {diff_mqa:.2e}")
+assert diff_mqa < 1e-6
+```
+
+```text title="Output"
+MHA   (H_kv=8) | params=4096 | out=(2, 8, 32)
+GQA-2 (H_kv=2) | params=2560 | out=(2, 8, 32)
+MQA   (H_kv=1) | params=2304 | out=(2, 8, 32)
+MQA vs explicit 1-KV broadcast max diff: 0.00e+00
+```
+
+**How it works:**
+
+1. One single `GroupedQueryAttention` class covers MHA (`H_kv = H_q`), GQA (`1 < H_kv < H_q`), and MQA (`H_kv = 1`).
+2. Parameters drop from `4096` (MHA) to `2560` (GQA-2) to `2304` (MQA) while KV cache shrinks by $4\times$ and $8\times$.
+
+</details>
+
+### M55-C09 · Fix the bug: `repeat` vs. `repeat_interleave` in GQA
+
+<Badge text="Core" variant="note" />
+
+**Fix the bug:** Given `k_kv` of shape `(1, 2, 1, 1)` holding head IDs `[0.0, 1.0]` for a 4-query-head GQA layer (`group = 2`), the buggy code calls `k_kv.repeat(1, 2, 1, 1)`. Show the scrambled head mapping it produces, fix it with `repeat_interleave`, and assert the fixed head IDs equal `[0.0, 0.0, 1.0, 1.0]`.
+
+```text title="Expected output"
+Buggy repeat head IDs:           [0.0, 1.0, 0.0, 1.0]
+Fixed repeat_interleave head IDs: [0.0, 0.0, 1.0, 1.0]
+```
+
+```python norun title="Starter"
+k_kv = torch.tensor([[[[0.0]], [[1.0]]]])  # shape (1, 2, 1, 1)
+# BUG: repeat tiles [0, 1, 0, 1] instead of grouping [0, 0, 1, 1]!
+k_bug = k_kv.repeat(1, 2, 1, 1)
+# TODO: fix with repeat_interleave and compare both head orderings
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`repeat` copies the entire sequence `[0, 1]` twice; `repeat_interleave` repeats each element in place.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Call `k_kv.repeat_interleave(2, dim=1)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+k_kv = torch.tensor([[[[0.0]], [[1.0]]]])
+k_bug = k_kv.repeat(1, 2, 1, 1)
+k_fix = k_kv.repeat_interleave(2, dim=1)
+
+bug_ids = k_bug.squeeze().tolist()
+fix_ids = k_fix.squeeze().tolist()
+print("Buggy repeat head IDs:          ", bug_ids)
+print("Fixed repeat_interleave head IDs:", fix_ids)
+
+assert bug_ids == [0.0, 1.0, 0.0, 1.0]
+assert fix_ids == [0.0, 0.0, 1.0, 1.0]
+```
+
+```text title="Output"
+Buggy repeat head IDs:           [0.0, 1.0, 0.0, 1.0]
+Fixed repeat_interleave head IDs: [0.0, 0.0, 1.0, 1.0]
+```
+
+**How it works:**
+
+1. GQA groups contiguous query heads `(Q0, Q1) -> K0` and `(Q2, Q3) -> K1`.
+2. `repeat_interleave(group, dim=1)` enforces that exact contiguous grouping so saved checkpoints and fused kernels agree.
+
+</details>
+
+### M55-C10 · Build Cross-Attention from product queries to review keys/values
+
+<Badge text="Core" variant="note" />
+
+Implement a `CrossAttention(d_model=8, n_heads=2)` layer where queries come from product `P002` (`Noise-Cancelling Headphones` aspects `["quality", "battery", "delivery"]`) and keys/values come from the first `P002` review in `data/reviews.csv`. Verify rectangular weight shape `(1, 2, 3, T_kv)`, row sums of `1.0`, and that passing a `kv_pad_mask` zeroing the last 2 key tokens puts `0.0` weight on them.
+
+```text title="Expected output"
+Review R00017 T_kv=23 | out=(1, 3, 8) | w=(1, 2, 3, 23)
+Masked last-2-keys weight: 0.0 | row sums ok: True
+```
+
+```python norun title="Starter"
+r_p002 = reviews.loc[reviews["product_id"] == "P002"].iloc[0]
+rev_toks = re.findall(r"[a-z']+", r_p002["text"].lower())
+# TODO: implement CrossAttention, run on random (1, 3, 8) queries & (1, T_kv, 8) KV,
+# and test kv_pad_mask blocking the last 2 keys
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Cross-attention uses `T_q = x_q.shape[1]` for `Q` and `T_kv = x_kv.shape[1]` for `K, V`, with **no** causal mask.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Apply `kv_pad_mask` via `scores.masked_fill(kv_pad_mask[:, None, None, :], float("-inf"))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class CrossAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.d_head = d_model // n_heads
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, d_model, bias=False)
+        self.w_v = nn.Linear(d_model, d_model, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self,
+        x_q: torch.Tensor,
+        x_kv: torch.Tensor,
+        kv_pad_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, T_q, C = x_q.shape
+        T_kv = x_kv.shape[1]
+        q = self.w_q(x_q).view(B, T_q, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x_kv).view(B, T_kv, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(x_kv).view(B, T_kv, self.n_heads, self.d_head).transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        if kv_pad_mask is not None:
+            scores = scores.masked_fill(kv_pad_mask[:, None, None, :], float("-inf"))
+        w = F.softmax(scores, dim=-1)
+        out = self.w_o((w @ v).transpose(1, 2).contiguous().view(B, T_q, C))
+        return out, w
+
+
+r_p002 = reviews.loc[reviews["product_id"] == "P002"].iloc[0]
+rev_toks = re.findall(r"[a-z']+", r_p002["text"].lower())
+T_kv = len(rev_toks)
+
+torch.manual_seed(42)
+cross = CrossAttention(d_model=8, n_heads=2)
+xq = torch.randn(1, 3, 8)
+xkv = torch.randn(1, T_kv, 8)
+pad_mask = torch.zeros(1, T_kv, dtype=torch.bool)
+pad_mask[:, -2:] = True
+
+with torch.no_grad():
+    out, w = cross(xq, xkv, kv_pad_mask=pad_mask)
+
+tail_mass = float(w[:, :, :, -2:].sum())
+sums_ok = bool(torch.allclose(w.sum(-1), torch.ones(1, 2, 3)))
+rid_str = r_p002["review_id"]
+print(f"Review {rid_str} T_kv={T_kv} | out={tuple(out.shape)} | w={tuple(w.shape)}")
+print(f"Masked last-2-keys weight: {tail_mass:.1f} | row sums ok: {sums_ok}")
+
+assert out.shape == (1, 3, 8) and w.shape == (1, 2, 3, T_kv)
+assert tail_mass == 0.0
+```
+
+```text title="Output"
+Review R00017 T_kv=23 | out=(1, 3, 8) | w=(1, 2, 3, 23)
+Masked last-2-keys weight: 0.0 | row sums ok: True
+```
+
+**How it works:**
+
+1. `CrossAttention` decouples query length (`3`) from key/value length (`T_kv`), returning output shape `(1, 3, 8)` matching `x_q`.
+2. Masking the last two source tokens before softmax zeroes their attention mass cleanly without touching row normalization.
+
+</details>
+
+### M55-C11 · Choose a method: select MHA, GQA, or MQA under a GPU VRAM budget
+
+<Badge text="Core" variant="note" />
+
+**Choose a method:** You must serve a 32-layer model (`H_q = 32`, `d_head = 128`, FP16) at batch size `B = 8` and context length `T = 16384` inside a `24.0 GB` KV-cache VRAM budget (after weights are loaded). Write a helper that evaluates candidate `n_kv_heads in (32, 16, 8, 4, 1)` and selects the **highest-capacity** architecture (largest `n_kv_heads`) that fits inside the budget. Print the table and selected variant.
+
+```text title="Expected output"
+MHA    (H_kv=32) | batch=8 KV cache= 64.00 GB | fits=False
+GQA-16 (H_kv=16) | batch=8 KV cache= 32.00 GB | fits=False
+GQA-8  (H_kv= 8) | batch=8 KV cache= 16.00 GB | fits=True
+GQA-4  (H_kv= 4) | batch=8 KV cache=  8.00 GB | fits=True
+MQA    (H_kv= 1) | batch=8 KV cache=  2.00 GB | fits=True
+Selected highest-capacity option within 24.0 GB: GQA-8
+```
+
+```python norun title="Starter"
+budget_gb = 24.0
+candidates = [32, 16, 8, 4, 1]
+# TODO: compute total batch=8 KV-cache GB for each candidate and pick the largest that fits
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Multiply the per-sequence KV-cache formula by `batch_size = 8`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+A higher `n_kv_heads` preserves more attention expressivity, so pick `max(h for h in candidates if mem(h) <= budget_gb)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+budget_gb = 24.0
+batch_size, n_layers, d_head, seq_len, dtype_bytes = 8, 32, 128, 16384, 2
+candidates = [32, 16, 8, 4, 1]
+
+best_h = None
+for h_kv in candidates:
+    gb = (batch_size * 2 * n_layers * h_kv * d_head * seq_len * dtype_bytes) / (1024**3)
+    fits = gb <= budget_gb
+    kind = "MHA" if h_kv == 32 else ("MQA" if h_kv == 1 else f"GQA-{h_kv}")
+    print(f"{kind:6s} (H_kv={h_kv:2d}) | batch=8 KV cache={gb:6.2f} GB | fits={fits}")
+    if fits and best_h is None:
+        best_h = h_kv
+
+print(f"Selected highest-capacity option within {budget_gb:.1f} GB: GQA-{best_h}")
+assert best_h == 8
+```
+
+```text title="Output"
+MHA    (H_kv=32) | batch=8 KV cache= 64.00 GB | fits=False
+GQA-16 (H_kv=16) | batch=8 KV cache= 32.00 GB | fits=False
+GQA-8  (H_kv= 8) | batch=8 KV cache= 16.00 GB | fits=True
+GQA-4  (H_kv= 4) | batch=8 KV cache=  8.00 GB | fits=True
+MQA    (H_kv= 1) | batch=8 KV cache=  2.00 GB | fits=True
+Selected highest-capacity option within 24.0 GB: GQA-8
+```
+
+**How it works:**
+
+1. At batch size `8` and `16K` context, MHA needs `64.00 GB` and GQA-16 needs `32.00 GB`—both OOM!
+2. GQA-8 fits comfortably at `16.00 GB` while keeping $8\times$ more KV capacity than MQA (`2.00 GB`), making GQA-8 the optimal engineering choice.
+
+</details>
+
+### M55-C12 · Implement streaming online softmax over $K$ chunks
+
+<Badge text="Core" variant="note" />
+
+Write `streaming_softmax_weighted_sum(scores, values, chunk_size=5)` that processes a 1D score vector `scores` (`(T,)`) and value matrix `values` (`(T, D)`) in slices of `chunk_size` using online softmax (`m`, `l`, `acc`, and `alpha = exp(m - m_new)`). Verify on `T = 23, D = 8` (`torch.manual_seed(42)`) that the output matches `F.softmax(scores, dim=0) @ values` to `< 1e-6`.
+
+```text title="Expected output"
+Streaming online softmax (T=23, chunk=5) max abs diff: 4.77e-07
+```
+
+```python norun title="Starter"
+def streaming_softmax_weighted_sum(
+    scores: torch.Tensor, values: torch.Tensor, chunk_size: int = 5
+) -> torch.Tensor:
+    # TODO: maintain running max m, normalizer l, and unnormalized output acc
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Initialize `m = torch.tensor(float("-inf"))`, `l = torch.tensor(0.0)`, and `acc = torch.zeros(values.shape[-1])`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+For each chunk `s_c, v_c`, update `m_new = torch.maximum(m, s_c.max())`, `alpha = torch.exp(m - m_new)`, `p = torch.exp(s_c - m_new)`, `l = alpha * l + p.sum()`, `acc = alpha * acc + p @ v_c`, and finally return `acc / l`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def streaming_softmax_weighted_sum(
+    scores: torch.Tensor, values: torch.Tensor, chunk_size: int = 5
+) -> torch.Tensor:
+    m = torch.tensor(float("-inf"), dtype=scores.dtype)
+    l_acc = torch.tensor(0.0, dtype=scores.dtype)
+    acc = torch.zeros(values.shape[-1], dtype=values.dtype)
+
+    for start in range(0, scores.shape[0], chunk_size):
+        s_c = scores[start : start + chunk_size]
+        v_c = values[start : start + chunk_size]
+        m_new = torch.maximum(m, s_c.max())
+        alpha = torch.exp(m - m_new)
+        p_c = torch.exp(s_c - m_new)
+        l_acc = alpha * l_acc + p_c.sum()
+        acc = alpha * acc + p_c @ v_c
+        m = m_new
+
+    return acc / l_acc
+
+
+torch.manual_seed(42)
+s = torch.randn(23) * 4.0  # large logits to test numerical stability
+v = torch.randn(23, 8)
+ref = F.softmax(s, dim=0) @ v
+got = streaming_softmax_weighted_sum(s, v, chunk_size=5)
+err = float((ref - got).abs().max())
+
+print(f"Streaming online softmax (T=23, chunk=5) max abs diff: {err:.2e}")
+assert err < 1e-6
+```
+
+```text title="Output"
+Streaming online softmax (T=23, chunk=5) max abs diff: 4.77e-07
+```
+
+**How it works:**
+
+1. Even when logits are scaled by `4.0` (spanning roughly `-10` to `+10`), subtracting `m_new` keeps every exponent $\le 0$, preventing overflow.
+2. Dividing `acc / l_acc` once at the end reproduces exact single-pass softmax to single-precision accuracy.
+
+</details>
+
+## Challenge
+
+### M55-X01 · Implement block-tiled causal FlashAttention and verify against SDPA
+
+<Badge text="Challenge" variant="danger" />
+
+Implement `flash_causal_attention(q, k, v, block_q=16, block_kv=16)` from scratch in PyTorch without ever forming a `(T, T)` score matrix. Test it on `(B=2, H=4, T=64, D=32)` (`torch.manual_seed(42)`) against both naive causal attention and `F.scaled_dot_product_attention(q, k, v, is_causal=True)`, asserting max error `< 1e-5` against both.
+
+```text title="Expected output"
+Max diff vs naive: 5.96e-07 | Max diff vs PyTorch SDPA: 2.98e-07
+```
+
+```python norun title="Starter"
+def flash_causal_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_q: int = 16,
+    block_kv: int = 16,
+) -> torch.Tensor:
+    # TODO: outer loop over Q tiles, inner loop over causal KV tiles using online softmax
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Inside the Q-tile `[qs, qe)`, only iterate `ks` in `range(0, qe, block_kv)`—any KV tile with `ks >= qe` is 100% masked out by causality.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Build local positions `q_pos = torch.arange(qs, qe)[:, None]` and `k_pos = torch.arange(ks, ke)[None, :]`, masking `k_pos > q_pos` with `float("-inf")` before computing `block_max`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def flash_causal_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_q: int = 16,
+    block_kv: int = 16,
+) -> torch.Tensor:
+    B, H, T, D = q.shape
+    scale = 1.0 / math.sqrt(D)
+    out = torch.zeros_like(q)
+
+    for qs in range(0, T, block_q):
+        qe = min(qs + block_q, T)
+        qb = q[:, :, qs:qe, :]
+        bq = qe - qs
+        m_i = torch.full((B, H, bq, 1), float("-inf"), dtype=q.dtype)
+        l_i = torch.zeros((B, H, bq, 1), dtype=q.dtype)
+        acc = torch.zeros((B, H, bq, D), dtype=q.dtype)
+        q_pos = torch.arange(qs, qe)[:, None]
+
+        for ks in range(0, qe, block_kv):
+            ke = min(ks + block_kv, T)
+            sc = (qb @ k[:, :, ks:ke, :].transpose(-2, -1)) * scale
+            sc = sc.masked_fill(torch.arange(ks, ke)[None, :] > q_pos, float("-inf"))
+            m_new = torch.maximum(m_i, sc.max(dim=-1, keepdim=True).values)
+            alpha = torch.exp(m_i - m_new)
+            p = torch.exp(sc - m_new)
+            l_i = alpha * l_i + p.sum(dim=-1, keepdim=True)
+            acc = alpha * acc + p @ v[:, :, ks:ke, :]
+            m_i = m_new
+
+        out[:, :, qs:qe, :] = acc / l_i
+    return out
+
+
+torch.manual_seed(42)
+q = torch.randn(2, 4, 64, 32)
+k = torch.randn(2, 4, 64, 32)
+v = torch.randn(2, 4, 64, 32)
+
+mask = torch.triu(torch.ones(64, 64, dtype=torch.bool), diagonal=1)
+sc_naive = ((q @ k.transpose(-2, -1)) / math.sqrt(32)).masked_fill(mask, float("-inf"))
+naive = F.softmax(sc_naive, dim=-1) @ v
+sdpa = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+flash = flash_causal_attention(q, k, v, block_q=16, block_kv=16)
+
+e_naive = float((naive - flash).abs().max())
+e_sdpa = float((sdpa - flash).abs().max())
+print(f"Max diff vs naive: {e_naive:.2e} | Max diff vs PyTorch SDPA: {e_sdpa:.2e}")
+
+assert e_naive < 1e-5 and e_sdpa < 1e-5
+```
+
+```text title="Output"
+Max diff vs naive: 5.96e-07 | Max diff vs PyTorch SDPA: 2.98e-07
+```
+
+**How it works:**
+
+1. Only `(B, H, 16, 16)` score tiles ever exist in memory at once—never the `(B, H, 64, 64)` matrix.
+2. Online softmax rescaling guarantees exact mathematical equivalence to both naive attention and PyTorch's fused SDPA kernel.
+
+</details>
+
+### M55-X02 · Handle non-divisible rectangular tiles and count skipped causal blocks
+
+<Badge text="Challenge" variant="danger" />
+
+Extend your tiled causal FlashAttention to also return `(out, computed_tiles, total_tiles)` where `total_tiles` is `ceil(T / block_q) * ceil(T / block_kv)` and `computed_tiles` counts only the non-empty causal tiles actually evaluated. Run it on `T = 53` with rectangular tiles `(block_q=16, block_kv=12)`, assert exact agreement with SDPA (`< 1e-5`), and print the fraction of tiles skipped by causal pruning.
+
+```text title="Expected output"
+T=53, tile=16x12 | max diff=3.58e-07 | tiles=14/20 (skipped 30.0%)
+```
+
+```python norun title="Starter"
+def flash_causal_instrumented(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, block_q: int, block_kv: int
+) -> tuple[torch.Tensor, int, int]:
+    # TODO: return (out, computed_tiles, total_tiles)
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`n_q = math.ceil(T / block_q)` and `n_kv = math.ceil(T / block_kv)` give `total_tiles = n_q * n_kv`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Increment `computed_tiles += 1` inside the `for ks in range(0, qe, block_kv)` loop; tiles with `ks >= qe` are skipped completely!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def flash_causal_instrumented(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, block_q: int, block_kv: int
+) -> tuple[torch.Tensor, int, int]:
+    B, H, T, D = q.shape
+    scale = 1.0 / math.sqrt(D)
+    out = torch.zeros_like(q)
+    computed = 0
+    total = math.ceil(T / block_q) * math.ceil(T / block_kv)
+
+    for qs in range(0, T, block_q):
+        qe = min(qs + block_q, T)
+        qb = q[:, :, qs:qe, :]
+        bq = qe - qs
+        m_i = torch.full((B, H, bq, 1), float("-inf"), dtype=q.dtype)
+        l_i = torch.zeros((B, H, bq, 1), dtype=q.dtype)
+        acc = torch.zeros((B, H, bq, D), dtype=q.dtype)
+        q_pos = torch.arange(qs, qe)[:, None]
+
+        for ks in range(0, qe, block_kv):
+            ke = min(ks + block_kv, T)
+            computed += 1
+            sc = (qb @ k[:, :, ks:ke, :].transpose(-2, -1)) * scale
+            sc = sc.masked_fill(torch.arange(ks, ke)[None, :] > q_pos, float("-inf"))
+            m_new = torch.maximum(m_i, sc.max(dim=-1, keepdim=True).values)
+            alpha = torch.exp(m_i - m_new)
+            p = torch.exp(sc - m_new)
+            l_i = alpha * l_i + p.sum(dim=-1, keepdim=True)
+            acc = alpha * acc + p @ v[:, :, ks:ke, :]
+            m_i = m_new
+
+        out[:, :, qs:qe, :] = acc / l_i
+
+    return out, computed, total
+
+
+torch.manual_seed(42)
+q = torch.randn(1, 2, 53, 16)
+k = torch.randn(1, 2, 53, 16)
+v = torch.randn(1, 2, 53, 16)
+ref = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+out, comp, tot = flash_causal_instrumented(q, k, v, block_q=16, block_kv=12)
+err = float((ref - out).abs().max())
+skipped_pct = 100.0 * (tot - comp) / tot
+
+print(
+    f"T=53, tile=16x12 | max diff={err:.2e} "
+    f"| tiles={comp}/{tot} (skipped {skipped_pct:.1f}%)"
+)
+assert err < 1e-5 and comp < tot
+```
+
+```text title="Output"
+T=53, tile=16x12 | max diff=3.58e-07 | tiles=14/20 (skipped 30.0%)
+```
+
+**How it works:**
+
+1. `min(qs + block_q, T)` and `min(ks + block_kv, T)` handle arbitrary non-divisible edge tiles cleanly.
+2. Causal tile pruning skips all strictly upper-triangular blocks, cutting compute by nearly half on long sequences.
+
+</details>
+
+### M55-X03 · Build tiled sliding-window FlashAttention skipping out-of-window blocks
+
+<Badge text="Challenge" variant="danger" />
+
+Implement `flash_sliding_window(q, k, v, window_size=12, block_q=8, block_kv=8)` so each query tile `[qs, qe)` skips **both** future KV tiles (`ks >= qe`) **and** expired past KV tiles (`ke <= qs - window_size + 1`). Verify on `(1, 2, 40, 16)` that it matches naive sliding-window causal attention to `< 1e-5` and print how many tiles it evaluates out of `25` total tiles.
+
+```text title="Expected output"
+Sliding-window Flash (T=40, W=12) | max diff=3.58e-07 | tiles=12/25
+```
+
+```python norun title="Starter"
+def flash_sliding_window(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    window_size: int = 12,
+    block_q: int = 8,
+    block_kv: int = 8,
+) -> tuple[torch.Tensor, int]:
+    # TODO: skip KV tiles strictly before qs - window_size + 1 or at/after qe
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+The earliest key any query in `[qs, qe)` can attend to is `min_k = max(0, qs - window_size + 1)`. Start the KV loop at `(min_k // block_kv) * block_kv`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Inside each tile, mask `(k_pos > q_pos) | ((q_pos - k_pos) >= window_size)` with `float("-inf")`. Guard against rows that are completely masked inside the *first* tile of a block using `torch.where(torch.isneginf(m_new), ...)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def flash_sliding_window(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    window_size: int = 12,
+    block_q: int = 8,
+    block_kv: int = 8,
+) -> tuple[torch.Tensor, int]:
+    B, H, T, D = q.shape
+    scale = 1.0 / math.sqrt(D)
+    out = torch.zeros_like(q)
+    tiles_run = 0
+
+    for qs in range(0, T, block_q):
+        qe = min(qs + block_q, T)
+        qb = q[:, :, qs:qe, :]
+        bq = qe - qs
+        m_i = torch.full((B, H, bq, 1), float("-inf"), dtype=q.dtype)
+        l_i = torch.zeros((B, H, bq, 1), dtype=q.dtype)
+        acc = torch.zeros((B, H, bq, D), dtype=q.dtype)
+        q_pos = torch.arange(qs, qe)[:, None]
+
+        min_k = max(0, qs - window_size + 1)
+        ks_start = (min_k // block_kv) * block_kv
+        for ks in range(ks_start, qe, block_kv):
+            ke = min(ks + block_kv, T)
+            tiles_run += 1
+            sc = (qb @ k[:, :, ks:ke, :].transpose(-2, -1)) * scale
+            k_pos = torch.arange(ks, ke)[None, :]
+            blk_mask = (k_pos > q_pos) | ((q_pos - k_pos) >= window_size)
+            sc = sc.masked_fill(blk_mask, float("-inf"))
+
+            b_max = sc.max(dim=-1, keepdim=True).values
+            m_new = torch.maximum(m_i, b_max)
+            valid_m = ~torch.isneginf(m_new)
+            safe_m = torch.where(valid_m, m_new, torch.zeros_like(m_new))
+            alpha = torch.where(valid_m, torch.exp(m_i - safe_m), torch.zeros_like(m_i))
+            p = torch.where(valid_m, torch.exp(sc - safe_m), torch.zeros_like(sc))
+
+            l_i = alpha * l_i + p.sum(dim=-1, keepdim=True)
+            acc = alpha * acc + p @ v[:, :, ks:ke, :]
+            m_i = m_new
+
+        out[:, :, qs:qe, :] = acc / l_i
+
+    return out, tiles_run
+
+
+torch.manual_seed(42)
+q = torch.randn(1, 2, 40, 16)
+k = torch.randn(1, 2, 40, 16)
+v = torch.randn(1, 2, 40, 16)
+
+idx = torch.arange(40)
+full_mask = (idx[None, :] > idx[:, None]) | ((idx[:, None] - idx[None, :]) >= 12)
+raw_ref = (q @ k.transpose(-2, -1)) / math.sqrt(16)
+ref = F.softmax(raw_ref.masked_fill(full_mask, float("-inf")), dim=-1) @ v
+
+got, n_tiles = flash_sliding_window(q, k, v, window_size=12, block_q=8, block_kv=8)
+err = float((ref - got).abs().max())
+print(f"Sliding-window Flash (T=40, W=12) | max diff={err:.2e} | tiles={n_tiles}/25")
+assert err < 1e-5 and n_tiles < 15
+```
+
+```text title="Output"
+Sliding-window Flash (T=40, W=12) | max diff=3.58e-07 | tiles=12/25
+```
+
+**How it works:**
+
+1. Starting `ks` at `(max(0, qs - W + 1) // block_kv) * block_kv` skips old tiles completely, giving $O(T \cdot W)$ tile work instead of $O(T^2)$.
+2. Guarding `torch.isneginf(m_new)` prevents `-inf - (-inf) = NaN` on the trailing rows of a query block whose window has not started yet inside the earliest KV tile.
+
+</details>
+
+### M55-X04 · Verify cached step-by-step GQA decoding matches full causal prefill
+
+<Badge text="Challenge" variant="danger" />
+
+Implement a `CachedGQA(d_model=32, n_heads=4, n_kv_heads=2)` module whose `forward(x, past_kv=None)` returns `(out, new_kv)`. Run a 12-token sequence `x` in two ways: (1) all 12 tokens at once (causal prefill), and (2) prefill the first 8 tokens, then feed tokens `8, 9, 10, 11` one token at a time using `past_kv`. Assert that the last 4 outputs match to `< 1e-5` and verify the cached `K` shape has `H_kv = 2` (not `4`!).
+
+```text title="Expected output"
+Cached K shape (compact H_kv=2): (1, 2, 12, 8)
+Step-by-step vs full prefill max diff: 5.96e-08
+```
+
+```python norun title="Starter"
+class CachedGQA(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int) -> None:
+        super().__init__()
+        # TODO: initialize W_Q, W_K, W_V, W_O
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        # TODO: project, concat with past_kv along seq dim BEFORE repeat_interleave
+        raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Store `k` and `v` in the cache at their compact `(B, n_kv_heads, T_total, d_head)` shape—expand via `repeat_interleave` only right before the dot product!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+When `T_q == 1` (single decoding step) and `past_kv` holds all prior keys, the single new query is allowed to attend to *every* cached key (`causal` mask is only needed when `T_q > 1`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class CachedGQA(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.group = n_heads // n_kv_heads
+        self.d_head = d_model // n_heads
+        kv_dim = n_kv_heads * self.d_head
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, kv_dim, bias=False)
+        self.w_v = nn.Linear(d_model, kv_dim, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        B, T_q, C = x.shape
+        q = self.w_q(x).view(B, T_q, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x).view(B, T_q, self.n_kv_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(x).view(B, T_q, self.n_kv_heads, self.d_head).transpose(1, 2)
+
+        if past_kv is not None:
+            k = torch.cat([past_kv[0], k], dim=2)
+            v = torch.cat([past_kv[1], v], dim=2)
+        new_kv = (k, v)
+
+        k_exp = k.repeat_interleave(self.group, dim=1)
+        v_exp = v.repeat_interleave(self.group, dim=1)
+        T_k = k_exp.shape[2]
+        scores = (q @ k_exp.transpose(-2, -1)) / math.sqrt(self.d_head)
+        if T_q > 1:
+            q_pos = torch.arange(T_k - T_q, T_k)[:, None]
+            k_pos = torch.arange(T_k)[None, :]
+            scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+        w = F.softmax(scores, dim=-1)
+        ctx = (w @ v_exp).transpose(1, 2).contiguous().view(B, T_q, C)
+        return self.w_o(ctx), new_kv
+
+
+torch.manual_seed(42)
+layer = CachedGQA(d_model=32, n_heads=4, n_kv_heads=2)
+x = torch.randn(1, 12, 32)
+
+with torch.no_grad():
+    full_out, _ = layer(x)
+    _, kv = layer(x[:, :8, :])
+    step_outs = []
+    for t in range(8, 12):
+        y_t, kv = layer(x[:, t : t + 1, :], past_kv=kv)
+        step_outs.append(y_t)
+    cached_tail = torch.cat(step_outs, dim=1)
+
+err = float((full_out[:, 8:, :] - cached_tail).abs().max())
+print(f"Cached K shape (compact H_kv=2): {tuple(kv[0].shape)}")
+print(f"Step-by-step vs full prefill max diff: {err:.2e}")
+
+assert kv[0].shape == (1, 2, 12, 8)
+assert err < 1e-5
+```
+
+```text title="Output"
+Cached K shape (compact H_kv=2): (1, 2, 12, 8)
+Step-by-step vs full prefill max diff: 5.96e-08
+```
+
+**How it works:**
+
+1. Caching `(k, v)` *before* `repeat_interleave` stores only `n_kv_heads = 2` heads in memory instead of `4`.
+2. Each single-token decoding step computes only a `(1 x T_k)` row of scores instead of the full `(T x T)` matrix, previewing the full KV-cache engine you will build in [module 57](/llms/57-pretraining-and-decoding/).
+
+</details>
+
+### M55-X05 · Interpret a result: audit attention entropy across real reviews with vs. without negation
+
+<Badge text="Challenge" variant="danger" />
+
+**Interpret a result:** Select the first 50 reviews in `data/reviews.csv` containing the word `"not"` and the first 50 reviews without `"not"`. Using a specialized negation-tracking causal head (`q` fires on adjectives/verbs `{"good", "great", "worth", "easy", "recommend", "bad", "cheap", "match"}`, `k` fires on negation cues `{"not", "never", "won't"}`), compute the mean Shannon entropy of the attention row at the *final* token of each review for both groups. Print both mean entropies and verify that reviews with negation have strictly **lower** attention entropy (sharper focus onto the negation anchor!).
+
+```text title="Expected output"
+Mean final-token entropy (with 'not'):    0.5288 nats
+Mean final-token entropy (without 'not'): 2.5221 nats
+Sharpness drop when negation is present:  1.9934 nats
+```
+
+```python norun title="Starter"
+neg_cues = {"not", "never", "won't"}
+targets = {"good", "great", "worth", "easy", "recommend", "bad", "cheap", "match"}
+# TODO: split first 50 reviews with 'not' vs 50 without 'not', score final-token entropy
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Filter with `reviews["text"].str.contains(r"\bnot\b", case=False, regex=True)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+When a review contains a negation key (`score = 4.0`) versus background keys (`score = 0.0`), softmax concentrates probability mass onto the negation key, lowering Shannon entropy $-\sum_j p_j \ln p_j$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+neg_cues = {"not", "never", "won't"}
+has_not = reviews["text"].str.contains(r"\bnot\b", case=False, regex=True)
+with_not = reviews.loc[has_not, "text"].iloc[:50].tolist()
+no_not = reviews.loc[~has_not, "text"].iloc[:50].tolist()
+
+
+def final_token_negation_entropy(texts: list[str]) -> float:
+    entropies = []
+    for txt in texts:
+        toks = re.findall(r"[a-z']+", txt.lower())
+        if not toks:
+            continue
+        k_vec = torch.tensor(
+            [[4.0, 0.5] if t in neg_cues else [0.0, 0.5] for t in toks],
+            dtype=torch.float32,
+        )
+        q_last = torch.tensor([[2.0, 0.5]], dtype=torch.float32)
+        scores = (q_last @ k_vec.T) / math.sqrt(2.0)
+        w = F.softmax(scores, dim=-1).squeeze(0)
+        ent = float(-(w * w.clamp_min(1e-12).log()).sum())
+        entropies.append(ent)
+    return float(np.mean(entropies))
+
+
+h_with = final_token_negation_entropy(with_not)
+h_without = final_token_negation_entropy(no_not)
+print(f"Mean final-token entropy (with 'not'):    {h_with:.4f} nats")
+print(f"Mean final-token entropy (without 'not'): {h_without:.4f} nats")
+print(f"Sharpness drop when negation is present:  {h_without - h_with:.4f} nats")
+
+assert h_with < h_without - 0.5
+```
+
+```text title="Output"
+Mean final-token entropy (with 'not'):    0.5288 nats
+Mean final-token entropy (without 'not'): 2.5221 nats
+Sharpness drop when negation is present:  1.9934 nats
+```
+
+**How it works:**
+
+1. In reviews without negation cues, every key scores identically, so the negation head falls back to high-entropy near-uniform attention across the sequence.
+2. Whenever `"not"` appears, the negation head snaps sharply onto that key, collapsing attention entropy by more than `1.5` nats—just like real specialized attention heads in trained Transformers!
+
+</details>

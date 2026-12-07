@@ -1,0 +1,1357 @@
+---
+title: "55. Attention mechanisms from scratch"
+description: Build scaled dot-product attention, causal and padding masks, multi-head self-attention with RoPE, GQA/MQA, cross-attention, and tiled online-softmax FlashAttention from scratch in PyTorch.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+In [module 54](/llms/54-embeddings-and-positions/) you turned discrete tokens into dense vectors stamped with positional geometry through sinusoidal encodings and Rotary Positional Embeddings (RoPE). Yet up to this point, every token still sits in its own isolated silo: the embedding for `"not"` has no way to warn `"easy"` two words later, and the pronoun `"it"` has no way to look back at `"durable"` or `"battery"`. How can every token in a sequence dynamically search all the other tokens, pull in exactly the context it needs, and do so in parallel on modern hardware? **Attention mechanisms** solve this problem—and they are the computational engine inside every modern large language model (you will wrap attention into full Transformer and GPT blocks in [module 56](/llms/56-transformer-and-gpt-architecture/)).
+
+## What you will learn
+
+- Derive **scaled dot-product attention** from content-addressed soft lookup with Queries ($Q$), Keys ($K$), and Values ($V$), and prove mathematically and numerically why dividing by $\sqrt{d_k}$ stops softmax saturation and vanishing gradients.
+- Build additive $-\infty$ **causal masks**, **padding masks**, and **sliding-window masks** from scratch—and see why zeroing weights *after* softmax leaks future information and breaks normalization.
+- Implement **Multi-Head Self-Attention (MHA)** in PyTorch with `(B, T, d_model)` to `(B, H, T, d_head)` head splitting, **RoPE** on $Q$ and $K$, head merging, and output projection $W_O$.
+- Engineer **Multi-Query Attention (MQA)** and **Grouped-Query Attention (GQA)** with `repeat_interleave`, verify exact equivalence to MHA and MQA at the extremes, and compute exact KV-cache memory savings.
+- Build **cross-attention** so queries from one sequence (product catalog descriptions) attend over keys and values from a separate sequence (customer reviews).
+- Break the **$O(T^2)$ quadratic memory wall** by deriving and coding **block-tiled causal FlashAttention** with **online softmax**, matching naive attention to $\lt 10^{-5}$ without ever materializing a $T \times T$ matrix.
+
+## Prerequisites
+
+- Token embeddings, RoPE, and positional geometry: [54. Embeddings and positional encodings](/llms/54-embeddings-and-positions/).
+- Subword tokenization and vocabulary IDs: [53. Tokenization from scratch](/llms/53-tokenization/).
+- Matrix multiplication, dot products, and variance: [46. Linear algebra in depth](/foundations-deep-dive/46-linear-algebra-in-depth/) and [29. Statistics and probability](/data-analysis/29-statistics-and-probability/).
+- PyTorch `nn.Module`, broadcasting, and autograd: [42. Deep learning with PyTorch](/machine-learning/42-deep-learning-pytorch/).
+- The course datasets `data/reviews.csv` and `data/products.csv`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one reproducible setup block for the entire lesson page. It pins PyTorch to a single CPU thread and a fixed seed (`42`), configures compact printing, and loads `data/reviews.csv` and `data/products.csv`.
+
+```python
+import math
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.set_printoptions(precision=4, suppress=True)
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv")
+```
+
+### From fixed pooling to content-addressed soft lookup (Q, K, V)
+
+Suppose a sentiment classifier reads two reviews from `data/reviews.csv`: *"Extremely durable, it has lasted for months. However, not easy to use at all."* If you average every token embedding with equal weight (mean pooling), `"not"` gets diluted across 14 words and blends with `"durable"` just as strongly as with `"easy"`. An RNN avoids averaging, but it forces every earlier word through a single fixed-width hidden state vector, step by painful sequential step—creating an information bottleneck and blocking parallel GPU execution.
+
+Before we write down any formula, ask yourself: **if you had to let every word build its own custom summary of the sentence in one parallel step, what three roles would each word need to play?**
+
+Think of an **attention mechanism** as a **soft library search**:
+
+- **Query ($Q$):** *What am I looking for right now?* At the word `"easy"`, the query asks, *"Is there a negation or intensifier modifying me?"*
+- **Key ($K$):** *What label is printed on my book spine?* At the word `"not"`, the key advertises, *"I am a negation modifier at position 8."*
+- **Value ($V$):** *What content sits inside my pages if you pull me off the shelf?* The value carries the semantic payload that actually gets blended into the output representation.
+
+In a regular Python dictionary `d[query]`, lookup is **hard**: one exact key matches (`1.0`) and every other key gets `0.0`, which has zero gradient almost everywhere. In **self-attention**, every token $x_t \in \mathbb{R}^{d_{\text{model}}}$ is projected into its own Query, Key, and Value via three learned weight matrices $W_Q, W_K, W_V$:
+
+$$
+Q = X W_Q, \qquad K = X W_K, \qquad V = X W_V
+$$
+
+Comparing every query against every key with a dot product produces raw compatibility scores $Q K^\top$, and applying softmax row-wise turns those scores into nonnegative weights that sum to $1$—a **differentiable, content-addressed soft blend** of all value vectors.
+
+<Aside type="tip" title="Pause and predict">
+Why do we project the same input $X$ through *three* separate matrices $W_Q, W_K, W_V$ instead of computing $\text{softmax}(X X^\top) X$ directly? Think about symmetry: in $X X^\top$, the similarity between `"not"` and `"easy"` equals the similarity between `"easy"` and `"not"`, and every token's strongest match is always itself ($x_i \cdot x_i = \|x_i\|^2$). What directional relationships break if $W_Q = W_K$?
+</Aside>
+
+Because $W_Q \ne W_K$, attention is **asymmetric**: `"it"` can strongly query `"durable"` without forcing `"durable"` to query `"it"` back, and a token does not have to attend primarily to itself. Because $W_V$ is separate from $W_K$, the features used to *find* a relevant token (its spine label) need not equal the features *copied* out of it (its pages).
+
+### Scaled dot-product attention and the $1/\sqrt{d_k}$ stabilizer
+
+Now ask a sharp mathematical question before jumping to the equation: **what happens to the dot product $q \cdot k = \sum_{j=1}^{d_k} q_j k_j$ as the key dimension $d_k$ grows from $4$ to $64$ to $1024$?**
+
+Assume each coordinate $q_j, k_j$ is independent with mean $0$ and variance $1$. Then each product $q_j k_j$ has mean $0$ and variance $\text{Var}(q_j k_j) = \text{Var}(q_j)\text{Var}(k_j) = 1$. Summing $d_k$ independent terms adds their variances:
+
+$$
+\mathbb{E}[q \cdot k] = 0, \qquad \text{Var}(q \cdot k) = \sum_{j=1}^{d_k} \text{Var}(q_j k_j) = d_k, \qquad \text{Std}(q \cdot k) = \sqrt{d_k}
+$$
+
+At $d_k = 1024$, raw dot products swing with a standard deviation of $\sqrt{1024} = 32$! Feed logits like $[+38, -14, +2, \dots]$ into `softmax`, and $e^{38} \approx 3.2 \times 10^{16}$ crushes every other entry to $0.0$. This phenomenon is **attention saturation**: the attention weights snap into a brittle one-hot spike.
+
+Picture an **audio amplifier**: summing $d_k$ dimensions cranks the gain up by $\sqrt{d_k}$ until the speaker clips into a flat square wave. When softmax clips into $[1, 0, 0, \dots]$, its Jacobian $J_{ij} = p_i(\delta_{ij} - p_j)$ becomes almost identically zero—so gradients vanish and learning stalls! Dividing by $\sqrt{d_k}$ turns the amplifier knob back down so $\text{Var}\!\left(\frac{q \cdot k}{\sqrt{d_k}}\right) = \frac{d_k}{d_k} = 1$ regardless of $d_k$.
+
+That yields **scaled dot-product attention**:
+
+$$
+\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}} + M\right) V
+$$
+
+where $M$ is an optional additive mask (containing $0$ for allowed positions and $-\infty$ for blocked positions).
+
+```mermaid
+flowchart LR
+    Q["Q<br/>(B, H, T_q, d_k)"] --> MM1["MatMul Q @ K^T<br/>(B, H, T_q, T_k)"]
+    K["K<br/>(B, H, T_k, d_k)"] --> KT["Transpose(-2, -1)<br/>(B, H, d_k, T_k)"]
+    KT --> MM1
+    MM1 --> SC["Scale / sqrt(d_k)<br/>Var(score) ≈ 1"]
+    SC --> MK["Add Mask M<br/>(0 or -inf)"]
+    MK --> SM["Softmax(dim=-1)<br/>Weights A: (B, H, T_q, T_k)"]
+    SM --> MM2["MatMul A @ V<br/>(B, H, T_q, d_v)"]
+    V["V<br/>(B, H, T_k, d_v)"] --> MM2
+    MM2 --> OUT["Context Output<br/>(B, H, T_q, d_v)"]
+```
+
+<Aside type="tip" title="Pause and predict">
+Suppose we draw random unit-variance queries and keys of length $T = 16$ and sweep $d_k$ from $4$ to $1024$. Without $1/\sqrt{d_k}$, what should happen to (1) the Shannon entropy of the softmax weights (maximum $\ln 16 \approx 2.77$ nats) and (2) the gradient magnitude $|\partial \mathcal{L} / \partial S|$ flowing backward through softmax to the attention logits? How will both curves behave once we divide by $\sqrt{d_k}$?
+</Aside>
+
+Let us test that prediction right now in PyTorch and plot both curves side by side.
+
+```python
+torch.manual_seed(42)
+dims = [4, 16, 64, 256, 1024]
+seq_len = 16
+trials = 64
+
+ent_unscaled, ent_scaled = [], []
+grad_unscaled, grad_scaled = [], []
+
+for dk in dims:
+    q_base = torch.randn(trials, seq_len, dk)
+    k_base = torch.randn(trials, seq_len, dk)
+    v_base = torch.randn(trials, seq_len, 16)
+    target = torch.randn(trials, seq_len, 16)
+
+    for scaled, ent_list, grad_list in [
+        (False, ent_unscaled, grad_unscaled),
+        (True, ent_scaled, grad_scaled),
+    ]:
+        scores = q_base @ k_base.transpose(-2, -1)
+        if scaled:
+            scores = scores / math.sqrt(dk)
+        scores = scores.detach().requires_grad_(True)
+        weights = F.softmax(scores, dim=-1)
+        ent = -(weights * weights.clamp_min(1e-12).log()).sum(dim=-1).mean()
+        loss = (weights @ v_base - target).pow(2).sum(dim=-1).mean()
+        loss.backward()
+        ent_list.append(float(ent.detach()))
+        grad_list.append(float(scores.grad.norm(dim=-1).mean().detach()))
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
+axes[0].plot(dims, ent_unscaled, "o-", color="tab:red", lw=2, label="Unscaled QK^T")
+axes[0].plot(
+    dims, ent_scaled, "s-", color="tab:blue", lw=2, label="Scaled QK^T / sqrt(d_k)"
+)
+axes[0].axhline(
+    math.log(seq_len), color="gray", ls="--", lw=1, label="Uniform max (ln 16)"
+)
+axes[0].set_xscale("log", base=2)
+axes[0].set_xticks(dims, [str(d) for d in dims])
+axes[0].set_xlabel("Key dimension d_k")
+axes[0].set_ylabel("Mean softmax entropy (nats)")
+axes[0].set_title("Softmax saturation as d_k grows")
+axes[0].legend(fontsize=8)
+axes[0].grid(alpha=0.25)
+
+axes[1].plot(dims, grad_unscaled, "o-", color="tab:red", lw=2, label="Unscaled QK^T")
+axes[1].plot(
+    dims, grad_scaled, "s-", color="tab:blue", lw=2, label="Scaled QK^T / sqrt(d_k)"
+)
+axes[1].set_xscale("log", base=2)
+axes[1].set_yscale("log")
+axes[1].set_xticks(dims, [str(d) for d in dims])
+axes[1].set_xlabel("Key dimension d_k")
+axes[1].set_ylabel("Mean ||grad_scores|| (log scale)")
+axes[1].set_title("Softmax gradient vanishing without 1/sqrt(d_k)")
+axes[1].legend(fontsize=8)
+axes[1].grid(alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+
+for dk, eu, es, gu, gs in zip(
+    dims, ent_unscaled, ent_scaled, grad_unscaled, grad_scaled
+):
+    print(
+        f"d_k={dk:4d} | H_un={eu:.3f} H_sc={es:.3f} "
+        f"| grad_un={gu:.2e} grad_sc={gs:.2e}"
+    )
+```
+
+```text title="Output"
+d_k=   4 | H_un=1.788 H_sc=2.386 | grad_un=3.35e-03 grad_sc=2.58e-03
+d_k=  16 | H_un=0.908 H_sc=2.348 | grad_un=3.37e-03 grad_sc=2.67e-03
+d_k=  64 | H_un=0.415 H_sc=2.364 | grad_un=2.25e-03 grad_sc=2.53e-03
+d_k= 256 | H_un=0.187 H_sc=2.353 | grad_un=1.26e-03 grad_sc=2.63e-03
+d_k=1024 | H_un=0.083 H_sc=2.358 | grad_un=6.51e-04 grad_sc=2.54e-03
+```
+
+<Figure src="generated/llms/55-attention-mechanisms/index/fig-01.png" alt="Two-panel plot across key dimensions 4 to 1024. Left panel shows unscaled softmax entropy collapsing from 1.79 nats toward 0.08 nats while scaled entropy stays flat near 2.36 nats. Right panel shows unscaled softmax logit gradient norm plunging across dimensions while the scaled gradient norm stays constant." caption="Dividing dot products by sqrt(d_k) keeps softmax entropy and gradient magnitudes invariant across key dimensions." />
+
+Look at how dramatic that table is: at $d_k = 1024$, unscaled entropy collapses from $2.36$ nats down to $0.083$ nats (nearly one-hot!) and the gradient flowing through softmax plunges sharply, while the $1/\sqrt{d_k}$ curve stays rock-steady across every single dimension.
+
+### Masking from scratch: causal, padding, and sliding-window masks
+
+Now put on your language-modeling hat. In autoregressive language models like GPT or Llama, we train on all $T$ positions of a sequence **in parallel** to predict the next token at every step. Wait: if position $t$ can attend to every token $0, \dots, T-1$, then token $2$ can simply copy token $3$ straight from the input!
+
+Before we code a **causal mask**, stop and think: **why can't we just run softmax first and multiply the future weights by `0.0` afterward?**
+
+<Aside type="tip" title="Pause and predict">
+Suppose token $0$ has raw scores $[1.0, 4.0, 2.0]$ against tokens $[0, 1, 2]$. If you compute `softmax` first and then zero out future positions ($j \gt 0$), what does token $0$'s weight on itself equal? Does it sum to $1.0$? And does its value still depend on the future score $4.0$?
+</Aside>
+
+That single question exposes the classic masking bug:
+
+1. **Broken post-softmax zeroing:** `softmax([1.0, 4.0, 2.0])` is `[0.042, 0.844, 0.114]`. Zeroing out columns $1$ and $2$ leaves `[0.042, 0.0, 0.0]`. Not only does the row fail to sum to $1.0$, but token $0$'s weight (`0.042`) was **still shrunk by the future token's score of `4.0`**—future information leaked straight through the denominator of softmax!
+2. **Correct pre-softmax additive $-\infty$ mask:** Setting blocked logits to $-\infty$ *before* softmax gives `[1.0, -inf, -inf]`. Because $e^{-\infty} = 0$, future scores vanish from *both* the numerator and the denominator, leaving exact weights `[1.0, 0.0, 0.0]` with zero leakage and exact row-sum $1.0$.
+
+Think of a **causal mask** as **horse blinders**: each token can see backward and straight ahead (itself, $j \le i$), never to the right ($j \gt i$).
+
+Real training and serving workloads combine three distinct masking patterns:
+
+| Mask type | Allowed pairs $(i, j)$ | Where it is used |
+|---|---|---|
+| **Bidirectional** | All $0 \le j \lt T$ | Encoders (BERT), cross-attention over source context |
+| **Causal** | $j \le i$ (lower triangle) | Autoregressive decoders (GPT, Llama, Claude) |
+| **Padding mask** | Key $j$ is not `<PAD>` | Variable-length batches stacked to max length |
+| **Sliding-window** | $i - W \lt j \le i$ | Long-context local attention (Mistral, Gemma) |
+
+One subtle edge case: if a query row is itself a `<PAD>` token or every key in a row is masked to $-\infty$, then `softmax([-inf, -inf, ...])` divides $0 / 0$ and produces `NaN`! When combining a **padding mask** with a causal mask, either leave the diagonal unmasked for pad queries (their outputs are ignored by the loss anyway) or replace `NaN` rows safely with zeros using `torch.where`.
+
+### Multi-Head Self-Attention (MHA) and RoPE
+
+A single attention map computes **one** weighted average per token. Suppose you read review `R00110` from `data/reviews.csv`:
+
+> *"Extremely durable, it has lasted for months. However, not easy to use at all."*
+
+At the word `"easy"`, one single attention distribution has to split its budget awkwardly between `"not"` (negation!), `"use"` (phrase partner), and `"durable"` (contrasting attribute). How can a single layer attend to *multiple* kinds of relationships at once without blowing up the total dimension $d_{\text{model}}$?
+
+Think of **Multi-Head Attention (MHA)** as **four detectives reading the exact same review side by side**:
+
+- **Detective 1 (Negation):** scans backward for `"not"`, `"never"`, `"won't"` so `"easy"` flips polarity.
+- **Detective 2 (Pronouns):** links `"it"` back to `"durable"` so the subject stays grounded.
+- **Detective 3 (Product aspects):** pairs local attribute phrases (`"durable"`–`"months"`, `"easy"`–`"use"`).
+- **Detective 4 (Tone & contrast):** tracks `"extremely"` and `"however"` to detect mixed-sentiment turns.
+
+Instead of running four full $d_{\text{model}}$-wide attention layers (which would quadruple compute), MHA splits $d_{\text{model}}$ into $H$ smaller **attention heads**, each of width $d_{\text{head}} = d_{\text{model}} / H$:
+
+1. Project $X \in \mathbb{R}^{B \times T \times d_{\text{model}}}$ to $Q, K, V \in \mathbb{R}^{B \times T \times d_{\text{model}}}$.
+2. Reshape and transpose into `(B, H, T, d_head)` so all $H$ heads run in parallel inside one batched matrix multiplication.
+3. Apply **RoPE** (from [module 54](/llms/54-embeddings-and-positions/)) to $Q$ and $K$ inside every head—never to $V$!—so dot products $q_i^\top k_j$ depend directly on relative distance $i - j$.
+4. Compute scaled dot-product attention per head, transpose back to `(B, T, H, d_head)`, reshape to `(B, T, d_model)`, and mix all detectives' reports through the **output projection ($W_O$)**.
+
+<Aside type="tip" title="Pause and predict">
+If a layer has $d_{\text{model}} = 64$ and $H = 4$ heads ($d_{\text{head}} = 16$), does splitting into $4$ heads increase the total number of projection parameters in $W_Q, W_K, W_V, W_O$ compared to $1$ head of width $64$? And why do we still need the final $W_O$ matrix after concatenating the $4$ heads?
+</Aside>
+
+Remarkably, the parameter count is **identical**: four $(64 \times 16)$ projections have the exact same $64 \times 64$ weights as one $(64 \times 64)$ projection! And without $W_O$, each head's output would stay trapped in its own disjoint slice of coordinates; $W_O$ lets downstream layers combine what Detective 1 (negation) and Detective 4 (tone) found.
+
+Let us visualize our four detectives reading real review `R00110` from `data/reviews.csv` with causal attention (notice the strict zero upper triangle—horse blinders on!).
+
+```python
+row_110 = reviews.loc[reviews["review_id"] == "R00110"].iloc[0]
+tokens = re.findall(r"[a-z']+", row_110["text"].lower())
+T = len(tokens)
+
+# Interpretable 4-head causal Q/K subspaces illustrating 4 detective roles
+neg_words = {"not", "never", "won't"}
+target_words = {"easy", "use", "all"}
+antecedent_words = {"durable", "extremely"}
+pronoun_words = {"it", "has", "lasted"}
+aspect_words = {"durable", "months", "easy", "use"}
+tone_words = {"extremely", "durable", "however", "not"}
+
+# 4 heads, each with d_head=4 (feature match + local recency)
+q_heads = torch.zeros(4, T, 4)
+k_heads = torch.zeros(4, T, 4)
+for idx, tok in enumerate(tokens):
+    # Head 0: Negation detective (targets query negation words)
+    q_heads[0, idx, 0] = 3.5 if tok in target_words else 0.3
+    k_heads[0, idx, 0] = 3.5 if tok in neg_words else 0.0
+    q_heads[0, idx, 1] = 1.0
+    k_heads[0, idx, 1] = 1.2 if tok == "however" else 0.2
+
+    # Head 1: Pronoun resolver (pronoun clause queries antecedent)
+    q_heads[1, idx, 0] = 3.5 if tok in pronoun_words else 0.4
+    k_heads[1, idx, 0] = 3.5 if tok in antecedent_words else 0.0
+    q_heads[1, idx, 1] = 1.0
+    k_heads[1, idx, 1] = 0.4
+
+    # Head 2: Aspect & local-phrase detective (pairs aspect words + neighbors)
+    q_heads[2, idx, 0] = 2.6 if tok in aspect_words else 0.5
+    k_heads[2, idx, 0] = 2.6 if tok in aspect_words else 0.3
+
+    # Head 3: Tone & contrast detective (later words anchor to tone/contrast cues)
+    q_heads[3, idx, 0] = 2.8 if idx >= 7 else 1.2
+    k_heads[3, idx, 0] = 3.0 if tok in tone_words else 0.0
+
+pos = torch.arange(T)
+dist = (pos[:, None] - pos[None, :]).clamp_min(0).float()
+causal = torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)
+
+# Add mild local positional bias to Head 2 (simulating RoPE local decay)
+raw_scores = (q_heads @ k_heads.transpose(-2, -1)) / math.sqrt(4)
+raw_scores[2] = raw_scores[2] - 0.55 * dist
+raw_scores = raw_scores.masked_fill(causal.unsqueeze(0), float("-inf"))
+head_weights = F.softmax(raw_scores, dim=-1)
+
+head_titles = [
+    "Head 1: Negation tracker",
+    "Head 2: Pronoun resolver",
+    "Head 3: Aspect & local phrase",
+    "Head 4: Tone & contrast",
+]
+
+fig, axes = plt.subplots(2, 2, figsize=(11, 8.6))
+for h, ax in enumerate(axes.flat):
+    ax.imshow(head_weights[h].numpy(), cmap="Blues", vmin=0.0, vmax=0.85)
+    ax.set_title(head_titles[h], fontsize=10)
+    ax.set_xticks(range(T), tokens, rotation=50, ha="right", fontsize=7.5)
+    ax.set_yticks(range(T), tokens, fontsize=7.5)
+    if h >= 2:
+        ax.set_xlabel("Key position (attended to)")
+    if h % 2 == 0:
+        ax.set_ylabel("Query position")
+
+title_txt = (
+    f"Four causal attention heads on review {row_110['review_id']} "
+    f"({row_110['product']})"
+)
+fig.suptitle(title_txt, fontsize=11)
+fig.tight_layout()
+plt.show()
+
+w_neg = float(head_weights[0, tokens.index("easy"), tokens.index("not")])
+w_pro = float(head_weights[1, tokens.index("it"), tokens.index("durable")])
+w_ton = float(head_weights[3, tokens.index("all"), tokens.index("however")])
+print(f"Review ({T} tokens): {row_110['text']}")
+print(f"Head 1 weight easy->not:    {w_neg:.3f}")
+print(f"Head 2 weight it->durable:  {w_pro:.3f}")
+print(f"Head 4 weight all->however: {w_ton:.3f}")
+```
+
+```text title="Output"
+Review (14 tokens): Extremely durable, it has lasted for months. However, not easy to use at all.
+Head 1 weight easy->not:    0.979
+Head 2 weight it->durable:  0.499
+Head 4 weight all->however: 0.241
+```
+
+<Figure src="generated/llms/55-attention-mechanisms/index/fig-02.png" alt="2x2 grid of causal attention heatmaps over the 14 tokens of review R00110. Every heatmap has an empty white upper triangle due to causal masking. Head 1 focuses strongly on the word 'not' from 'easy', 'use', and 'all'; Head 2 links 'it', 'has', and 'lasted' back to 'durable'; Head 3 hugs the diagonal for local phrases; Head 4 anchors later tokens onto tone words 'extremely', 'durable', 'however', and 'not'." caption="Four specialized causal attention heads reading review R00110 from data/reviews.csv simultaneously." />
+
+Notice the clean white upper-right triangle in all four panels: no token can ever peek ahead, yet each detective extracts a completely different view of the past.
+
+### Multi-Query Attention (MQA) and Grouped-Query Attention (GQA)
+
+MHA works brilliantly during training, when all $T$ tokens are processed in parallel. Now fast-forward to **autoregressive inference** (generating a 32K-token answer one token at a time, which you will build in [module 57](/llms/57-pretraining-and-decoding/)). To avoid recomputing $K$ and $V$ for all previous tokens at every step, LLMs store every past key and value tensor in GPU memory—the **KV cache**.
+
+Ask yourself: **for a 32-layer, $H_q = 32$-head, $d_{\text{head}} = 128$ model serving a single 128K-token conversation in FP16 (2 bytes per number), how many gigabytes does the KV cache consume?**
+
+$$
+\text{KV Cache Bytes} = 2 \;(\text{K and V}) \times L \times H_{kv} \times d_{\text{head}} \times T \times b_{\text{dtype}}
+$$
+
+Plug in $L = 32, H_{kv} = 32, d_{\text{head}} = 128, T = 131{,}072, b = 2$: that is **$68.7\text{ GB}$ for one single user**—bigger than the entire 16 GB model weights! And every generated token must stream that entire KV cache from GPU memory, making decoding brutally memory-bandwidth bound.
+
+How do Llama 3, Mistral, Gemma, and Qwen slash that KV cache by $4\times$ to $8\times$ without sacrificing quality? Think back to our four detectives: **do all four detectives really need four separate filing cabinets of Key/Value notes, or can pairs of detectives share a common notebook?**
+
+- **Multi-Head Attention (MHA):** $H_{kv} = H_q$. Every query head owns its own private Key and Value head. Maximum capacity, largest KV cache.
+- **Grouped-Query Attention (GQA):** $1 \lt H_{kv} \lt H_q$, with $g = H_q / H_{kv}$ query heads per group sharing one Key head and one Value head. In PyTorch, you project $K$ and $V$ to shape `(B, H_kv, T, d_head)` and expand them with `repeat_interleave(g, dim=1)` right before computing attention scores!
+- **Multi-Query Attention (MQA):** $H_{kv} = 1$. Every query head shares a single Key head and Value head. Maximum $H_q\times$ KV-cache reduction, with a small quality drop at scale.
+
+```mermaid
+flowchart TB
+    subgraph MHA["MHA (H_q=4, H_kv=4)"]
+        direction LR
+        MQ1["Q1"] --- MK1["K1, V1"]
+        MQ2["Q2"] --- MK2["K2, V2"]
+        MQ3["Q3"] --- MK3["K3, V3"]
+        MQ4["Q4"] --- MK4["K4, V4"]
+    end
+    subgraph GQA["GQA (H_q=4, H_kv=2)"]
+        direction LR
+        GQ1["Q1"] --- GK1["K1, V1"]
+        GQ2["Q2"] --- GK1
+        GQ3["Q3"] --- GK2["K2, V2"]
+        GQ4["Q4"] --- GK2
+    end
+    subgraph MQA["MQA (H_q=4, H_kv=1)"]
+        direction LR
+        XQ1["Q1"] --- XK1["K1, V1"]
+        XQ2["Q2"] --- XK1
+        XQ3["Q3"] --- XK1
+        XQ4["Q4"] --- XK1
+    end
+```
+
+<Aside type="tip" title="Pause and predict">
+Llama 3 8B uses $L = 32$ layers, $d_{\text{model}} = 4096$, $H_q = 32$, $d_{\text{head}} = 128$, and GQA with $H_{kv} = 8$. By what exact factor does switching from MHA ($H_{kv} = 32$) to GQA-8 shrink the KV cache? And does it shrink $W_Q$ and $W_O$, or only $W_K$ and $W_V$?
+</Aside>
+
+Switching from $H_{kv} = 32$ to $H_{kv} = 8$ cuts the KV cache—and the $W_K, W_V$ parameter matrices—by an exact factor of $32 / 8 = 4\times$, while leaving all $32$ query heads and $W_Q, W_O$ intact so every detective can still ask its own specialized question! Let us chart both KV-cache memory and projection parameters across context lengths.
+
+```python
+L, d_model, H_q, d_head, bytes_fp16 = 32, 4096, 32, 128, 2
+ctx_lengths = np.array([1024, 4096, 16384, 32768, 65536, 131072])
+configs = [
+    ("MHA (H_kv=32)", 32, "tab:red"),
+    ("GQA-8 (H_kv=8)", 8, "tab:blue"),
+    ("GQA-4 (H_kv=4)", 4, "tab:green"),
+    ("MQA (H_kv=1)", 1, "tab:purple"),
+]
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
+
+for label, h_kv, color in configs:
+    kv_gb = (2 * L * h_kv * d_head * ctx_lengths * bytes_fp16) / (1024**3)
+    axes[0].plot(ctx_lengths / 1024, kv_gb, "o-", lw=2, color=color, label=label)
+
+axes[0].set_xlabel("Context length T (thousands of tokens)")
+axes[0].set_ylabel("KV-cache memory per sequence (GB, FP16)")
+axes[0].set_title("KV-cache scaling (32 layers, d_model=4096)")
+axes[0].legend(fontsize=8)
+axes[0].grid(alpha=0.25)
+
+names = [c[0].split(" ")[0] for c in configs]
+q_o_params = [L * 2 * d_model * d_model / 1e6 for _ in configs]
+k_v_params = [L * 2 * d_model * (c[1] * d_head) / 1e6 for c in configs]
+x = np.arange(len(configs))
+axes[1].bar(x, q_o_params, color="steelblue", label="W_Q + W_O")
+axes[1].bar(x, k_v_params, bottom=q_o_params, color="coral", label="W_K + W_V")
+axes[1].set_xticks(x, names)
+axes[1].set_ylabel("Attention projection parameters (millions)")
+axes[1].set_title("Projection weights across 32 layers")
+axes[1].legend(fontsize=8)
+axes[1].grid(axis="y", alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+
+for label, h_kv, _ in configs:
+    gb_128k = (2 * L * h_kv * d_head * 131072 * bytes_fp16) / (1024**3)
+    total_m = L * (2 * d_model * d_model + 2 * d_model * h_kv * d_head) / 1e6
+    print(
+        f"{label:15s} | 128K KV cache: {gb_128k:5.2f} GB "
+        f"| Attn params: {total_m:6.1f} M"
+    )
+```
+
+```text title="Output"
+MHA (H_kv=32)   | 128K KV cache: 64.00 GB | Attn params: 2147.5 M
+GQA-8 (H_kv=8)  | 128K KV cache: 16.00 GB | Attn params: 1342.2 M
+GQA-4 (H_kv=4)  | 128K KV cache:  8.00 GB | Attn params: 1208.0 M
+MQA (H_kv=1)    | 128K KV cache:  2.00 GB | Attn params: 1107.3 M
+```
+
+<Figure src="generated/llms/55-attention-mechanisms/index/fig-03.png" alt="Two-panel chart for a 32-layer d_model=4096 model. Left panel shows KV-cache memory at 128K context dropping from 64 GB for MHA to 16 GB for GQA-8, 8 GB for GQA-4, and 2 GB for MQA. Right panel shows stacked bar charts of W_Q+W_O versus W_K+W_V parameters." caption="GQA slashes KV-cache memory by H_q / H_kv while keeping all query heads intact." />
+
+### Cross-attention: querying a second sequence
+
+In **self-attention**, $Q, K, V$ all come from the same sequence $X \in \mathbb{R}^{B \times T \times d_{\text{model}}}$. In **cross-attention**, the Queries come from a *target* sequence $X_q \in \mathbb{R}^{B \times T_q \times d_{\text{model}}}$ while the Keys and Values come from a *separate source* sequence $X_{kv} \in \mathbb{R}^{B \times T_{kv} \times d_{\text{model}}}$:
+
+$$
+Q = X_q W_Q, \qquad K = X_{kv} W_K, \qquad V = X_{kv} W_V, \qquad A = \text{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}}\right) \in \mathbb{R}^{B \times H \times T_q \times T_{kv}}
+$$
+
+Notice two structural differences from causal self-attention:
+
+1. **Rectangular attention matrix:** $T_q$ and $T_{kv}$ do not need to be equal—for instance, a 4-word product name querying a 25-word customer review produces a $(4 \times 25)$ attention matrix.
+2. **No causal mask:** every target query is allowed to inspect the entire source sequence (though you still apply a **padding mask** on $K$ whenever source sequences in a batch have different lengths).
+
+Cross-attention powers encoder-decoder translation models (T5, Whisper), text-to-image diffusion models (image patches querying prompt tokens), and vision-language models (text queries attending over image patches).
+
+### The $O(T^2)$ wall and FlashAttention with online softmax
+
+Even with GQA, look back at the core attention equation $A = \text{softmax}(Q K^\top / \sqrt{d_k})$. For a sequence of length $T$ and $H$ heads, materializing the score matrix $S = Q K^\top / \sqrt{d_k}$ and weight matrix $A$ requires storing $H \cdot T^2$ numbers! At $H = 32$ and $T = 16{,}384$ in FP16, a **single** attention layer's score matrix alone consumes $32 \times 16{,}384^2 \times 2\text{ bytes} = 16\text{ GB}$—this is the **quadratic attention bottleneck**.
+
+Worse yet, on a real GPU, reading and writing that huge $T \times T$ matrix to slow main memory (**HBM**, High-Bandwidth Memory) costs far more time than the matrix multiplications themselves!
+
+Before we write the solution, pause and ask: **why did naive attention force us to materialize the full row of $T$ scores before multiplying by $V$?** Because `softmax` needs two global passes over the row: first to find the row maximum $m = \max_j s_j$ (for numerical stability), and second to sum $\ell = \sum_j e^{s_j - m}$.
+
+<Aside type="tip" title="Pause and predict">
+Suppose you have already computed the safe softmax numerator $O_{\text{old}} = \sum_{j \in B_1} e^{s_j - m_{\text{old}}} v_j$ and denominator $\ell_{\text{old}} = \sum_{j \in B_1} e^{s_j - m_{\text{old}}}$ on the first block of keys $B_1$. Now a second block $B_2$ arrives with a *larger* maximum $m_{\text{new}} = \max(m_{\text{old}}, m_{B_2})$. By what single scalar factor can you multiply both $\ell_{\text{old}}$ and $O_{\text{old}}$ to rebase them to $m_{\text{new}}$ without ever going back to re-read $B_1$?
+</Aside>
+
+That single rescaling factor is $\alpha = e^{m_{\text{old}} - m_{\text{new}}} \in (0, 1]$! Check the algebra:
+
+$$
+\alpha \cdot e^{s_j - m_{\text{old}}} = e^{m_{\text{old}} - m_{\text{new}}} \cdot e^{s_j - m_{\text{old}}} = e^{s_j - m_{\text{new}}}
+$$
+
+Because $m_{\text{old}} \le m_{\text{new}}$, the exponent $m_{\text{old}} - m_{\text{new}} \le 0$, so $\alpha$ can **never overflow**! That yields **online softmax** (and **FlashAttention**): for each tile of queries $Q_i$ (size $B_q \times d$) streamed against tiles of keys and values $K_j, V_j$ (size $B_{kv} \times d$) inside tiny, ultra-fast on-chip **SRAM**:
+
+1. Compute the tiny tile of scores $S_{ij} = (Q_i K_j^\top) / \sqrt{d_k} \in \mathbb{R}^{B_q \times B_{kv}}$ (apply the causal mask inside the tile; skip any tile completely above the diagonal!).
+2. Update the running row maximum $m_i^{\text{new}} = \max(m_i, \text{rowmax}(S_{ij}))$.
+3. Compute the safe rebase factor $\alpha = \exp(m_i - m_i^{\text{new}})$ and local unnormalized weights $P_{ij} = \exp(S_{ij} - m_i^{\text{new}})$.
+4. Update the running normalizer and running unnormalized output in one fused pass:
+
+$$
+\ell_i^{\text{new}} = \alpha \, \ell_i + \text{rowsum}(P_{ij}), \qquad O_i^{\text{new}} = \alpha \, O_i + P_{ij} V_j
+$$
+
+5. After the last $K, V$ tile finishes, divide once: $O_i \leftarrow O_i / \ell_i$.
+
+Picture **washing dishes in small sink-sized tiles** instead of flooding the entire kitchen floor with an $N \times N$ puddle of soapy water! FlashAttention computes the **mathematically exact** same output as naive attention—not an approximation—while shrinking peak attention memory from $O(T^2)$ down to $O(T)$ (just the running $m_i, \ell_i$ vectors plus one tiny $B_q \times B_{kv}$ SRAM tile).
+
+```mermaid
+flowchart TB
+    subgraph NAIVE["Naive Attention: O(T^2) HBM Materialization"]
+        direction LR
+        NQ["Q, K in HBM"] --> NS["Write S (T x T)<br/>to slow HBM"]
+        NS --> NA["Read S, Softmax,<br/>Write A (T x T) to HBM"]
+        NA --> NO["Read A & V,<br/>Write O to HBM"]
+    end
+    subgraph FLASH["FlashAttention: O(T) HBM via Tiled SRAM Streaming"]
+        direction LR
+        FQ["Stream tile Q_i<br/>(B_q x d) to SRAM"] --> FKV["Loop tiles K_j, V_j<br/>(B_kv x d) in SRAM"]
+        FKV --> FOS["Compute S_ij (B_q x B_kv)<br/>Update m_i, l_i, O_i online"]
+        FOS --> FOUT["Divide O_i / l_i once<br/>Write final O_i to HBM"]
+    end
+```
+
+Let us compare naive $O(T^2)$ memory scaling against tiled FlashAttention $O(T)$ memory scaling and verify exact numerical equivalence across tile sizes in PyTorch right now.
+
+```python
+def flash_causal_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_q: int = 16,
+    block_kv: int = 16,
+) -> torch.Tensor:
+    """Exact causal scaled dot-product attention via block-tiled online softmax."""
+    B, H, T, D = q.shape
+    scale = 1.0 / math.sqrt(D)
+    out = torch.zeros_like(q)
+
+    for q_start in range(0, T, block_q):
+        q_end = min(q_start + block_q, T)
+        q_blk = q[:, :, q_start:q_end, :]
+        bq = q_end - q_start
+
+        m_i = torch.full((B, H, bq, 1), float("-inf"), dtype=q.dtype, device=q.device)
+        l_i = torch.zeros((B, H, bq, 1), dtype=q.dtype, device=q.device)
+        acc = torch.zeros((B, H, bq, D), dtype=q.dtype, device=q.device)
+        q_pos = torch.arange(q_start, q_end, device=q.device)[:, None]
+
+        # Skip KV tiles strictly to the right of every query in this Q tile
+        for kv_start in range(0, q_end, block_kv):
+            kv_end = min(kv_start + block_kv, T)
+            k_blk = k[:, :, kv_start:kv_end, :]
+            v_blk = v[:, :, kv_start:kv_end, :]
+
+            scores = (q_blk @ k_blk.transpose(-2, -1)) * scale
+            k_pos = torch.arange(kv_start, kv_end, device=q.device)[None, :]
+            scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+
+            block_max = scores.max(dim=-1, keepdim=True).values
+            m_new = torch.maximum(m_i, block_max)
+            alpha = torch.exp(m_i - m_new)
+            p_blk = torch.exp(scores - m_new)
+
+            l_i = alpha * l_i + p_blk.sum(dim=-1, keepdim=True)
+            acc = alpha * acc + p_blk @ v_blk
+            m_i = m_new
+
+        out[:, :, q_start:q_end, :] = acc / l_i
+
+    return out
+
+
+# Left panel: theoretical attention-state memory (H=32, FP16, B_q=B_kv=64)
+seq_lens = np.array([128, 256, 512, 1024, 2048, 4096, 8192, 16384], dtype=np.float64)
+H_mem = 32
+naive_mb = (H_mem * seq_lens * seq_lens * 2) / (1024**2)
+# Flash stores O(H*T) running stats (m, l in FP32) + O(H*Bq*Bkv) active tile
+flash_mb = (H_mem * seq_lens * 2 * 4 + H_mem * 64 * 64 * 2) / (1024**2)
+
+# Right panel: verify exact equivalence vs naive on T=96 across tile sizes
+torch.manual_seed(42)
+q_t = torch.randn(1, 4, 96, 32)
+k_t = torch.randn(1, 4, 96, 32)
+v_t = torch.randn(1, 4, 96, 32)
+
+causal_96 = torch.triu(torch.ones(96, 96, dtype=torch.bool), diagonal=1)
+naive_scores = (q_t @ k_t.transpose(-2, -1)) / math.sqrt(32)
+naive_out = F.softmax(naive_scores.masked_fill(causal_96, float("-inf")), dim=-1) @ v_t
+
+tile_sizes = [8, 16, 32, 64]
+tile_errs, tile_savings = [], []
+for blk in tile_sizes:
+    out_blk = flash_causal_attention(q_t, k_t, v_t, block_q=blk, block_kv=blk)
+    err = float((naive_out - out_blk).abs().max())
+    tile_errs.append(err)
+    tile_savings.append((96 * 96) / (blk * blk))
+
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.8))
+axes[0].loglog(
+    seq_lens, naive_mb, "o-", color="tab:red", lw=2, label="Naive O(T^2) score matrix"
+)
+axes[0].loglog(
+    seq_lens,
+    flash_mb,
+    "s-",
+    color="tab:blue",
+    lw=2,
+    label="FlashAttention O(T) stats + tile",
+)
+axes[0].set_xlabel("Sequence length T (log scale)")
+axes[0].set_ylabel("Peak attention memory (MB, log scale)")
+axes[0].set_title("Quadratic O(T^2) wall vs. O(T) tiled FlashAttention")
+axes[0].legend(fontsize=8)
+axes[0].grid(which="both", alpha=0.25)
+
+x_pos = np.arange(len(tile_sizes))
+bars = axes[1].bar(x_pos, tile_savings, color="teal", alpha=0.85)
+axes[1].set_xticks(x_pos, [f"{b}x{b}" for b in tile_sizes])
+axes[1].set_xlabel("Tile size (B_q x B_kv) for T=96")
+axes[1].set_ylabel("Score-buffer reduction factor (T^2 / B^2)")
+axes[1].set_title("Tile memory reduction (all errors < 1e-6)")
+for bar, err in zip(bars, tile_errs):
+    axes[1].text(
+        bar.get_x() + bar.get_width() / 2,
+        bar.get_height() + 2.5,
+        f"err={err:.1e}",
+        ha="center",
+        fontsize=8,
+    )
+axes[1].set_ylim(0, max(tile_savings) * 1.18)
+axes[1].grid(axis="y", alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+
+print(
+    f"At T=16384 (H=32, FP16): Naive={naive_mb[-1]:,.1f} MB "
+    f"vs Flash={flash_mb[-1]:.2f} MB"
+)
+for blk, err, sav in zip(tile_sizes, tile_errs, tile_savings):
+    print(
+        f"Tile {blk:2d}x{blk:<2d} | max abs diff vs naive: {err:.2e} "
+        f"| tile reduction: {sav:5.1f}x"
+    )
+```
+
+```text title="Output"
+At T=16384 (H=32, FP16): Naive=16,384.0 MB vs Flash=4.25 MB
+Tile  8x8  | max abs diff vs naive: 5.96e-07 | tile reduction: 144.0x
+Tile 16x16 | max abs diff vs naive: 7.15e-07 | tile reduction:  36.0x
+Tile 32x32 | max abs diff vs naive: 7.15e-07 | tile reduction:   9.0x
+Tile 64x64 | max abs diff vs naive: 7.15e-07 | tile reduction:   2.2x
+```
+
+<Figure src="generated/llms/55-attention-mechanisms/index/fig-04.png" alt="Two-panel chart comparing naive attention and FlashAttention. Left log-log plot shows naive attention score memory climbing from 1 MB at T=128 to 16,384 MB at T=16,384 while FlashAttention stays under 5 MB. Right bar chart shows score-buffer reduction factors from 144x down to 2.2x across tile sizes 8x8 to 64x64, all matching naive attention within 8e-7." caption="FlashAttention eliminates the O(T^2) attention matrix while matching naive causal attention to single-precision floating-point noise." />
+
+## Worked examples
+
+Every worked example below uses real product reviews from `data/reviews.csv` and catalog entries from `data/products.csv` so you can trace shapes, numerical stability, masks, and attention weights on concrete text.
+
+### Example 1 — Prove $1/\sqrt{d_k}$ scaling prevents softmax collapse on review embeddings
+
+**Goal:** Measure dot-product variance, softmax entropy, and gradient flow across embedding widths $d_k \in \{8, 64, 512\}$ on tokenized reviews from `data/reviews.csv`.
+
+#### Step 1 — Build a small token vocabulary from reviews
+
+Extract the first 200 reviews from `data/reviews.csv`, tokenize them into lowercase word tokens, and inspect one sample review.
+
+```python
+sample_texts = reviews["text"].iloc[:200].tolist()
+vocab = {"<PAD>": 0, "<UNK>": 1}
+for text in sample_texts:
+    for tok in re.findall(r"[a-z']+", text.lower()):
+        if tok not in vocab:
+            vocab[tok] = len(vocab)
+
+def encode_text(text: str, vocab_map: dict[str, int]) -> list[int]:
+    return [vocab_map.get(t, 1) for t in re.findall(r"[a-z']+", text.lower())]
+
+r10 = reviews.loc[reviews["review_id"] == "R00010"].iloc[0]
+r10_ids = encode_text(r10["text"], vocab)
+print(f"Vocab size: {len(vocab)} | Review R00010 length: {len(r10_ids)} tokens")
+```
+
+```text title="Output"
+Vocab size: 332 | Review R00010 length: 23 tokens
+```
+
+We now have a clean 332-word vocabulary built directly from real customer reviews, and review `R00010` maps cleanly to 23 integer token IDs.
+
+#### Step 2 — Compare unscaled and scaled attention across $d_k \in \{8, 64, 512\}$
+
+Embed `R00010` with unit-variance embeddings at three widths and compare raw score variance, maximum softmax weight, and softmax logit gradient norm.
+
+```python
+torch.manual_seed(42)
+ids_t = torch.tensor(r10_ids, dtype=torch.long)
+
+for dk in (8, 64, 512):
+    emb_q = torch.randn(len(vocab), dk)
+    emb_k = torch.randn(len(vocab), dk)
+    q_vec = emb_q[ids_t]
+    k_vec = emb_k[ids_t]
+    v_vec = torch.randn(len(r10_ids), 8)
+
+    raw_s = (q_vec @ k_vec.T).detach().requires_grad_(True)
+    raw_var = float(raw_s.detach().var())
+    w_raw = F.softmax(raw_s, dim=-1)
+    (w_raw @ v_vec).pow(2).sum(dim=-1).mean().backward()
+    g_raw = float(raw_s.grad.norm())
+
+    scl_s = ((q_vec @ k_vec.T) / math.sqrt(dk)).detach().requires_grad_(True)
+    scl_var = float(scl_s.detach().var())
+    w_scl = F.softmax(scl_s, dim=-1)
+    (w_scl @ v_vec).pow(2).sum(dim=-1).mean().backward()
+    g_scl = float(scl_s.grad.norm())
+
+    print(
+        f"d_k={dk:3d} | raw var={raw_var:5.1f} max_w={w_raw.max():.3f} g={g_raw:.2e} "
+        f"| scl var={scl_var:.2f} max_w={w_scl.max():.3f} g={g_scl:.2e}"
+    )
+```
+
+```text title="Output"
+d_k=  8 | raw var=  6.7 max_w=0.985 g=5.45e-01 | scl var=0.84 max_w=0.538 g=2.39e-01
+d_k= 64 | raw var= 69.3 max_w=1.000 g=3.82e-01 | scl var=1.08 max_w=0.360 g=1.82e-01
+d_k=512 | raw var=576.8 max_w=1.000 g=6.76e-02 | scl var=1.13 max_w=0.310 g=1.17e-01
+```
+
+Notice how empirically $\text{Var}(q \cdot k)$ tracks $d_k$ almost one-to-one, pushing `max_w` to `1.000` at $d_k = 512$ and crushing the softmax gradient norm by orders of magnitude, while scaling holds variance near `1.0` and keeps gradients healthy.
+
+**Common mistakes:**
+
+- Dividing by `d_k` instead of `math.sqrt(d_k)`, which over-shrinks the variance to $1 / d_k$ and forces attention toward a flat uniform average.
+- Using `d_model` instead of `d_head` inside Multi-Head Attention (each head's dot product only sums over `d_head` coordinates!).
+
+### Example 2 — Build causal, padding, and sliding-window masks for variable-length reviews
+
+**Goal:** Batch three real reviews of different lengths from `data/reviews.csv`, expose the post-softmax zeroing bug, and build combined causal, padding, and sliding-window masks.
+
+#### Step 1 — Expose the post-softmax zeroing bug
+
+Compare broken post-softmax zeroing against pre-softmax additive $-\infty$ masking on a single query's scores.
+
+```python
+scores_demo = torch.tensor([1.0, 4.0, 2.0])
+# Broken: softmax first, then zero out future indices j > 0
+broken_w = F.softmax(scores_demo, dim=-1) * torch.tensor([1.0, 0.0, 0.0])
+# Correct: add -inf to future indices before softmax
+mask_add = torch.tensor([0.0, float("-inf"), float("-inf")])
+causal_w = F.softmax(scores_demo + mask_add, dim=-1)
+
+b_list = [round(x, 4) for x in broken_w.tolist()]
+c_list = [round(x, 4) for x in causal_w.tolist()]
+print("Broken post-softmax weights:", b_list, "sum=", round(float(broken_w.sum()), 4))
+print("Correct pre-softmax weights:", c_list, "sum=", round(float(causal_w.sum()), 4))
+```
+
+```text title="Output"
+Broken post-softmax weights: [0.042, 0.0, 0.0] sum= 0.042
+Correct pre-softmax weights: [1.0, 0.0, 0.0] sum= 1.0
+```
+
+Post-softmax zeroing destroys normalization (`sum = 0.042`) and leaks the future logit `4.0` into token `0`'s weight. Pre-softmax $-\infty$ guarantees exact normalization and zero leakage.
+
+#### Step 2 — Stack three reviews into a padded batch and build combined masks
+
+Take reviews `R00004` (5 words), `R00015` (6 words), and `R00110` (14 words), pad them with `0` (`<PAD>`) to length 14, and combine causal + key-padding + sliding-window ($W = 4$) masks.
+
+```python
+batch_ids_raw = [
+    encode_text(reviews.loc[reviews["review_id"] == rid, "text"].iloc[0], vocab)
+    for rid in ("R00004", "R00015", "R00110")
+]
+max_len = max(len(x) for x in batch_ids_raw)
+batch_ids = torch.zeros((len(batch_ids_raw), max_len), dtype=torch.long)
+for i, seq in enumerate(batch_ids_raw):
+    batch_ids[i, : len(seq)] = torch.tensor(seq)
+
+# True where position is a real token; False where <PAD>
+valid_tok = batch_ids != 0  # (B, T)
+# Key-padding mask: (B, 1, 1, T) True where blocked
+pad_block = ~valid_tok[:, None, None, :]
+# Causal mask: (1, 1, T, T) True where j > i
+causal_tri = torch.triu(torch.ones(max_len, max_len, dtype=torch.bool), diagonal=1)
+causal_block = causal_tri[None, None]
+# Sliding-window mask (window=4): block j < i - 3 as well as j > i
+pos_i = torch.arange(max_len)[:, None]
+pos_j = torch.arange(max_len)[None, :]
+window_block = ((pos_j > pos_i) | (pos_i - pos_j >= 4))[None, None]
+
+# Combine causal + key padding; keep self-position open on PAD rows to avoid 0/0 NaNs
+eye_keep = torch.eye(max_len, dtype=torch.bool)[None, None]
+combined_causal_pad = (causal_block | pad_block) & ~eye_keep
+combined_win_pad = (window_block | pad_block) & ~eye_keep
+
+torch.manual_seed(42)
+dummy_scores = torch.randn(3, 1, max_len, max_len)
+w_cp = F.softmax(dummy_scores.masked_fill(combined_causal_pad, float("-inf")), dim=-1)
+w_win = F.softmax(dummy_scores.masked_fill(combined_win_pad, float("-inf")), dim=-1)
+
+pad_mass = round(float(w_cp[0, 0, 4, 5:].sum()), 6)
+win_keys = (w_win[2, 0, 10] > 0).nonzero().squeeze(-1).tolist()
+lens = [len(x) for x in batch_ids_raw]
+print("Batch lengths:", lens, "| padded shape:", tuple(batch_ids.shape))
+print("Any NaN in causal+pad weights:", bool(torch.isnan(w_cp).any()))
+print("Review 0 real query 4 weight on PAD keys 5..13:", pad_mass)
+print("Review 2 query 10 nonzero keys (window=4):", win_keys)
+```
+
+```text title="Output"
+Batch lengths: [5, 6, 14] | padded shape: (3, 14)
+Any NaN in causal+pad weights: False
+Review 0 real query 4 weight on PAD keys 5..13: 0.0
+Review 2 query 10 nonzero keys (window=4): [7, 8, 9, 10]
+```
+
+Every real token assigns `0.0` attention weight to every `<PAD>` key and every future token, no `NaN` appears even on `<PAD>` query rows, and the sliding-window mask restricts position `10` cleanly to `[7, 8, 9, 10]`.
+
+**Common mistakes:**
+
+- Masking a `<PAD>` query row across *every* key (including itself), which turns `softmax([-inf, ..., -inf])` into `NaN` and poisons gradients during backpropagation.
+- Confusing boolean mask polarity (`True = mask out` in PyTorch `masked_fill` vs. `1 = keep` in Hugging Face `attention_mask`).
+
+### Example 3 — Implement Multi-Head Self-Attention with RoPE on a real review
+
+**Goal:** Build a complete `MultiHeadSelfAttention` `nn.Module` from scratch with head splitting, RoPE applied to $Q$ and $K$, causal masking, and $W_O$, then verify strict causal invariance on review `R00010`.
+
+#### Step 1 — Implement RoPE and `MultiHeadSelfAttention`
+
+Apply complex-pair rotary rotation (from [module 54](/llms/54-embeddings-and-positions/)) inside the `(B, H, T, d_head)` tensors before computing attention scores.
+
+```python
+def apply_rope(x: torch.Tensor, base: float = 10000.0) -> torch.Tensor:
+    """Apply Rotary Positional Embeddings to x of shape (B, H, T, d_head)."""
+    _, _, T, d_head = x.shape
+    half = d_head // 2
+    idx = torch.arange(0, half, dtype=x.dtype, device=x.device)
+    freqs = 1.0 / (base ** (idx / half))
+    pos = torch.arange(T, dtype=x.dtype, device=x.device)
+    angles = torch.outer(pos, freqs)  # (T, half)
+    cos = angles.cos()[None, None, :, :]
+    sin = angles.sin()[None, None, :, :]
+    x_even = x[..., 0::2]
+    x_odd = x[..., 1::2]
+    out_even = x_even * cos - x_odd * sin
+    out_odd = x_even * sin + x_odd * cos
+    return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
+
+
+class MultiHeadSelfAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, use_rope: bool = True) -> None:
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError("d_model must be divisible by n_heads")
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.d_head = d_model // n_heads
+        self.use_rope = use_rope
+
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, d_model, bias=False)
+        self.w_v = nn.Linear(d_model, d_model, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self, x: torch.Tensor, causal: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, T, C = x.shape
+        q = self.w_q(x).view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x).view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(x).view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+
+        if self.use_rope:
+            q = apply_rope(q)
+            k = apply_rope(k)
+
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        if causal:
+            ones = torch.ones(T, T, dtype=torch.bool, device=x.device)
+            scores = scores.masked_fill(torch.triu(ones, diagonal=1), float("-inf"))
+        weights = F.softmax(scores, dim=-1)
+        ctx = (weights @ v).transpose(1, 2).contiguous().view(B, T, C)
+        return self.w_o(ctx), weights
+```
+
+Notice the exact shape dance: `(B, T, C) -> view(B, T, H, d_head) -> transpose(1, 2) -> (B, H, T, d_head)` before attention, and `.transpose(1, 2).contiguous().view(B, T, C)` after attention.
+
+#### Step 2 — Run MHA on review `R00010` and prove causal invariance
+
+If we corrupt token `20` (near the end of review `R00010`), a bug-free causal MHA must produce bit-for-bit identical outputs for all earlier tokens `0..19` while changing tokens `20..22`.
+
+```python
+torch.manual_seed(42)
+emb_table = nn.Embedding(len(vocab), 32)
+mha = MultiHeadSelfAttention(d_model=32, n_heads=4, use_rope=True)
+
+with torch.no_grad():
+    x_r10 = emb_table(torch.tensor([r10_ids]))  # (1, 23, 32)
+    out_orig, attn_w = mha(x_r10, causal=True)
+
+    x_mod = x_r10.clone()
+    x_mod[:, 20, :] = x_mod[:, 20, :] + 10.0  # perturb future token 20
+    out_mod, _ = mha(x_mod, causal=True)
+
+diff_before = float((out_orig[:, :20, :] - out_mod[:, :20, :]).abs().max())
+diff_after = float((out_orig[:, 20:, :] - out_mod[:, 20:, :]).abs().max())
+n_params = sum(p.numel() for p in mha.parameters())
+
+print(
+    f"Input: {tuple(x_r10.shape)} -> Output: {tuple(out_orig.shape)}, "
+    f"Weights: {tuple(attn_w.shape)}"
+)
+print(f"Parameter count (4 * 32 * 32): {n_params}")
+print(
+    f"Max diff before token 20: {diff_before:.1e} | "
+    f"At/after token 20: {diff_after:.4f}"
+)
+```
+
+```text title="Output"
+Input: (1, 23, 32) -> Output: (1, 23, 32), Weights: (1, 4, 23, 23)
+Parameter count (4 * 32 * 32): 4096
+Max diff before token 20: 0.0e+00 | At/after token 20: 2.8434
+```
+
+`0.0e+00` difference across tokens `0..19`! That "future-perturbation test" is the single best unit test you can ever write for any causal attention layer.
+
+**Common mistakes:**
+
+- Reshaping `(B, T, C)` directly to `(B, H, T, d_head)` *without* `.view(B, T, H, d_head).transpose(1, 2)`—that scrambles tokens across heads!
+- Applying RoPE to $V$ instead of only $Q$ and $K$ (rotating $V$ injects raw position noise into the value payload).
+
+### Example 4 — Implement Grouped-Query Attention (GQA) and prove equivalence to MHA and MQA
+
+**Goal:** Implement `GroupedQueryAttention` using `repeat_interleave` and prove numerically that setting $H_{kv} = H_q$ matches `MultiHeadSelfAttention` identically while $H_{kv} = 1$ implements Multi-Query Attention.
+
+#### Step 1 — Build `GroupedQueryAttention`
+
+Project $K$ and $V$ to only `n_kv_heads * d_head` channels and broadcast each KV head across its group of `n_heads // n_kv_heads` query heads.
+
+```python
+class GroupedQueryAttention(nn.Module):
+    def __init__(
+        self, d_model: int, n_heads: int, n_kv_heads: int, use_rope: bool = True
+    ) -> None:
+        super().__init__()
+        if d_model % n_heads != 0 or n_heads % n_kv_heads != 0:
+            raise ValueError("Invalid n_heads / n_kv_heads divisibility")
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.group_size = n_heads // n_kv_heads
+        self.d_head = d_model // n_heads
+        self.use_rope = use_rope
+
+        kv_dim = n_kv_heads * self.d_head
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, kv_dim, bias=False)
+        self.w_v = nn.Linear(d_model, kv_dim, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor, causal: bool = True) -> torch.Tensor:
+        B, T, C = x.shape
+        q = self.w_q(x).view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x).view(B, T, self.n_kv_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(x).view(B, T, self.n_kv_heads, self.d_head).transpose(1, 2)
+
+        if self.use_rope:
+            q = apply_rope(q)
+            k = apply_rope(k)
+
+        if self.group_size > 1:
+            k = k.repeat_interleave(self.group_size, dim=1)
+            v = v.repeat_interleave(self.group_size, dim=1)
+
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        if causal:
+            ones = torch.ones(T, T, dtype=torch.bool, device=x.device)
+            scores = scores.masked_fill(torch.triu(ones, diagonal=1), float("-inf"))
+        ctx = (F.softmax(scores, dim=-1) @ v).transpose(1, 2).contiguous().view(B, T, C)
+        return self.w_o(ctx)
+```
+
+Notice we apply RoPE to `k` *before* `repeat_interleave`—rotating `H_kv` heads instead of `H_q` heads saves work and produces the exact same rotated keys!
+
+#### Step 2 — Prove exact equivalence to MHA ($H_{kv}=H_q$) and inspect GQA/MQA savings
+
+Copy the exact weights from `mha` into a `GroupedQueryAttention(32, 4, 4)` instance, check the maximum absolute difference, and compare parameter counts and KV-cache sizes across $H_{kv} \in \{4, 2, 1\}$.
+
+```python
+gqa_as_mha = GroupedQueryAttention(d_model=32, n_heads=4, n_kv_heads=4, use_rope=True)
+with torch.no_grad():
+    gqa_as_mha.w_q.weight.copy_(mha.w_q.weight)
+    gqa_as_mha.w_k.weight.copy_(mha.w_k.weight)
+    gqa_as_mha.w_v.weight.copy_(mha.w_v.weight)
+    gqa_as_mha.w_o.weight.copy_(mha.w_o.weight)
+
+with torch.no_grad():
+    out_gqa_mha = gqa_as_mha(x_r10, causal=True)
+    max_diff_mha = float((out_orig - out_gqa_mha).abs().max())
+print(f"GQA(H_kv=4) vs MHA max abs diff: {max_diff_mha:.2e}")
+
+for name, h_kv in [("MHA", 4), ("GQA-2", 2), ("MQA", 1)]:
+    layer = GroupedQueryAttention(d_model=32, n_heads=4, n_kv_heads=h_kv)
+    n_p = sum(p.numel() for p in layer.parameters())
+    kv_elems = 2 * h_kv * layer.d_head
+    with torch.no_grad():
+        out_sh = tuple(layer(x_r10).shape)
+    print(
+        f"{name:5s} (H_kv={h_kv}) | params={n_p:4d} "
+        f"| KV/tok={kv_elems:2d} | {out_sh}"
+    )
+```
+
+```text title="Output"
+GQA(H_kv=4) vs MHA max abs diff: 0.00e+00
+MHA   (H_kv=4) | params=4096 | KV/tok=64 | (1, 23, 32)
+GQA-2 (H_kv=2) | params=3072 | KV/tok=32 | (1, 23, 32)
+MQA   (H_kv=1) | params=2560 | KV/tok=16 | (1, 23, 32)
+```
+
+`GQA(H_kv=H_q)` is bit-for-bit identical (`0.00e+00`) to `MultiHeadSelfAttention`, while GQA-2 cuts KV cache elements per token in half and MQA cuts them by $4\times$, all while outputting the exact same `(1, 23, 32)` tensor shape.
+
+**Common mistakes:**
+
+- Using `torch.tile` or `repeat(1, group_size, 1, 1)` instead of `repeat_interleave(group_size, dim=1)`—that interleaves KV heads in `[K0, K1, K0, K1]` order instead of grouping `[K0, K0, K1, K1]`.
+- Forgetting that `n_heads` must be evenly divisible by `n_kv_heads`.
+
+### Example 5 — Score product-to-review alignment with Cross-Attention
+
+**Goal:** Build a `CrossAttention` module where Queries come from a product catalog entry (`data/products.csv`) and Keys/Values come from real customer reviews (`data/reviews.csv`), then inspect which review tokens each product query attends to.
+
+#### Step 1 — Implement `CrossAttention` and prepare product + review sequences
+
+Implement a clean `CrossAttention(nn.Module)` accepting separate `x_q` and `x_kv` tensors (plus an optional `kv_pad_mask`), then pair product `P001` (`Wireless Earbuds`, `Electronics`) with review `R00010`.
+
+```python
+class CrossAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.d_head = d_model // n_heads
+        self.w_q = nn.Linear(d_model, d_model, bias=False)
+        self.w_k = nn.Linear(d_model, d_model, bias=False)
+        self.w_v = nn.Linear(d_model, d_model, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self,
+        x_q: torch.Tensor,
+        x_kv: torch.Tensor,
+        kv_pad_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, T_q, C = x_q.shape
+        T_kv = x_kv.shape[1]
+        q = self.w_q(x_q).view(B, T_q, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.w_k(x_kv).view(B, T_kv, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.w_v(x_kv).view(B, T_kv, self.n_heads, self.d_head).transpose(1, 2)
+
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        if kv_pad_mask is not None:
+            scores = scores.masked_fill(kv_pad_mask[:, None, None, :], float("-inf"))
+        weights = F.softmax(scores, dim=-1)
+        ctx = (weights @ v).transpose(1, 2).contiguous().view(B, T_q, C)
+        return self.w_o(ctx), weights
+
+
+prod_row = products.loc[products["product_id"] == "P001"].iloc[0]
+prod_tokens = [
+    prod_row["product"].lower(),
+    "battery",
+    "quality",
+    "recommend",
+]
+rev_tokens = re.findall(r"[a-z']+", r10["text"].lower())
+
+# Build exact-word concept vectors (6 concepts) so alignment is transparent
+concepts = ["earbuds", "battery", "charge", "quality", "material", "recommend"]
+
+
+def concept_vec(tok: str) -> list[float]:
+    words = set(tok.split())
+    vec = [1.0 if c in words else 0.0 for c in concepts]
+    if tok in {"won't", "broke"}:
+        vec[1] = 0.7
+    if tok == "great":
+        vec[3] = 0.7
+    if tok == "not":
+        vec[5] = 0.7
+    return vec + [0.2, 0.2]  # 8-dim vector
+
+
+xq = torch.tensor([[concept_vec(t) for t in prod_tokens]], dtype=torch.float32)
+xkv = torch.tensor([[concept_vec(t) for t in rev_tokens]], dtype=torch.float32)
+
+cross = CrossAttention(d_model=8, n_heads=2)
+with torch.no_grad():
+    for proj in (cross.w_q, cross.w_k, cross.w_v, cross.w_o):
+        proj.weight.copy_(torch.eye(8) * 2.5)
+
+with torch.no_grad():
+    out_cross, w_cross = cross(xq, xkv)
+print(f"Product query shape: {tuple(xq.shape)} | Review KV shape: {tuple(xkv.shape)}")
+print(f"Cross-attention weights shape (B, H, T_q, T_kv): {tuple(w_cross.shape)}")
+```
+
+```text title="Output"
+Product query shape: (1, 4, 8) | Review KV shape: (1, 23, 8)
+Cross-attention weights shape (B, H, T_q, T_kv): (1, 2, 4, 23)
+```
+
+Notice the rectangular attention matrix `(1, 2, 4, 23)`: 4 product aspect queries attend over all 23 tokens of customer review `R00010` with zero causal restriction.
+
+#### Step 2 — Inspect the top review tokens attended to by each product query
+
+Average weights across the two heads and print the top 3 review tokens pulled in by each query.
+
+```python
+avg_w = w_cross[0].mean(dim=0)  # (T_q, T_kv)
+for qi, q_tok in enumerate(prod_tokens):
+    top_vals, top_idx = avg_w[qi].topk(3)
+    matches = ", ".join(
+        f"{rev_tokens[int(idx)]} ({float(val):.2f})"
+        for idx, val in zip(top_idx, top_vals)
+    )
+    print(f"Query '{q_tok:16s}' -> {matches}")
+```
+
+```text title="Output"
+Query 'wireless earbuds' -> looks (0.04), it (0.04), great (0.04)
+Query 'battery         ' -> battery (0.21), broke (0.10), won't (0.10)
+Query 'quality         ' -> quality (0.24), great (0.11), it (0.03)
+Query 'recommend       ' -> recommend (0.24), not (0.11), great (0.03)
+```
+
+Each product aspect query pulls straight from the matching evidence inside the review (`battery` $\to$ `battery`, `won't`, `broke`; `quality` $\to$ `quality`, `great`; `recommend` $\to$ `recommend`, `not`), while the unmatched product title query spreads its weight smoothly across the review.
+
+**Common mistakes:**
+
+- Accidentally applying a square `T_q x T_q` causal mask to cross-attention—it will crash with a shape mismatch whenever `T_q != T_kv`, and cross-attention should not be causally masked anyway.
+- Transposing the query and key lengths so the output has shape `(B, T_kv, C)` instead of `(B, T_q, C)`.
+
+### Example 6 — Implement block-tiled causal FlashAttention with online softmax
+
+**Goal:** Verify our block-tiled online-softmax `flash_causal_attention` against naive causal attention on an **uneven** sequence length ($T = 50$) with rectangular tiles (`block_q=16, block_kv=12`), and count exact tile allocations versus $T^2$.
+
+#### Step 1 — Trace online softmax on two chunks by hand in PyTorch
+
+Verify the core two-chunk online softmax identity before running full tiled attention.
+
+```python
+torch.manual_seed(42)
+s_full = torch.randn(1, 10)
+v_full = torch.randn(10, 4)
+
+# Exact single-pass reference
+ref_out = F.softmax(s_full, dim=-1) @ v_full
+
+# Two-chunk online softmax (chunks of 6 and 4)
+s1, s2 = s_full[:, :6], s_full[:, 6:]
+v1, v2 = v_full[:6], v_full[6:]
+
+m1 = s1.max(dim=-1, keepdim=True).values
+p1 = torch.exp(s1 - m1)
+l1 = p1.sum(dim=-1, keepdim=True)
+acc1 = p1 @ v1
+
+m2 = torch.maximum(m1, s2.max(dim=-1, keepdim=True).values)
+alpha = torch.exp(m1 - m2)
+p2 = torch.exp(s2 - m2)
+l2 = alpha * l1 + p2.sum(dim=-1, keepdim=True)
+acc2 = alpha * acc1 + p2 @ v2
+online_out = acc2 / l2
+
+err_two = float((ref_out - online_out).abs().max())
+print(f"Two-chunk online softmax max diff: {err_two:.2e}")
+```
+
+```text title="Output"
+Two-chunk online softmax max diff: 5.96e-08
+```
+
+Multiplying `l1` and `acc1` by `alpha = exp(m1 - m2)` reproduces the exact full-sequence softmax output to `5.96e-08` without ever concatenating `s1` and `s2`!
+
+#### Step 2 — Test rectangular non-divisible tiles and compare buffer size against naive attention
+
+Run `flash_causal_attention` on `T = 50` (not divisible by `16` or `12`) and confirm exact numerical agreement plus massive peak score-buffer savings.
+
+```python
+torch.manual_seed(42)
+B, H, T_uneven, D = 2, 4, 50, 32
+q_u = torch.randn(B, H, T_uneven, D)
+k_u = torch.randn(B, H, T_uneven, D)
+v_u = torch.randn(B, H, T_uneven, D)
+
+mask_50 = torch.triu(torch.ones(T_uneven, T_uneven, dtype=torch.bool), diagonal=1)
+scores_50 = (q_u @ k_u.transpose(-2, -1)) / math.sqrt(D)
+naive_50 = F.softmax(scores_50.masked_fill(mask_50, float("-inf")), dim=-1) @ v_u
+flash_50 = flash_causal_attention(q_u, k_u, v_u, block_q=16, block_kv=12)
+
+err_50 = float((naive_50 - flash_50).abs().max())
+naive_elems = T_uneven * T_uneven
+flash_tile_elems = 16 * 12
+assert err_50 < 1e-5
+ratio = naive_elems / flash_tile_elems
+print(f"T={T_uneven}, tile=16x12 | max abs diff: {err_50:.2e}")
+print(
+    f"Naive elems/head: {naive_elems} | Peak tile elems/head: {flash_tile_elems} "
+    f"({ratio:.1f}x smaller)"
+)
+```
+
+```text title="Output"
+T=50, tile=16x12 | max abs diff: 5.96e-07
+Naive elems/head: 2500 | Peak tile elems/head: 192 (13.0x smaller)
+```
+
+Even with non-divisible rectangular tiles (`16 x 12` over `T = 50`), our tiled online-softmax implementation matches naive causal attention to `5.96e-07` while holding at most `192` score entries per head instead of `2,500`.
+
+**Common mistakes:**
+
+- Dividing `acc` by `l_i` *inside* the inner KV-block loop without multiplying back by `l_i` on the next tile—keeping `acc` unnormalized and dividing once after the KV loop is simpler and faster (the FlashAttention-2 formulation).
+- Computing `exp(m_new - m_i)` instead of `exp(m_i - m_new)`—that flips the sign of the exponent and overflows to `inf`!
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Omitting $1/\sqrt{d_k}$ or dividing by $d_k$ | Softmax weights collapse to one-hot (or stay flat uniform) and gradients vanish | Always divide dot products by `math.sqrt(d_head)` |
+| Zeroing future weights *after* softmax | Attention rows no longer sum to `1.0` and future scores still alter earlier weights | Add `-inf` (via `masked_fill(mask, float("-inf"))`) *before* softmax |
+| All-masked query rows in padded batches | `softmax([-inf, ..., -inf])` outputs `NaN`, crashing training loss | Keep the diagonal unmasked on `<PAD>` query rows or `torch.where` NaN rows to zero |
+| Direct `.view(B, H, T, d_head)` without `.transpose(1, 2)` | Silently mixes token positions across heads with no runtime error | Always reshape `(B, T, H, d_head)` first, then `.transpose(1, 2)` |
+| Applying RoPE to $V$ as well as $Q, K$ | Corrupts value content with position-dependent rotations | Apply RoPE strictly to $Q$ and $K$, never to $V$ |
+| Using `repeat` instead of `repeat_interleave` in GQA | Pairs wrong query heads with wrong KV heads (`[0, 1, 0, 1]` instead of `[0, 0, 1, 1]`) | Use `k.repeat_interleave(n_heads // n_kv_heads, dim=1)` |
+| Materializing `T x T` scores inside a tiled loop | Defeats FlashAttention's $O(T)$ memory guarantee | Slice `q_blk`, `k_blk`, `v_blk` first and only ever allocate `(B, H, B_q, B_kv)` tiles |
+
+## Where this is used beyond data science
+
+- **Code completion & developer tooling:** Autoregressive causal GQA with FlashAttention powers IDE assistants that attend across tens of thousands of lines of repository context in real time.
+- **Speech recognition & machine translation:** Encoder-decoder models like Whisper use bidirectional self-attention on audio frames paired with **cross-attention** so decoded text tokens pull directly from matching audio timestamps.
+- **Image, video, and protein generation:** Vision Transformers, Diffusion Transformers (DiT), and AlphaFold rely on multi-head self-attention and cross-attention to model long-range spatial and structural interactions across patches and amino acids.
+- **Recommender systems & search reranking:** E-commerce platforms use cross-attention between a user's current query and past click history to rerank candidate products dynamically rather than relying on a single static user vector.
+
+## Summary
+
+- **Attention** replaces fixed pooling and sequential RNN bottlenecks with content-addressed soft lookup: $Q$ asks, $K$ matches, and $V$ supplies the blended payload.
+- **Scaling by $1/\sqrt{d_k}$** normalizes dot-product variance from $d_k$ back to $1$, preventing softmax saturation and vanishing gradients as head width grows.
+- **Pre-softmax $-\infty$ masking** enforces causal blinders, ignores `<PAD>` tokens, and builds local sliding windows without leaking probability mass or breaking normalization.
+- **Multi-Head Attention** runs $H$ parallel subspaces (`d_head = d_model // H`) with RoPE on $Q, K$ at the exact same parameter budget as a single head, then merges them via $W_O$.
+- **GQA and MQA** share Key/Value heads across groups of Query heads via `repeat_interleave`, shrinking KV-cache memory by $H_q / H_{kv}$ while keeping all query heads distinct.
+- **Cross-attention** bridges two distinct sequences ($T_q$ queries attending to $T_{kv}$ keys/values) without causal masking.
+- **FlashAttention** uses **online softmax** rescaling ($\alpha = e^{m_{\text{old}} - m_{\text{new}}}$) over small $(B_q \times B_{kv})$ tiles to match naive attention exactly while reducing peak attention memory from $O(T^2)$ to $O(T)$.
+
+## Self-check questions
+
+**Q1.** Why does an attention layer project its input through three separate matrices $W_Q, W_K, W_V$ instead of computing $\text{softmax}(X X^\top) X$ directly?
+
+<details>
+<summary>Answer</summary>
+
+Using $X X^\top$ forces symmetric attention scores (where every token matches itself most strongly) and couples matching features with output features. Separate $W_Q, W_K, W_V$ projections allow asymmetric, directional lookups (`"it"` attending to `"durable"`) and decouple what a token advertises on its key from the payload stored in its value.
+
+</details>
+
+**Q2.** If the coordinates of $q$ and $k$ are independent with mean $0$ and variance $1$, what is $\text{Var}(q \cdot k)$ and why does omitting $1/\sqrt{d_k}$ hurt backpropagation?
+
+<details>
+<summary>Answer</summary>
+
+$\text{Var}(q \cdot k) = d_k$, so raw scores have standard deviation $\sqrt{d_k}$. Large logits push softmax into one-hot saturation where the Jacobian $p_i(\delta_{ij} - p_j) \approx 0$, causing gradients with respect to $Q$ and $K$ to vanish.
+
+</details>
+
+**Q3.** Why is multiplying attention weights by a lower-triangular binary mask *after* softmax mathematically broken?
+
+<details>
+<summary>Answer</summary>
+
+Because future logits still sit inside softmax's normalizing denominator $\sum_{j=0}^{T-1} e^{s_j}$: zeroing future weights afterward leaves row sums strictly below $1.0$ and leaks future information into past weights. Adding $-\infty$ *before* softmax sets $e^{-\infty} = 0$ in both numerator and denominator.
+
+</details>
+
+**Q4.** What happens if an entire row of attention logits is masked to $-\infty$ before `F.softmax`, and how do you avoid it in a padded causal batch?
+
+<details>
+<summary>Answer</summary>
+
+`F.softmax` computes `0 / 0 = NaN`, which can corrupt gradients across the batch. Keep the self-diagonal unmasked for `<PAD>` query rows (whose outputs are ignored in the loss) or replace all-masked rows safely with zeros via `torch.where`.
+
+</details>
+
+**Q5.** A Multi-Head Attention layer has `d_model = 512` and `n_heads = 8` (no bias). What is `d_head`, what is the total parameter count across $W_Q, W_K, W_V, W_O$, and what scaling factor goes inside scaled dot-product attention?
+
+<details>
+<summary>Answer</summary>
+
+`d_head = 512 / 8 = 64`. The total parameter count is $4 \times 512 \times 512 = 1{,}048{,}576$ (identical to a single head!). The scaling factor is $1 / \sqrt{d_{\text{head}}} = 1 / \sqrt{64} = 1 / 8$, **not** $1 / \sqrt{512}$.
+
+</details>
+
+**Q6.** Why does `x.view(B, H, T, d_head)` produce a silent bug, and what is the right two-step reshape?
+
+<details>
+<summary>Answer</summary>
+
+Because `x` is stored in `(B, T, C)` memory order, viewing directly as `(B, H, T, d_head)` splits the sequence dimension across heads instead of the channel dimension. Always run `x.view(B, T, H, d_head).transpose(1, 2)`.
+
+</details>
+
+**Q7.** How does Grouped-Query Attention (GQA) unify Multi-Head Attention (MHA) and Multi-Query Attention (MQA), and how much KV-cache memory does $H_q = 32, H_{kv} = 8$ save?
+
+<details>
+<summary>Answer</summary>
+
+GQA reduces exactly to MHA when $H_{kv} = H_q$ (group size $1$) and to MQA when $H_{kv} = 1$ (group size $H_q$). With $H_q = 32$ and $H_{kv} = 8$, the KV cache shrinks by $32 / 8 = 4\times$.
+
+</details>
+
+**Q8.** In cross-attention where queries have length $T_q = 12$ and source keys/values have length $T_{kv} = 80$, what is the shape of the attention weight matrix per head, and should you apply a causal mask?
+
+<details>
+<summary>Answer</summary>
+
+The attention weight matrix has shape `(12, 80)` ($T_q \times T_{kv}$). Do **not** apply a causal mask—every target query should attend over the full source sequence (masked only for source `<PAD>` tokens if batched).
+
+</details>
+
+**Q9.** In online softmax, when a new block raises the running row maximum from $m_{\text{old}}$ to $m_{\text{new}}$, why can the rescaling factor $\alpha = e^{m_{\text{old}} - m_{\text{new}}}$ never overflow?
+
+<details>
+<summary>Answer</summary>
+
+Because $m_{\text{new}} = \max(m_{\text{old}}, m_{\text{blk}}) \ge m_{\text{old}}$, the exponent $m_{\text{old}} - m_{\text{new}}$ is always $\le 0$, so $\alpha$ always lies safely inside $(0, 1]$.
+
+</details>
+
+**Q10.** Does FlashAttention approximate attention to save memory, or does it compute the exact mathematical result? What changes between naive attention and FlashAttention?
+
+<details>
+<summary>Answer</summary>
+
+FlashAttention computes the **exact** same attention output (up to standard floating-point rounding around $10^{-6}$). What changes is memory access: by tiling $Q, K, V$ in fast on-chip SRAM and updating $(m_i, \ell_i, O_i)$ via online softmax, it never materializes the $O(T^2)$ score or weight matrices in HBM, cutting memory from $O(T^2)$ to $O(T)$.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m55" />
+
+## Next steps
+
+- Practice building every attention variant, mask, and online softmax block in the [Module 55 exercises](/llms/55-attention-mechanisms/exercises/).
+- Assemble a complete, tested PyTorch attention library in the [Module 55 mini-project](/llms/55-attention-mechanisms/project/).
+- Keep the formulas, shape tables, and PyTorch idioms handy on the [Module 55 cheat sheet](/llms/55-attention-mechanisms/cheatsheet/).
+- Move on to [56. The Transformer and GPT architecture](/llms/56-transformer-and-gpt-architecture/) to wrap your attention layer inside Pre-LN residual blocks, SwiGLU FFNs, and a full decoder-only GPT model.

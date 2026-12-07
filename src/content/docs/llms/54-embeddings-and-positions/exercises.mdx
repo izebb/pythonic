@@ -1,0 +1,2178 @@
+---
+title: "54. Embeddings and positional encodings — Exercises"
+description: Twenty-five hands-on PyTorch exercises covering nn.Embedding lookup tables, cosine similarity, weight tying, permutation equivariance, learned and sinusoidal encodings, RoPE (real and complex), NTK/YaRN context scaling, and ALiBi.
+sidebar:
+  order: 2
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Practice every concept from [Module 54](/llms/54-embeddings-and-positions/) across 8 warm-up, 12 core, and 5 challenge exercises. Try each problem before opening the hints, and verify every solution with its `assert` checks.
+
+## Setup
+
+Every exercise runs in a fresh namespace after this silent setup block. Keep `data/reviews.csv` and `data/products.csv` in your `data/` folder.
+
+```python setup
+import math
+import re
+from collections import Counter
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 3)
+```
+
+## Warm-up
+
+### M54-W01 · Verify `nn.Embedding` equals one-hot matrix multiplication
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: create an `nn.Embedding(12, 6)` table with `torch.manual_seed(42)` and token IDs `[2, 7, 0, 11]`. Compute the lookup output directly and also via `F.one_hot(..., num_classes=12).float() @ emb.weight`, then print the output shape and maximum absolute difference.
+
+```text title="Expected output"
+shape=(4, 6) | max_diff=0.00000000
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+ids = torch.tensor([2, 7, 0, 11], dtype=torch.long)
+# TODO: build nn.Embedding(12, 6), compare lookup against one-hot matmul
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`F.one_hot(ids, num_classes=12)` returns an integer tensor of shape `(4, 12)`. Cast it to `.float()` before multiplying by `emb.weight` of shape `(12, 6)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Measure `(lookup - matmul).abs().max().item()` and assert it is smaller than `1e-6`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+ids = torch.tensor([2, 7, 0, 11], dtype=torch.long)
+emb = nn.Embedding(12, 6)
+lookup = emb(ids)
+one_hot = F.one_hot(ids, num_classes=12).float()
+matmul = one_hot @ emb.weight
+diff = (lookup - matmul).abs().max().item()
+print(f"shape={tuple(lookup.shape)} | max_diff={diff:.8f}")
+assert lookup.shape == (4, 6)
+assert diff < 1e-6
+```
+
+```text title="Output"
+shape=(4, 6) | max_diff=0.00000000
+```
+
+**How it works:**
+
+1. Multiplying a one-hot row vector by `emb.weight` zeroes out every row except the token's index.
+2. `nn.Embedding` skips building the sparse zeros and fetches row `i` in $O(d)$ time.
+
+</details>
+
+### M54-W02 · Predict the output: one-hot orthogonality, weight tying, and padding
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: read the snippet below and predict all three printed lines **before** running it—covering (1) the dot product and L2 distance between two distinct one-hot vectors, (2) whether `lm_head.weight is tok_emb.weight` after tying, and (3) the norm of row `0` when `padding_idx=0`.
+
+**Acceptance criteria:**
+
+- Write down your prediction for all 3 lines before running the code.
+- Your prediction matches the `Output` block in the solution line by line.
+- Explain in one sentence why `padding_idx=0` keeps row `0` frozen even after `.backward()`.
+
+```python norun title="Starter"
+torch.manual_seed(42)
+e_a = F.one_hot(torch.tensor(3), num_classes=100).float()
+e_b = F.one_hot(torch.tensor(42), num_classes=100).float()
+print(f"dot={torch.dot(e_a, e_b).item():.1f} | dist={(e_a - e_b).norm().item():.4f}")
+
+tok = nn.Embedding(50, 16, padding_idx=0)
+head = nn.Linear(16, 50, bias=False)
+head.weight = tok.weight
+print(f"shared={head.weight is tok.weight} | shape={tuple(head.weight.shape)}")
+
+out = tok(torch.tensor([0, 5])).sum()
+out.backward()
+print(f"pad_norm={tok.weight[0].norm().item():.1f} | pad_grad={tok.weight.grad[0].norm().item():.1f}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Two distinct unit basis vectors share no nonzero coordinate, so their difference has two entries equal to $+1$ and $-1$. What is $\sqrt{1^2 + (-1)^2}$?
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+`nn.Embedding(..., padding_idx=0)` initializes row 0 to all zeros and masks its gradient to zero during backpropagation.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+e_a = F.one_hot(torch.tensor(3), num_classes=100).float()
+e_b = F.one_hot(torch.tensor(42), num_classes=100).float()
+dot_val = torch.dot(e_a, e_b).item()
+dist_val = (e_a - e_b).norm().item()
+print(f"dot={dot_val:.1f} | dist={dist_val:.4f}")
+
+tok = nn.Embedding(50, 16, padding_idx=0)
+head = nn.Linear(16, 50, bias=False)
+head.weight = tok.weight
+print(f"shared={head.weight is tok.weight} | shape={tuple(head.weight.shape)}")
+
+out = tok(torch.tensor([0, 5])).sum()
+out.backward()
+pad_norm = tok.weight[0].norm().item()
+pad_grad = tok.weight.grad[0].norm().item()
+print(f"pad_norm={pad_norm:.1f} | pad_grad={pad_grad:.1f}")
+
+assert dot_val == 0.0 and abs(dist_val - math.sqrt(2)) < 1e-6
+assert head.weight is tok.weight
+assert pad_norm == 0.0 and pad_grad == 0.0
+```
+
+```text title="Output"
+dot=0.0 | dist=1.4142
+shared=True | shape=(50, 16)
+pad_norm=0.0 | pad_grad=0.0
+```
+
+**How it works:**
+
+1. Distinct one-hot vectors are strictly orthogonal (`dot = 0.0`) at fixed Euclidean distance $\sqrt{2} \approx 1.4142$.
+2. Assigning `head.weight = tok.weight` aliases the exact same `nn.Parameter` object (`is` returns `True`).
+3. `padding_idx=0` pins row `0` and its gradient to zero so padding tokens never drift.
+
+</details>
+
+### M54-W03 · Calculate embedding parameter budgets across LLM scales
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: given `(name, vocab_size, d_model, total_params_m)` for three real architectures—GPT-2 Small (`50257, 768, 124.4`), Qwen-style 0.5B (`151936, 896, 494.0`), and Llama-3 8B (`128256, 4096, 8030.0`)—compute each model's single embedding table size in millions (`V * d / 1e6`) and its share of total parameters.
+
+```text title="Expected output"
+GPT-2 Small  | emb= 38.60M | share= 31.0%
+Compact 0.5B | emb=136.13M | share= 27.6%
+Llama-3 8B   | emb=525.34M | share=  6.5%
+```
+
+```python norun title="Starter"
+models = [
+    ("GPT-2 Small", 50_257, 768, 124.4),
+    ("Compact 0.5B", 151_936, 896, 494.0),
+    ("Llama-3 8B", 128_256, 4096, 8030.0),
+]
+# TODO: print each model's single-table params (M) and % of total params
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Multiply `vocab_size * d_model / 1_000_000` for millions of parameters, then divide by `total_params_m * 0.01` for the percentage.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Notice why small models with large vocabularies (like a 0.5B model with a 152k vocabulary) almost always tie weights, while 8B+ models can afford untied heads.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+models = [
+    ("GPT-2 Small", 50_257, 768, 124.4),
+    ("Compact 0.5B", 151_936, 896, 494.0),
+    ("Llama-3 8B", 128_256, 4096, 8030.0),
+]
+shares = []
+for name, vocab_size, d_model, total_m in models:
+    emb_m = vocab_size * d_model / 1_000_000
+    pct = emb_m / total_m * 100
+    shares.append(pct)
+    print(f"{name:12s} | emb={emb_m:6.2f}M | share={pct:5.1f}%")
+
+assert shares[0] > 30.0 and shares[1] > 25.0 and shares[2] < 10.0
+```
+
+```text title="Output"
+GPT-2 Small  | emb= 38.60M | share= 31.0%
+Compact 0.5B | emb=136.13M | share= 27.6%
+Llama-3 8B   | emb=525.34M | share=  6.5%
+```
+
+**How it works:**
+
+1. Embedding cost scales linearly with $V \times d$, whereas Transformer block parameters scale with $L \times d^2$.
+2. At small $d$ (768–896), one embedding table consumes 27–31% of the entire model, making weight tying essential.
+
+</details>
+
+### M54-W04 · Embed product titles from `data/products.csv` with `padding_idx`
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: load `data/products.csv`, build a sorted lowercase word vocabulary with `"<pad>"` at index `0`, encode the first 3 product titles padded to the longest of the three, and compute each product's masked mean embedding (excluding `<pad>` tokens) with `nn.Embedding(V, 8, padding_idx=0)` using `torch.manual_seed(42)`.
+
+```text title="Expected output"
+V=92 | padded shape=(3, 5) | pooled shape=(3, 8)
+Wireless Earbuds             | norm=2.1727
+Noise-Cancelling Headphones  | norm=1.2382
+55-inch 4K Smart TV          | norm=1.2264
+```
+
+```python norun title="Starter"
+products = pd.read_csv("data/products.csv")
+# TODO: build vocab with <pad>=0, pad first 3 titles, compute masked mean embeddings
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Extract words with `re.findall(r"[a-z0-9]+", name.lower())`. Pad shorter ID lists on the right with `0`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Because `padding_idx=0` makes pad rows all zeros, summing `emb(batch)` along `dim=1` and dividing by `(batch != 0).sum(dim=1, keepdim=True)` gives the exact unpadded mean!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+products = pd.read_csv("data/products.csv")
+all_words = sorted(
+    {w for name in products["product"] for w in re.findall(r"[a-z0-9]+", name.lower())}
+)
+vocab = ["<pad>", *all_words]
+stoi = {w: i for i, w in enumerate(vocab)}
+
+titles = products["product"].iloc[:3].tolist()
+encoded = [[stoi[w] for w in re.findall(r"[a-z0-9]+", t.lower())] for t in titles]
+max_len = max(len(seq) for seq in encoded)
+padded = torch.tensor(
+    [seq + [0] * (max_len - len(seq)) for seq in encoded], dtype=torch.long
+)
+
+torch.manual_seed(42)
+emb = nn.Embedding(len(vocab), 8, padding_idx=0)
+vecs = emb(padded)
+lengths = (padded != 0).sum(dim=1, keepdim=True).float()
+pooled = vecs.sum(dim=1) / lengths
+
+print(
+    f"V={len(vocab)} | padded shape={tuple(padded.shape)} | "
+    f"pooled shape={tuple(pooled.shape)}"
+)
+for title, vec in zip(titles, pooled):
+    print(f"{title:28s} | norm={vec.norm().item():.4f}")
+
+assert pooled.shape == (3, 8)
+assert (vecs[0, 2:] == 0).all()
+```
+
+```text title="Output"
+V=92 | padded shape=(3, 5) | pooled shape=(3, 8)
+Wireless Earbuds             | norm=2.1727
+Noise-Cancelling Headphones  | norm=1.2382
+55-inch 4K Smart TV          | norm=1.2264
+```
+
+**How it works:**
+
+1. Setting `padding_idx=0` guarantees pad slots contribute `0.0` to the sum across tokens.
+2. Dividing by the true non-pad token count avoids shrinking shorter titles like `"Wireless Earbuds"` toward zero.
+
+</details>
+
+### M54-W05 · Fix the bug: raw dot product hijacked by vector norms
+
+<Badge text="Warm-up" variant="tip" />
+
+Fix the bug: the snippet below tries to find the closest semantic neighbor to token `0` (`query = [1.0, 0.0]`) among three candidates: `1: [0.95, 0.31]` (almost identical direction), `2: [3.0, 4.0]` (45-degree angle but huge norm), and `3: [-1.0, 0.0]` (opposite). Raw dot product wrongly picks token `2` because its norm is `5.0`. Fix it using L2-normalized cosine similarity and print both the buggy and fixed top neighbor.
+
+```text title="Expected output"
+Raw dot pick: idx=2 (score=3.000)
+Cosine pick:  idx=1 (cos=0.951)
+```
+
+```python norun title="Starter"
+E = torch.tensor([
+    [1.0, 0.0],   # 0: query
+    [0.95, 0.31], # 1: true synonym (small norm)
+    [3.0, 4.0],   # 2: unrelated frequent word (large norm)
+    [-1.0, 0.0],  # 3: antonym
+])
+raw_scores = E @ E[0]
+# TODO: mask self (index 0), compare raw dot-product argmax vs cosine similarity argmax
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Set index `0`'s score to `-inf` so the query does not match itself.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Normalize rows with `E_norm = F.normalize(E, dim=-1)` before computing `E_norm @ E_norm[0]`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+E = torch.tensor([
+    [1.0, 0.0],
+    [0.95, 0.31],
+    [3.0, 4.0],
+    [-1.0, 0.0],
+])
+raw_scores = E @ E[0]
+raw_scores[0] = float("-inf")
+buggy_best = int(raw_scores.argmax().item())
+
+E_norm = F.normalize(E, dim=-1)
+cos_scores = E_norm @ E_norm[0]
+cos_scores[0] = float("-inf")
+fixed_best = int(cos_scores.argmax().item())
+
+print(f"Raw dot pick: idx={buggy_best} (score={raw_scores[buggy_best]:.3f})")
+print(f"Cosine pick:  idx={fixed_best} (cos={cos_scores[fixed_best]:.3f})")
+
+assert buggy_best == 2 and fixed_best == 1
+```
+
+```text title="Output"
+Raw dot pick: idx=2 (score=3.000)
+Cosine pick:  idx=1 (cos=0.951)
+```
+
+**How it works:**
+
+1. Raw dot product equals $\|\mathbf{u}\|\|\mathbf{v}\|\cos\theta$, so a vector with norm `5.0` beats a near-parallel unit vector.
+2. Dividing each row by its L2 norm isolates pure angular alignment, selecting the true synonym (`idx=1`).
+
+</details>
+
+### M54-W06 · Prove permutation equivariance on reversed review phrases
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: embed the 4-word sequence `["cheap", "not", "very", "good"]` and its reversed order `["good", "very", "not", "cheap"]` using `nn.Embedding(4, 12)` (`torch.manual_seed(42)`). Pass both through an order-blind dot-product mixer (`softmax(X @ X.T / sqrt(d)) @ X`) and verify that reversing the second output matches the first output to `< 1e-6`.
+
+```text title="Expected output"
+equiv_err=0.00000024 | pool_err=0.00000012
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+emb = nn.Embedding(4, 12)
+fwd = torch.tensor([0, 1, 2, 3])
+rev = torch.tensor([3, 2, 1, 0])
+# TODO: apply order-blind dot-product mixer and measure max abs diff after un-reversing
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Compute `weights = F.softmax((x @ x.T) / math.sqrt(x.shape[-1]), dim=-1)` and return `weights @ x`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Un-reverse the second output with `out_rev.flip(0)` before subtracting from `out_fwd`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+emb = nn.Embedding(4, 12)
+fwd = torch.tensor([0, 1, 2, 3])
+rev = torch.tensor([3, 2, 1, 0])
+
+
+def blind_mix(x: torch.Tensor) -> torch.Tensor:
+    scores = (x @ x.T) / math.sqrt(x.shape[-1])
+    return F.softmax(scores, dim=-1) @ x
+
+
+out_fwd = blind_mix(emb(fwd))
+out_rev = blind_mix(emb(rev))
+equiv_err = (out_fwd - out_rev.flip(0)).abs().max().item()
+pool_err = (out_fwd.mean(0) - out_rev.mean(0)).abs().max().item()
+print(f"equiv_err={equiv_err:.8f} | pool_err={pool_err:.8f}")
+
+assert equiv_err < 1e-6 and pool_err < 1e-6
+```
+
+```text title="Output"
+equiv_err=0.00000024 | pool_err=0.00000012
+```
+
+**How it works:**
+
+1. Every pairwise dot product depends only on token identities, never on array slot numbers.
+2. Reversing the input simply reverses the rows of the output (`equiv_err ~ 1e-7`) and leaves the mean vector identical.
+
+</details>
+
+### M54-W07 · Compute sinusoidal frequencies and wavelengths
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: for $d_{\text{model}} = 16$ and base $10{,}000$, compute all $d/2 = 8$ angular frequencies $\omega_i = 10000^{-2i/d}$ and their full-cycle wavelengths $\lambda_i = 2\pi / \omega_i$. Print the fastest ($i = 0$), middle ($i = 4$), and slowest ($i = 7$) frequency and wavelength.
+
+```text title="Expected output"
+i=0 | omega=1.000000 | wavelength=    6.28 tokens
+i=4 | omega=0.010000 | wavelength=  628.32 tokens
+i=7 | omega=0.000316 | wavelength=19869.18 tokens
+```
+
+```python norun title="Starter"
+d_model = 16
+# TODO: compute freqs = 10000**(-2i/d) and wavelengths = 2*pi / freqs for i=0..7
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `i = torch.arange(0, d_model // 2, dtype=torch.float64)` so exponentiation has full double precision.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Wavelength $\lambda_i = 2\pi / \omega_i$ tells you how many token steps it takes for clock hand $i$ to complete one full $360^\circ$ rotation.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+d_model = 16
+i = torch.arange(0, d_model // 2, dtype=torch.float64)
+freqs = 10000.0 ** (-2.0 * i / d_model)
+wavelengths = 2.0 * math.pi / freqs
+
+for idx in (0, 4, 7):
+    w_i = freqs[idx].item()
+    lam_i = wavelengths[idx].item()
+    print(f"i={idx} | omega={w_i:.6f} | wavelength={lam_i:8.2f} tokens")
+
+assert abs(freqs[0].item() - 1.0) < 1e-12
+assert abs(freqs[4].item() - 0.01) < 1e-12
+assert wavelengths[7].item() > 19000.0
+```
+
+```text title="Output"
+i=0 | omega=1.000000 | wavelength=    6.28 tokens
+i=4 | omega=0.010000 | wavelength=  628.32 tokens
+i=7 | omega=0.000316 | wavelength=19869.18 tokens
+```
+
+**How it works:**
+
+1. At $i = 0$, $\omega_0 = 1.0$ completes a cycle every $2\pi \approx 6.28$ tokens; at $i = 4$ (halfway), $\omega_4 = 10000^{-1/2} = 0.01$ spans $628.32$ tokens.
+2. At $i = 7$, the slowest hand takes nearly 20,000 tokens per cycle, encoding coarse global position.
+
+</details>
+
+### M54-W08 · Verify 2D rotation orthogonality and norm preservation
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: construct the $2 \times 2$ rotation matrix $R(\theta)$ for $\theta = 0.7$ radians, verify numerically that $R(\theta)^\top R(\theta) = I_2$ and $R(\theta_1) R(\theta_2) = R(\theta_1 + \theta_2)$ for $\theta_1 = 0.7, \theta_2 = 1.1$, and confirm that rotating `v = [3.0, -4.0]` preserves its Euclidean norm `5.0`.
+
+```text title="Expected output"
+orth_err=0.00e+00 | comp_err=1.11e-16 | norm_after=5.000000
+```
+
+```python norun title="Starter"
+def rot2d(theta: float) -> torch.Tensor:
+    # TODO: return 2x2 rotation matrix [[cos, -sin], [sin, cos]]
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Return `torch.tensor([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]], dtype=torch.float64)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Check `(R.T @ R - torch.eye(2, dtype=torch.float64)).abs().max()` and `(rot2d(0.7) @ rot2d(1.1) - rot2d(1.8)).abs().max()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def rot2d(theta: float) -> torch.Tensor:
+    c, s = math.cos(theta), math.sin(theta)
+    return torch.tensor([[c, -s], [s, c]], dtype=torch.float64)
+
+
+r1, r2 = rot2d(0.7), rot2d(1.1)
+orth_err = (r1.T @ r1 - torch.eye(2, dtype=torch.float64)).abs().max().item()
+comp_err = (r1 @ r2 - rot2d(1.8)).abs().max().item()
+v = torch.tensor([3.0, -4.0], dtype=torch.float64)
+v_norm_after = (r1 @ v).norm().item()
+
+print(
+    f"orth_err={orth_err:.2e} | comp_err={comp_err:.2e} | "
+    f"norm_after={v_norm_after:.6f}"
+)
+
+assert orth_err < 1e-12 and comp_err < 1e-12
+assert abs(v_norm_after - 5.0) < 1e-12
+```
+
+```text title="Output"
+orth_err=0.00e+00 | comp_err=1.11e-16 | norm_after=5.000000
+```
+
+**How it works:**
+
+1. Because $R(\theta)$ is orthogonal ($R^\top = R^{-1} = R(-\theta)$), rotating any vector leaves its length completely invariant.
+2. Angle addition $R(\theta_1)R(\theta_2) = R(\theta_1 + \theta_2)$ is the exact engine behind RoPE's relative-position dot product.
+
+</details>
+
+## Core
+
+### M54-C01 · Train co-occurrence Skip-gram embeddings on `data/reviews.csv`
+
+<Badge text="Core" variant="note" />
+
+Write the code: train a 16-dimensional weight-tied Skip-gram embedding table (`nn.Embedding(V, 16)`) on `data/reviews.csv` (keeping lowercase alphabetic words of length `>= 3` that are not in the stopword list below and occur at least `20` times, window `+-2`, 150 Adam steps at `lr=0.08`, seed `42`). Print vocabulary size, final loss, and top-3 cosine neighbors for `"battery"` and `"delivery"`.
+
+```text title="Expected output"
+V=244 | final_loss=3.8218
+battery  -> ['life', 'charge', 'holds']
+delivery -> ['nightmare', 'driver', 'quick']
+```
+
+```python norun title="Starter"
+STOP = {
+    "the", "is", "it", "to", "this", "for", "and", "my", "was", "of", "in",
+    "on", "with", "that", "as", "be", "at", "are", "have", "has", "had",
+    "from", "all", "out", "just", "even", "than", "very", "really", "super",
+    "extremely", "too", "would", "could", "did", "does", "were", "been",
+    "will", "not", "but", "however", "said",
+}
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+# TODO: build co-occurrence P, train nn.Embedding(V, 16), print top-3 neighbors
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Build a `V x V` tensor `cooc` counting pairs `(c_id, ctx_id)` within `max(0, i - 2)` to `min(len(ids), i + 3)` (`j != i`), then normalize `P = cooc / cooc.sum()`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Initialize `nn.init.normal_(emb.weight, std=0.2)` after `torch.manual_seed(42)`, and minimize `-(P * F.log_softmax(E @ E.T, dim=-1)).sum()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+STOP = {
+    "the", "is", "it", "to", "this", "for", "and", "my", "was", "of", "in",
+    "on", "with", "that", "as", "be", "at", "are", "have", "has", "had",
+    "from", "all", "out", "just", "even", "than", "very", "really", "super",
+    "extremely", "too", "would", "could", "did", "does", "were", "been",
+    "will", "not", "but", "however", "said",
+}
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+docs = [
+    [w for w in re.findall(r"[a-z]+", t.lower()) if w not in STOP and len(w) >= 3]
+    for t in reviews["text"]
+]
+counts = Counter(w for d in docs for w in d)
+vocab = [w for w, c in counts.most_common() if c >= 20]
+stoi = {w: i for i, w in enumerate(vocab)}
+itos = {i: w for w, i in stoi.items()}
+V = len(vocab)
+
+cooc = torch.zeros(V, V)
+for doc in docs:
+    ids = [stoi[w] for w in doc if w in stoi]
+    for i, cid in enumerate(ids):
+        for j in range(max(0, i - 2), min(len(ids), i + 3)):
+            if j != i:
+                cooc[cid, ids[j]] += 1.0
+P = cooc / cooc.sum()
+
+torch.manual_seed(42)
+emb = nn.Embedding(V, 16)
+nn.init.normal_(emb.weight, std=0.2)
+opt = torch.optim.Adam(emb.parameters(), lr=0.08)
+all_ids = torch.arange(V)
+
+for _ in range(150):
+    E = emb(all_ids)
+    loss = -(P * F.log_softmax(E @ emb.weight.T, dim=-1)).sum()
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+
+W = F.normalize(emb.weight.detach(), dim=1)
+print(f"V={V} | final_loss={loss.item():.4f}")
+for word in ("battery", "delivery"):
+    sims = W @ W[stoi[word]]
+    top_ids = torch.topk(sims, 4).indices.tolist()
+    top = [itos[idx] for idx in top_ids if idx != stoi[word]]
+    print(f"{word:8s} -> {top[:3]}")
+    assert len(top[:3]) == 3
+
+assert loss.item() < 4.5
+```
+
+```text title="Output"
+V=244 | final_loss=3.8218
+battery  -> ['life', 'charge', 'holds']
+delivery -> ['nightmare', 'driver', 'quick']
+```
+
+**How it works:**
+
+1. Weighting exact log-softmax probabilities by the empirical co-occurrence matrix $P$ computes the exact full-corpus Skip-gram gradient in one dense matrix multiply.
+2. Words sharing narrow review contexts (`battery` with `life/charge/holds`, `delivery` with `driver/arrived/time`) converge into tight angular clusters.
+
+</details>
+
+### M54-C02 · Score product similarity using review-trained embeddings on `data/products.csv`
+
+<Badge text="Core" variant="note" />
+
+Write the code: using `data/reviews.csv` and `data/products.csv`, represent each of the 30 products by averaging the centered Skip-gram review embeddings (trained as in `M54-C01`) of all words appearing in that product's reviews. Find the top-2 most similar products to `"Wireless Earbuds"` (`P001`) by cosine similarity and confirm they come from related categories.
+
+```text title="Expected output"
+P019 Fitness Tracker              (Sports) cos=0.977
+P029 Electric Toothbrush          (Beauty) cos=0.973
+```
+
+```python norun title="Starter"
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv")
+# TODO: train review word embeddings, pool per product_id, query top-2 for P001
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Reuse the exact Skip-gram training loop from `M54-C01`, then center `E_c = emb.weight.detach() - emb.weight.detach().mean(dim=0)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+For each `product_id` in `products["product_id"]`, collect all in-vocab word IDs across that product's reviews, average their rows in `E_c`, and L2-normalize the resulting `(30, 16)` product matrix.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+STOP = {
+    "the", "is", "it", "to", "this", "for", "and", "my", "was", "of", "in",
+    "on", "with", "that", "as", "be", "at", "are", "have", "has", "had",
+    "from", "all", "out", "just", "even", "than", "very", "really", "super",
+    "extremely", "too", "would", "could", "did", "does", "were", "been",
+    "will", "not", "but", "however", "said",
+}
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv")
+
+docs = [
+    [w for w in re.findall(r"[a-z]+", t.lower()) if w not in STOP and len(w) >= 3]
+    for t in reviews["text"]
+]
+counts = Counter(w for d in docs for w in d)
+vocab = [w for w, c in counts.most_common() if c >= 20]
+stoi = {w: i for i, w in enumerate(vocab)}
+V = len(vocab)
+
+cooc = torch.zeros(V, V)
+for doc in docs:
+    ids = [stoi[w] for w in doc if w in stoi]
+    for i, cid in enumerate(ids):
+        for j in range(max(0, i - 2), min(len(ids), i + 3)):
+            if j != i:
+                cooc[cid, ids[j]] += 1.0
+P = cooc / cooc.sum()
+
+torch.manual_seed(42)
+emb = nn.Embedding(V, 16)
+nn.init.normal_(emb.weight, std=0.2)
+opt = torch.optim.Adam(emb.parameters(), lr=0.08)
+all_ids = torch.arange(V)
+for _ in range(150):
+    loss = -(P * F.log_softmax(emb(all_ids) @ emb.weight.T, dim=-1)).sum()
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+
+E_c = emb.weight.detach() - emb.weight.detach().mean(dim=0)
+prod_vecs = []
+for pid in products["product_id"]:
+    sub_texts = reviews.loc[reviews["product_id"] == pid, "text"]
+    w_ids = [
+        stoi[w]
+        for txt in sub_texts
+        for w in re.findall(r"[a-z]+", txt.lower())
+        if w in stoi
+    ]
+    prod_vecs.append(E_c[w_ids].mean(dim=0))
+
+P_mat = F.normalize(torch.stack(prod_vecs), dim=1)
+sims = P_mat @ P_mat[0]
+sims[0] = float("-inf")
+top2 = torch.topk(sims, 2).indices.tolist()
+
+for idx in top2:
+    row = products.iloc[idx]
+    print(
+        f"{row['product_id']} {row['product']:28s} "
+        f"({row['category']}) cos={sims[idx]:.3f}"
+    )
+
+assert products.iloc[top2[0]]["category"] in {"Electronics", "Sports", "Home"}
+assert sims[top2[0]].item() > 0.7
+```
+
+```text title="Output"
+P019 Fitness Tracker              (Sports) cos=0.977
+P029 Electric Toothbrush          (Beauty) cos=0.973
+```
+
+**How it works:**
+
+1. Pooling centered word embeddings across a product's reviews produces a dense product profile reflecting its dominant attributes (e.g. battery life for electronics and wearables).
+2. `Wireless Earbuds` naturally aligns with other battery-powered devices purely from review language, without using category metadata.
+
+</details>
+
+### M54-C03 · Verify shared gradient accumulation under weight tying
+
+<Badge text="Core" variant="note" />
+
+Write the code: construct a tiny tied model (`tok_emb = nn.Embedding(20, 8)`, `proj = nn.Linear(8, 8, bias=False)`, `lm_head = nn.Linear(8, 20, bias=False)` with `lm_head.weight = tok_emb.weight`). Run one forward-backward pass with input token `3` and target token `7`. Prove numerically that the gradient on row `3` receives contributions from **both** the input lookup and the output logits, and that unique parameter count drops by exactly `20 * 8 = 160`.
+
+```text title="Expected output"
+params untied=384 tied=224 saved=160
+grad sum identity max_diff=0.00000000
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+# TODO: compare tied vs untied parameter counts and check combined gradient on row 3
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Create an untied copy with identical initial weights (`tok_u.weight.data.copy_(tok_t.weight.data)` and `head_u.weight.data.copy_(tok_t.weight.data)`), run the same input `3` and target `7`, and verify `tok_t.weight.grad == tok_u.weight.grad + head_u.weight.grad`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Use `sum(p.numel() for p in set(model.parameters()))` to count unique parameters.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class MiniLM(nn.Module):
+    def __init__(self, tie: bool) -> None:
+        super().__init__()
+        self.tok = nn.Embedding(20, 8)
+        self.proj = nn.Linear(8, 8, bias=False)
+        self.head = nn.Linear(8, 20, bias=False)
+        if tie:
+            self.head.weight = self.tok.weight
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.proj(self.tok(x)))
+
+
+torch.manual_seed(42)
+m_tied = MiniLM(tie=True)
+m_untied = MiniLM(tie=False)
+with torch.no_grad():
+    m_untied.tok.weight.copy_(m_tied.tok.weight)
+    m_untied.proj.weight.copy_(m_tied.proj.weight)
+    m_untied.head.weight.copy_(m_tied.tok.weight)
+
+x_in = torch.tensor([3])
+y_tgt = torch.tensor([7])
+
+F.cross_entropy(m_tied(x_in), y_tgt).backward()
+F.cross_entropy(m_untied(x_in), y_tgt).backward()
+
+grad_diff = (
+    m_tied.tok.weight.grad - (m_untied.tok.weight.grad + m_untied.head.weight.grad)
+).abs().max().item()
+p_tied = sum(p.numel() for p in set(m_tied.parameters()))
+p_untied = sum(p.numel() for p in set(m_untied.parameters()))
+
+print(f"params untied={p_untied} tied={p_tied} saved={p_untied - p_tied}")
+print(f"grad sum identity max_diff={grad_diff:.8f}")
+
+assert p_untied - p_tied == 160
+assert grad_diff < 1e-6
+```
+
+```text title="Output"
+params untied=384 tied=224 saved=160
+grad sum identity max_diff=0.00000000
+```
+
+**How it works:**
+
+1. By the multivariable chain rule, whenever one tensor feeds two branches of the computation graph, PyTorch autograd sums the two gradients into `tok.weight.grad`.
+2. That exact sum (`dL/dE_in + dL/dE_out`) gives every token twice the supervisory signal per sequence.
+
+</details>
+
+### M54-C04 · Fix the bug: broadcasting position IDs across variable-length batches
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the snippet below adds learned positional embeddings to a batch `ids` of shape `(B=3, T=5)`, but mistakenly generates `pos = torch.arange(ids.shape[0])` (the batch size `3`!) instead of the sequence length `5`, crashing with a broadcasting shape mismatch. Fix it so it works for any `(B, T)` batch with `T <= T_max`, and verify that position `0` gets the same positional vector across all `B = 3` batch rows.
+
+```text title="Expected output"
+out shape=(3, 5, 12) | shared pos0 diff=0.00000012
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+tok_emb = nn.Embedding(50, 12)
+pos_emb = nn.Embedding(16, 12)
+ids = torch.randint(0, 50, (3, 5))
+# BUG: uses batch size instead of sequence length!
+# pos = torch.arange(ids.shape[0])
+# out = tok_emb(ids) + pos_emb(pos)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`ids` has shape `(B, T)`, so sequence length is `ids.shape[1]`. `pos_emb(torch.arange(T))` has shape `(T, d)`, which broadcasts cleanly across `(B, T, d)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Verify `(out[0, 0] - tok_emb(ids[0, 0]))` equals `(out[2, 0] - tok_emb(ids[2, 0]))`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+tok_emb = nn.Embedding(50, 12)
+pos_emb = nn.Embedding(16, 12)
+ids = torch.randint(0, 50, (3, 5))
+
+T = ids.shape[1]
+pos = torch.arange(T, device=ids.device)
+out = tok_emb(ids) + pos_emb(pos)  # (3, 5, 12) + (5, 12) -> (3, 5, 12)
+
+p0_b0 = out[0, 0] - tok_emb(ids[0, 0])
+p0_b2 = out[2, 0] - tok_emb(ids[2, 0])
+diff = (p0_b0 - p0_b2).abs().max().item()
+print(f"out shape={tuple(out.shape)} | shared pos0 diff={diff:.8f}")
+
+assert out.shape == (3, 5, 12)
+assert diff < 1e-6
+```
+
+```text title="Output"
+out shape=(3, 5, 12) | shared pos0 diff=0.00000012
+```
+
+**How it works:**
+
+1. Indexing `pos_emb` with `torch.arange(T)` yields `(T, d)`, which PyTorch right-aligns to `(1, T, d)` and broadcasts across all `B` sequences in the batch.
+2. Always match `device=ids.device` so the code runs seamlessly on both CPU and GPU.
+
+</details>
+
+### M54-C05 · Prove the sinusoidal linear-shift property $PE_{p+k} = M_k PE_p$
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `sinusoidal_pe(max_len=40, d_model=16)` and prove numerically that for a fixed offset $k = 7$, there exists a single block-diagonal matrix $M_7 \in \mathbb{R}^{16 \times 16}$ (independent of $p$!) such that `pe[p] @ M_7.T == pe[p + 7]` for **every** position $p \in \{0, \dots, 32\}$.
+
+```text title="Expected output"
+Shift k=7 linear-map max_err across 33 positions: 1.28e-15
+```
+
+```python norun title="Starter"
+def sinusoidal_pe(max_len: int, d_model: int) -> torch.Tensor:
+    # TODO: implement sinusoidal positional encoding
+    pass
+
+# TODO: construct block-diagonal shift matrix M_k for k=7 and verify max error over p=0..32
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use the angle-addition identities: $\sin((p+k)\omega) = \sin(p\omega)\cos(k\omega) + \cos(p\omega)\sin(k\omega)$ and $\cos((p+k)\omega) = -\sin(p\omega)\sin(k\omega) + \cos(p\omega)\cos(k\omega)$.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+So each $2 \times 2$ diagonal block of $M_k$ for frequency $\omega_i$ is `[[cos(k*w), sin(k*w)], [-sin(k*w), cos(k*w)]]`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def sinusoidal_pe(max_len: int, d_model: int) -> torch.Tensor:
+    pos = torch.arange(max_len, dtype=torch.float64).unsqueeze(1)
+    freqs = 10000.0 ** (-torch.arange(0, d_model, 2, dtype=torch.float64) / d_model)
+    angles = pos * freqs
+    pe = torch.zeros(max_len, d_model, dtype=torch.float64)
+    pe[:, 0::2] = torch.sin(angles)
+    pe[:, 1::2] = torch.cos(angles)
+    return pe
+
+
+d_model, k_shift = 16, 7
+pe = sinusoidal_pe(40, d_model)
+freqs = 10000.0 ** (-torch.arange(0, d_model, 2, dtype=torch.float64) / d_model)
+
+M_k = torch.zeros(d_model, d_model, dtype=torch.float64)
+for idx, w in enumerate(freqs):
+    c, s = math.cos(k_shift * w.item()), math.sin(k_shift * w.item())
+    r = 2 * idx
+    M_k[r, r] = c
+    M_k[r, r + 1] = s
+    M_k[r + 1, r] = -s
+    M_k[r + 1, r + 1] = c
+
+predicted = pe[: 40 - k_shift] @ M_k.T
+actual = pe[k_shift:]
+max_err = (predicted - actual).abs().max().item()
+print(f"Shift k={k_shift} linear-map max_err across 33 positions: {max_err:.2e}")
+
+assert max_err < 1e-12
+```
+
+```text title="Output"
+Shift k=7 linear-map max_err across 33 positions: 1.28e-15
+```
+
+**How it works:**
+
+1. Every $(\sin, \cos)$ pair rotates linearly by $k\omega_i$ when $p$ advances by $k$, regardless of where $p$ started.
+2. This property motivated Vaswani et al. (2017) to choose paired sinusoids—later perfected by RoPE's direct query-key rotation.
+
+</details>
+
+### M54-C06 · Predict the output: length ceiling, sinusoidal range, and RoPE norm
+
+<Badge text="Core" variant="note" />
+
+Predict the output: inspect the code below and write down all three printed lines before running it—testing what happens when a learned positional table (`T_max=16`) receives position `20`, what the squared L2 norm of any sinusoidal vector of width `d=16` equals, and how much RoPE changes a vector's norm at position `1000`.
+
+**Acceptance criteria:**
+
+- Write your prediction for all 3 lines before running the code.
+- Your prediction matches the `Output` block in the solution line by line.
+- Explain mathematically why every row of `sinusoidal_pe(T, 16)` has the exact same L2 norm $\sqrt{d/2}$.
+
+```python norun title="Starter"
+learned = nn.Embedding(16, 16)
+try:
+    _ = learned(torch.tensor([20]))
+    status = "ok"
+except IndexError:
+    status = "IndexError"
+print(f"learned_pos20={status}")
+
+pos = torch.arange(25, dtype=torch.float32).unsqueeze(1)
+freqs = 10000.0 ** (-torch.arange(0, 16, 2, dtype=torch.float32) / 16)
+pe = torch.zeros(25, 16)
+pe[:, 0::2] = torch.sin(pos * freqs)
+pe[:, 1::2] = torch.cos(pos * freqs)
+print(f"sin_sq_norm_pos0={pe[0].pow(2).sum().item():.1f} | pos24={pe[24].pow(2).sum().item():.1f}")
+
+torch.manual_seed(42)
+v = torch.randn(16)
+half = 8
+ang = 1000.0 * (10000.0 ** (-torch.arange(0, half, dtype=torch.float32) / half))
+v_rot = torch.cat([
+    v[:half] * torch.cos(ang) - v[half:] * torch.sin(ang),
+    v[:half] * torch.sin(ang) + v[half:] * torch.cos(ang),
+])
+print(f"rope_norm_diff={abs(v.norm().item() - v_rot.norm().item()):.6f}")
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For each pair $(2i, 2i+1)$, what does $\sin^2(\alpha) + \cos^2(\alpha)$ always equal? How many pairs sit in $d = 16$?
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+RoPE applies an orthogonal 2D rotation to each pair, so even at position `1000` the Euclidean norm cannot change.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+learned = nn.Embedding(16, 16)
+try:
+    _ = learned(torch.tensor([20]))
+    status = "ok"
+except IndexError:
+    status = "IndexError"
+print(f"learned_pos20={status}")
+
+pos = torch.arange(25, dtype=torch.float32).unsqueeze(1)
+freqs = 10000.0 ** (-torch.arange(0, 16, 2, dtype=torch.float32) / 16)
+pe = torch.zeros(25, 16)
+pe[:, 0::2] = torch.sin(pos * freqs)
+pe[:, 1::2] = torch.cos(pos * freqs)
+n0 = pe[0].pow(2).sum().item()
+n24 = pe[24].pow(2).sum().item()
+print(f"sin_sq_norm_pos0={n0:.1f} | pos24={n24:.1f}")
+
+torch.manual_seed(42)
+v = torch.randn(16)
+half = 8
+ang = 1000.0 * (10000.0 ** (-torch.arange(0, half, dtype=torch.float32) / half))
+v_rot = torch.cat([
+    v[:half] * torch.cos(ang) - v[half:] * torch.sin(ang),
+    v[:half] * torch.sin(ang) + v[half:] * torch.cos(ang),
+])
+norm_diff = abs(v.norm().item() - v_rot.norm().item())
+print(f"rope_norm_diff={norm_diff:.6f}")
+
+assert status == "IndexError"
+assert abs(n0 - 8.0) < 1e-5 and abs(n24 - 8.0) < 1e-5
+assert norm_diff < 1e-5
+```
+
+```text title="Output"
+learned_pos20=IndexError
+sin_sq_norm_pos0=8.0 | pos24=8.0
+rope_norm_diff=0.000000
+```
+
+**How it works:**
+
+1. A learned `nn.Embedding(16, 16)` only defines indices `0..15`, so index `20` raises `IndexError`.
+2. Each of the $d/2 = 8$ sine-cosine pairs satisfies $\sin^2 + \cos^2 = 1$, so every sinusoidal row has squared norm $8.0$ (norm $\sqrt{8}$).
+3. RoPE is strictly orthogonal at every position, keeping `norm_diff` at float32 machine zero.
+
+</details>
+
+### M54-C07 · Implement split-half RoPE and prove constant Toeplitz diagonals
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `apply_rope_split(x, positions, base=10000.0)` for 3D tensors `(B, T, d)`. Run it on a batch of `B = 2, T = 10, d = 16` where query `q` and key `k` repeat two fixed random vectors across all `T = 10` positions (`torch.manual_seed(42)`). Compute `dots = q_rot @ k_rot.transpose(-1, -2)` and verify that every off-diagonal offset $k \in \{-4, \dots, +4\}$ has zero variance across the diagonal (`max - min < 1e-5`).
+
+```text title="Expected output"
+dots shape=(2, 10, 10) | max diagonal spread=2.15e-06
+```
+
+```python norun title="Starter"
+def apply_rope_split(
+    x: torch.Tensor, positions: torch.Tensor, base: float = 10000.0
+) -> torch.Tensor:
+    # TODO: apply split-half RoPE across the last dimension
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+`angles = positions.float().unsqueeze(-1) * freqs` has shape `(T, d // 2)`, which broadcasts over `(B, T, d // 2)` cleanly!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Use `torch.diagonal(dots[0], offset=k)` to extract every diagonal at offset `k` and compute `(diag.max() - diag.min()).item()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def apply_rope_split(
+    x: torch.Tensor, positions: torch.Tensor, base: float = 10000.0
+) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    freqs = base ** (-torch.arange(0, half, dtype=torch.float32) / half)
+    angles = positions.float().unsqueeze(-1) * freqs
+    c, s = torch.cos(angles), torch.sin(angles)
+    x1, x2 = x[..., :half], x[..., half:]
+    return torch.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1)
+
+
+torch.manual_seed(42)
+q_base = torch.randn(2, 1, 16).expand(2, 10, 16)
+k_base = torch.randn(2, 1, 16).expand(2, 10, 16)
+pos = torch.arange(10)
+dots = apply_rope_split(q_base, pos) @ apply_rope_split(k_base, pos).transpose(-1, -2)
+
+worst_spread = 0.0
+for k in range(-4, 5):
+    diag = torch.diagonal(dots[0], offset=k)
+    worst_spread = max(worst_spread, (diag.max() - diag.min()).item())
+
+print(f"dots shape={tuple(dots.shape)} | max diagonal spread={worst_spread:.2e}")
+assert dots.shape == (2, 10, 10)
+assert worst_spread < 1e-5
+```
+
+```text title="Output"
+dots shape=(2, 10, 10) | max diagonal spread=2.15e-06
+```
+
+**How it works:**
+
+1. Because every entry $(m, n)$ equals $\mathbf{q}^\top R_{n - m}\mathbf{k}$, every diagonal with constant $n - m = k$ is strictly constant.
+2. Broadcasting `(T, d//2)` across `(B, T, d//2)` makes batched RoPE fast and allocation-light.
+
+</details>
+
+### M54-C08 · Implement complex-number RoPE and verify equivalence with interleaved real RoPE
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement both `rope_interleaved_real(x, pos)` (rotating adjacent pairs `(x[..., 0::2], x[..., 1::2])`) and `rope_complex(x, pos)` using `torch.polar` and `torch.view_as_complex`. Test both on a 4D attention-shaped tensor `(B=2, H=4, T=12, d_head=16)` (`torch.manual_seed(42)`) and prove their maximum difference is `< 1e-5`.
+
+```text title="Expected output"
+shape=(2, 4, 12, 16) | real vs complex max_diff=2.38e-07
+```
+
+```python norun title="Starter"
+def rope_interleaved_real(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    # TODO: rotate adjacent (2i, 2i+1) pairs with cos and sin
+    pass
+
+
+def rope_complex(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    # TODO: multiply complex view of x by torch.polar(1, angles)
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Reshape `x` to `(*x.shape[:-1], d // 2, 2)` before `torch.view_as_complex`, and call `.flatten(-2)` after `torch.view_as_real`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+`rotors` of shape `(T, d // 2)` automatically broadcasts against `(B, H, T, d // 2)` because PyTorch aligns trailing dimensions.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def rope_interleaved_real(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    d = x.shape[-1]
+    freqs = 10000.0 ** (-torch.arange(0, d, 2, dtype=torch.float32) / d)
+    angles = pos.float().unsqueeze(-1) * freqs
+    c, s = torch.cos(angles), torch.sin(angles)
+    xe, xo = x[..., 0::2], x[..., 1::2]
+    return torch.stack([xe * c - xo * s, xe * s + xo * c], dim=-1).flatten(-2)
+
+
+def rope_complex(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    d = x.shape[-1]
+    freqs = 10000.0 ** (-torch.arange(0, d, 2, dtype=torch.float32) / d)
+    angles = pos.float().unsqueeze(-1) * freqs
+    rotors = torch.polar(torch.ones_like(angles), angles)
+    x_c = torch.view_as_complex(x.float().reshape(*x.shape[:-1], d // 2, 2))
+    return torch.view_as_real(x_c * rotors).flatten(-2)
+
+
+torch.manual_seed(42)
+x4d = torch.randn(2, 4, 12, 16)
+pos = torch.arange(12)
+y_real = rope_interleaved_real(x4d, pos)
+y_cplx = rope_complex(x4d, pos)
+max_diff = (y_real - y_cplx).abs().max().item()
+print(f"shape={tuple(y_cplx.shape)} | real vs complex max_diff={max_diff:.2e}")
+
+assert y_cplx.shape == (2, 4, 12, 16)
+assert max_diff < 1e-5
+```
+
+```text title="Output"
+shape=(2, 4, 12, 16) | real vs complex max_diff=2.38e-07
+```
+
+**How it works:**
+
+1. Complex multiplication $(a + bi)(\cos\alpha + i\sin\alpha)$ expands identically to the 2D real rotation matrix.
+2. Meta's original Llama codebase uses this exact `view_as_complex` formulation.
+
+</details>
+
+### M54-C09 · Fix the bug: rotating `V` destroys shift invariance
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the function below computes a RoPE-scored weighted value summary (`softmax(Q_rot @ K_rot.T / sqrt(d)) @ V_rot`), but it mistakenly rotates **values `V`** as well as `Q` and `K`. Show numerically that rotating `V` breaks shift invariance when positions shift from `[0, 1, 2, 3]` to `[10, 11, 12, 13]`, then fix the function so the output is strictly shift-invariant (`max_diff < 1e-5`).
+
+```text title="Expected output"
+Buggy (rotates V) shift diff=3.2222 | Fixed (Q,K only) diff=4.69e-07
+```
+
+```python norun title="Starter"
+def apply_rope_split(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    freqs = 10000.0 ** (-torch.arange(0, half, dtype=torch.float32) / half)
+    ang = pos.float().unsqueeze(-1) * freqs
+    c, s = torch.cos(ang), torch.sin(ang)
+    return torch.cat([x[..., :half] * c - x[..., half:] * s, x[..., :half] * s + x[..., half:] * c], dim=-1)
+
+
+def buggy_rope_mix(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    qr = apply_rope_split(q, pos)
+    kr = apply_rope_split(k, pos)
+    vr = apply_rope_split(v, pos)  # BUG!
+    w = F.softmax((qr @ kr.T) / math.sqrt(q.shape[-1]), dim=-1)
+    return w @ vr
+
+# TODO: measure shift error of buggy_rope_mix vs fixed_rope_mix (do not rotate v)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Because `qr @ kr.T` depends only on `m - n`, the attention weights `w` are already shift-invariant—rotating `v` injects uncancelled absolute angles into the final sum!
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Return `w @ v` (using the unrotated `v`) in `fixed_rope_mix`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def apply_rope_split(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    freqs = 10000.0 ** (-torch.arange(0, half, dtype=torch.float32) / half)
+    ang = pos.float().unsqueeze(-1) * freqs
+    c, s = torch.cos(ang), torch.sin(ang)
+    x1, x2 = x[..., :half], x[..., half:]
+    return torch.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1)
+
+
+def buggy_rope_mix(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pos: torch.Tensor
+) -> torch.Tensor:
+    qr = apply_rope_split(q, pos)
+    kr = apply_rope_split(k, pos)
+    vr = apply_rope_split(v, pos)
+    w = F.softmax((qr @ kr.T) / math.sqrt(q.shape[-1]), dim=-1)
+    return w @ vr
+
+
+def fixed_rope_mix(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pos: torch.Tensor
+) -> torch.Tensor:
+    qr = apply_rope_split(q, pos)
+    kr = apply_rope_split(k, pos)
+    w = F.softmax((qr @ kr.T) / math.sqrt(q.shape[-1]), dim=-1)
+    return w @ v
+
+
+torch.manual_seed(42)
+q, k, v = torch.randn(4, 16), torch.randn(4, 16), torch.randn(4, 16)
+p1, p2 = torch.arange(4), torch.arange(10, 14)
+
+bug_err = (buggy_rope_mix(q, k, v, p1) - buggy_rope_mix(q, k, v, p2)).abs().max().item()
+fix_err = (fixed_rope_mix(q, k, v, p1) - fixed_rope_mix(q, k, v, p2)).abs().max().item()
+print(
+    f"Buggy (rotates V) shift diff={bug_err:.4f} | "
+    f"Fixed (Q,K only) diff={fix_err:.2e}"
+)
+
+assert bug_err > 1.0 and fix_err < 1e-5
+```
+
+```text title="Output"
+Buggy (rotates V) shift diff=3.2222 | Fixed (Q,K only) diff=4.69e-07
+```
+
+**How it works:**
+
+1. Inside $Q_m^\top K_n$, the absolute angles $m\theta$ and $n\theta$ cancel into $(n - m)\theta$, leaving the attention weights $w$ strictly shift-invariant.
+2. Leaving `V` unrotated ensures the output vectors preserve semantic content regardless of where a clause appears in the context window.
+
+</details>
+
+### M54-C10 · Implement multi-head ALiBi geometric slopes and causal bias matrix
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `alibi_slopes(num_heads)` returning the geometric sequence $m_h = 2^{-8h / H}$ for $H = 8$ heads, and build the causal ALiBi bias tensor of shape `(8, 6, 6)` with `0.0` on the diagonal, `-m_h * (i - j)` for `j < i`, and `-inf` for `j > i`. Print the 8 slopes and verify head `0` and head `7` at row `5`.
+
+```text title="Expected output"
+Slopes: [0.5, 0.25, 0.125, 0.0625, 0.03125, 0.01562, 0.00781, 0.00391]
+Head 0 row 5: [-2.5, -2.0, -1.5, -1.0, -0.5, 0.0]
+Head 7 row 5: [-0.01953, -0.01562, -0.01172, -0.00781, -0.00391, 0.0]
+```
+
+```python norun title="Starter"
+def alibi_slopes(num_heads: int) -> torch.Tensor:
+    # TODO: return geometric slopes 2^(-8*h / H) for h = 1..H
+    pass
+
+
+def causal_alibi(num_heads: int, seq_len: int) -> torch.Tensor:
+    # TODO: return (H, T, T) causal ALiBi additive bias
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For `H = 8`, the slopes are `2^-1, 2^-2, ..., 2^-8` = `[0.5, 0.25, 0.125, ..., 0.00390625]`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Compute `rel = torch.arange(T).unsqueeze(0) - torch.arange(T).unsqueeze(1)` so `rel[i, j] = j - i <= 0` for `j <= i`, multiply by `slopes[:, None, None]`, and fill upper triangle (`diagonal=1`) with `-inf`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def alibi_slopes(num_heads: int) -> torch.Tensor:
+    return torch.tensor(
+        [2.0 ** (-8.0 * h / num_heads) for h in range(1, num_heads + 1)],
+        dtype=torch.float32,
+    )
+
+
+def causal_alibi(num_heads: int, seq_len: int) -> torch.Tensor:
+    slopes = alibi_slopes(num_heads)
+    pos = torch.arange(seq_len)
+    rel = (pos.unsqueeze(0) - pos.unsqueeze(1)).float()
+    bias = slopes[:, None, None] * rel.unsqueeze(0)
+    future = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=1)
+    return bias.masked_fill(future.unsqueeze(0), float("-inf"))
+
+
+slopes = alibi_slopes(8)
+bias = causal_alibi(8, 6)
+print("Slopes:", [round(s, 5) for s in slopes.tolist()])
+print("Head 0 row 5:", bias[0, 5].tolist())
+print("Head 7 row 5:", [round(v, 5) for v in bias[7, 5].tolist()])
+
+assert bias.shape == (8, 6, 6)
+assert torch.all(torch.diagonal(bias, dim1=1, dim2=2) == 0.0)
+assert torch.isneginf(bias[:, 0, 1]).all()
+assert abs(bias[0, 5, 0].item() - (-2.5)) < 1e-6
+```
+
+```text title="Output"
+Slopes: [0.5, 0.25, 0.125, 0.0625, 0.03125, 0.01562, 0.00781, 0.00391]
+Head 0 row 5: [-2.5, -2.0, -1.5, -1.0, -0.5, 0.0]
+Head 7 row 5: [-0.01953, -0.01562, -0.01172, -0.00781, -0.00391, 0.0]
+```
+
+**How it works:**
+
+1. Head 0 applies a steep `-0.5` penalty per token of distance, specializing in local syntax.
+2. Head 7 applies a gentle `-0.00391` penalty per token, aggregating information across hundreds of past tokens without phase wrap.
+
+</details>
+
+### M54-C11 · Compare Linear Position Interpolation vs. NTK-aware RoPE scaling
+
+<Badge text="Core" variant="note" />
+
+Write the code: for head dimension `d = 64`, original base `10000.0`, and $8\times$ context extension (`s = 8.0`), compare (a) **Standard RoPE**, (b) **Linear Position Interpolation** (`m / 8`), and (c) **NTK-aware RoPE** ($\theta' = 10000 \cdot 8^{64/62}$) on two metrics:
+1. Effective adjacent-token rotation angle at the fastest pair ($i = 0$, $\Delta = 1$)—measuring local sharpness.
+2. Effective wavelength of the slowest pair ($i = 31$)—measuring long-range reach.
+
+```text title="Expected output"
+Standard   | fast_angle(d=1)=1.0000 rad | slow_wavelength=    47117.2
+Linear PI  | fast_angle(d=1)=0.1250 rad | slow_wavelength=   376937.9
+NTK-RoPE   | fast_angle(d=1)=1.0000 rad | slow_wavelength=   376937.9
+```
+
+```python norun title="Starter"
+d, base, s = 64, 10000.0, 8.0
+# TODO: compare fastest angle at delta=1 and slowest wavelength for Std, Linear PI, and NTK
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Under Linear PI, every frequency $\omega_i$ is effectively divided by `s`, so even $\omega_0$ shrinks from `1.0` to `1/8 = 0.125`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Under NTK scaling, $\theta_{\text{ntk}} = \text{base} \cdot s^{d/(d-2)}$ keeps $\omega_0 = 1.0$ while multiplying the slowest wavelength by exactly $s = 8.0$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+d, base, s = 64, 10000.0, 8.0
+idx = torch.arange(0, d // 2, dtype=torch.float64)
+
+w_std = base ** (-2.0 * idx / d)
+w_pi = w_std / s
+base_ntk = base * (s ** (d / (d - 2)))
+w_ntk = base_ntk ** (-2.0 * idx / d)
+
+for name, w in [("Standard", w_std), ("Linear PI", w_pi), ("NTK-RoPE", w_ntk)]:
+    fast_ang = w[0].item()
+    slow_lam = (2.0 * math.pi / w[-1]).item()
+    print(
+        f"{name:10s} | fast_angle(d=1)={fast_ang:.4f} rad | "
+        f"slow_wavelength={slow_lam:11.1f}"
+    )
+
+assert abs(w_pi[0].item() - 0.125) < 1e-9
+assert abs(w_ntk[0].item() - 1.0) < 1e-9
+assert abs((w_std[-1] / w_ntk[-1]).item() - s) < 1e-6
+```
+
+```text title="Output"
+Standard   | fast_angle(d=1)=1.0000 rad | slow_wavelength=    47117.2
+Linear PI  | fast_angle(d=1)=0.1250 rad | slow_wavelength=   376937.9
+NTK-RoPE   | fast_angle(d=1)=1.0000 rad | slow_wavelength=   376937.9
+```
+
+**How it works:**
+
+1. Linear PI achieves the $8\times$ slowest-wavelength stretch, **but** crushes adjacent-token rotation by $8\times$ (`0.125 rad` instead of `1.000 rad`).
+2. NTK-aware RoPE hits the exact same $8\times$ slowest-wavelength stretch while leaving the fastest clock hand completely intact (`1.000 rad`).
+
+</details>
+
+### M54-C12 · Choose and justify: pick the right positional encoding for four production LLMs
+
+<Badge text="Core" variant="note" />
+
+Choose and justify: write a small rule-based decision table in Python mapping four real system constraints to the best positional scheme (`"learned_absolute"`, `"rope"`, `"rope_ntk_yarn"`, `"alibi"`), print the mapping with a one-line engineering rationale, and assert every choice matches its constraint:
+1. Fixed-length 512-token document classifier never exceeding `T_max = 512`.
+2. General-purpose 8k-context chat LLM trained from scratch.
+3. Extending a pretrained 4k-context RoPE model to 32k context with minimal fine-tuning.
+4. Streaming log transformer trained on 2k windows that must extrapolate zero-shot to 16k windows with zero positional parameters.
+
+```text title="Expected output"
+fixed_512_classifier     -> learned_absolute (fixed T <= T_max lookup)
+chat_8k_from_scratch     -> rope             (shift-invariant Q/K rotations)
+extend_4k_rope_to_32k    -> rope_ntk_yarn    (stretches low freqs, keeps local phase)
+zero_shot_2k_to_16k_logs -> alibi            (linear bias, 0 params, zero-shot)
+```
+
+```python norun title="Starter"
+scenarios = [
+    ("fixed_512_classifier", 512, 512, False, False),
+    ("chat_8k_from_scratch", 8192, 8192, False, False),
+    ("extend_4k_rope_to_32k", 4096, 32768, True, False),
+    ("zero_shot_2k_to_16k_logs", 2048, 16384, False, True),
+]
+# TODO: write choose_pos_encoding(t_train, t_infer, is_pretrained_rope, zero_shot_extrap)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check `t_infer > t_train` first: pretrained RoPE extension calls for `rope_ntk_yarn`, whereas zero-shot extrapolation with zero positional parameters points directly to `alibi`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+When `t_infer == t_train`, a tiny fixed-window encoder (`<= 512`) can cleanly use `learned_absolute`, while modern generative LLMs trained from scratch default to `rope`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def choose_pos_encoding(
+    t_train: int,
+    t_infer: int,
+    is_pretrained_rope: bool,
+    zero_shot_extrap: bool,
+) -> tuple[str, str]:
+    if t_infer > t_train and is_pretrained_rope:
+        return "rope_ntk_yarn", "stretches low freqs, keeps local phase"
+    if t_infer > t_train and zero_shot_extrap:
+        return "alibi", "linear bias, 0 params, zero-shot"
+    if t_infer == t_train and t_train <= 512:
+        return "learned_absolute", "fixed T <= T_max lookup"
+    return "rope", "shift-invariant Q/K rotations"
+
+
+scenarios = [
+    ("fixed_512_classifier", 512, 512, False, False),
+    ("chat_8k_from_scratch", 8192, 8192, False, False),
+    ("extend_4k_rope_to_32k", 4096, 32768, True, False),
+    ("zero_shot_2k_to_16k_logs", 2048, 16384, False, True),
+]
+
+picks = {}
+for name, t_tr, t_in, pre_rope, zs in scenarios:
+    method, reason = choose_pos_encoding(t_tr, t_in, pre_rope, zs)
+    picks[name] = method
+    print(f"{name:24s} -> {method:16s} ({reason})")
+
+assert picks["fixed_512_classifier"] == "learned_absolute"
+assert picks["chat_8k_from_scratch"] == "rope"
+assert picks["extend_4k_rope_to_32k"] == "rope_ntk_yarn"
+assert picks["zero_shot_2k_to_16k_logs"] == "alibi"
+```
+
+```text title="Output"
+fixed_512_classifier     -> learned_absolute (fixed T <= T_max lookup)
+chat_8k_from_scratch     -> rope             (shift-invariant Q/K rotations)
+extend_4k_rope_to_32k    -> rope_ntk_yarn    (stretches low freqs, keeps local phase)
+zero_shot_2k_to_16k_logs -> alibi            (linear bias, 0 params, zero-shot)
+```
+
+**How it works:**
+
+1. Positional choice is driven by **extrapolation requirements** and **whether weights are trained from scratch or adapted**.
+2. Modern open-weights LLMs pair RoPE at pretraining with NTK/YaRN base scaling for long-context adaptation, while ALiBi remains the gold standard for pure zero-shot linear decay.
+
+</details>
+
+## Challenge
+
+### M54-X01 · Evaluate unsupervised review embeddings on category nearest-centroid classification
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: train unsupervised 24D Skip-gram token embeddings on `data/reviews.csv` (using only `reviews["text"]`, never `category`!). Next, split the 3,000 reviews 80/20 (first 2,400 train, last 600 test). Represent each review by the mean of its centered word embeddings, compute one normalized centroid vector per product `category` on the 2,400 train reviews, and classify the 600 held-out reviews by nearest cosine centroid. Report held-out 6-class accuracy and verify it comfortably beats random chance (`1/6 = 16.7%`) and majority baseline (`~20%`).
+
+```text title="Expected output"
+6-class nearest-centroid acc=0.382 | majority baseline=0.190
+```
+
+```python norun title="Starter"
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+# TODO: train unsupervised 24D Skip-gram on reviews["text"], compute 6 category centroids,
+# evaluate nearest-centroid accuracy on the last 600 reviews
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Reuse the co-occurrence Skip-gram setup (`len(w) > 2`, stopword removal, `count >= 15`, 200 Adam steps, `lr=0.08`, seed `42`), then center `E_c = emb.weight.detach() - emb.weight.detach().mean(dim=0)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+For any review with no in-vocab tokens, fall back to a zero vector. Compute `scores = test_vecs @ centroids.T` and compare `argmax` against true category indices.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+STOP = {
+    "the", "is", "it", "to", "this", "for", "and", "a", "my", "was", "i",
+    "of", "in", "on", "with", "that", "as", "be", "at", "are", "have",
+    "has", "had", "so", "an", "or", "by", "its", "from", "me", "we",
+    "you", "they", "their", "our", "all", "out", "up", "if", "just",
+    "even", "about", "into", "than", "very", "really", "super",
+    "extremely", "too", "would", "could", "did", "does", "do", "were",
+    "been", "am", "will", "not", "but", "however", "said",
+}
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+docs = [
+    [w for w in re.findall(r"[a-z]+", t.lower()) if w not in STOP and len(w) > 2]
+    for t in reviews["text"]
+]
+counts = Counter(w for d in docs for w in d)
+vocab = [w for w, c in counts.most_common() if c >= 15]
+stoi = {w: i for i, w in enumerate(vocab)}
+V = len(vocab)
+
+cooc = torch.zeros(V, V)
+for doc in docs:
+    ids = [stoi[w] for w in doc if w in stoi]
+    for i, cid in enumerate(ids):
+        for j in range(max(0, i - 3), min(len(ids), i + 4)):
+            if j != i:
+                cooc[cid, ids[j]] += 1.0
+P = cooc / cooc.sum()
+
+torch.manual_seed(42)
+emb = nn.Embedding(V, 24)
+nn.init.normal_(emb.weight, std=0.2)
+opt = torch.optim.Adam(emb.parameters(), lr=0.08)
+all_ids = torch.arange(V)
+for _ in range(200):
+    loss = -(P * F.log_softmax(emb(all_ids) @ emb.weight.T, dim=-1)).sum()
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+
+E_c = emb.weight.detach() - emb.weight.detach().mean(dim=0)
+doc_vecs = []
+for doc in docs:
+    ids = [stoi[w] for w in doc if w in stoi]
+    doc_vecs.append(E_c[ids].mean(dim=0) if ids else torch.zeros(24))
+X_docs = F.normalize(torch.stack(doc_vecs), dim=1)
+
+cats = sorted(reviews["category"].unique())
+cat_to_i = {c: i for i, c in enumerate(cats)}
+y = torch.tensor([cat_to_i[c] for c in reviews["category"]], dtype=torch.long)
+
+X_tr, y_tr = X_docs[:2400], y[:2400]
+X_te, y_te = X_docs[2400:], y[2400:]
+
+centroids = F.normalize(
+    torch.stack([X_tr[y_tr == c].mean(dim=0) for c in range(len(cats))]), dim=1
+)
+preds = (X_te @ centroids.T).argmax(dim=1)
+acc = (preds == y_te).float().mean().item()
+maj = y_te.bincount().max().item() / len(y_te)
+print(f"6-class nearest-centroid acc={acc:.3f} | majority baseline={maj:.3f}")
+
+assert acc > maj + 0.15
+```
+
+```text title="Output"
+6-class nearest-centroid acc=0.382 | majority baseline=0.190
+```
+
+**How it works:**
+
+1. Even though the embeddings were trained strictly via unsupervised word co-occurrence, product-specific aspect vocabularies (battery for Electronics, fit/size for Clothing/Sports) separate categories geometrically.
+2. Nearest-centroid classification with zero learned classifier weights doubles the majority-class baseline.
+
+</details>
+
+### M54-X02 · Build a unified `RotaryEmbedding` module supporting Standard, PI, NTK, and YaRN modes
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: implement a reusable `RotaryEmbedding(nn.Module)` supporting four scaling modes (`"standard"`, `"linear_pi"`, `"ntk"`, `"yarn"`) with dynamic `(cos, sin)` cache growth whenever `seq_len > cached_len`. For YaRN (`scale=4.0`, `orig_max_len=32`, `d_head=32`), keep dimensions with `wavelength < orig_max_len / 2` unscaled, scale dimensions with `wavelength > orig_max_len * 2` by `1 / scale`, and linearly ramp the blend factor $\gamma \in [0, 1]$ in log-wavelength space in between. Verify cache auto-extension from `32` to `128`, norm preservation, and smooth monotonicity of YaRN's frequency ratios from `1.0x` (fast) to `4.0x` (slow).
+
+```text title="Expected output"
+standard  | cache=128 | fast=1.00x | slow=1.00x | norm_err=4.8e-07
+linear_pi | cache=128 | fast=4.00x | slow=4.00x | norm_err=4.8e-07
+ntk       | cache=128 | fast=1.00x | slow=4.00x | norm_err=4.8e-07
+yarn      | cache=128 | fast=1.00x | slow=4.00x | norm_err=4.8e-07
+```
+
+```python norun title="Starter"
+class RotaryEmbedding(nn.Module):
+    def __init__(
+        self,
+        d_head: int,
+        orig_max_len: int = 32,
+        base: float = 10000.0,
+        mode: str = "standard",
+        scale: float = 1.0,
+    ) -> None:
+        super().__init__()
+        # TODO: compute inv_freq according to mode and pre-build cos/sin cache
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # TODO: auto-extend cache if seq_len > cache length, then apply split-half RoPE
+        pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For YaRN, compute `wavelengths = 2 * math.pi / base_freq`, define `low = orig_max_len / 2`, `high = orig_max_len * 2`, compute ramp `gamma = ((torch.log(wavelengths) - math.log(low)) / (math.log(high) - math.log(low))).clamp(0.0, 1.0)`, and blend `inv_freq = (1 - gamma) * base_freq + gamma * (base_freq / scale)`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Register `cos_cache` and `sin_cache` with `persistent=False` buffers (or rebuild inside `_build_cache(seq_len)`) whenever `T > self.cos_cache.shape[0]`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RotaryEmbedding(nn.Module):
+    def __init__(
+        self,
+        d_head: int,
+        orig_max_len: int = 32,
+        base: float = 10000.0,
+        mode: str = "standard",
+        scale: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.d_head = d_head
+        self.mode = mode
+        self.scale = scale
+        idx = torch.arange(0, d_head // 2, dtype=torch.float32)
+        base_freq = base ** (-2.0 * idx / d_head)
+
+        if mode == "standard":
+            inv_freq = base_freq
+        elif mode == "linear_pi":
+            inv_freq = base_freq / scale
+        elif mode == "ntk":
+            ntk_base = base * (scale ** (d_head / (d_head - 2)))
+            inv_freq = ntk_base ** (-2.0 * idx / d_head)
+        elif mode == "yarn":
+            lam = 2.0 * math.pi / base_freq
+            low, high = orig_max_len / 2.0, orig_max_len * 2.0
+            gamma = (
+                (torch.log(lam) - math.log(low)) / (math.log(high) - math.log(low))
+            ).clamp(0.0, 1.0)
+            inv_freq = (1.0 - gamma) * base_freq + gamma * (base_freq / scale)
+        else:
+            raise ValueError(f"Unknown mode: {mode}")
+
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._build_cache(orig_max_len)
+
+    def _build_cache(self, seq_len: int) -> None:
+        pos = torch.arange(seq_len, dtype=torch.float32)
+        angles = pos.unsqueeze(-1) * self.inv_freq
+        self.register_buffer("cos_cache", torch.cos(angles), persistent=False)
+        self.register_buffer("sin_cache", torch.sin(angles), persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        seq_len = x.shape[-2]
+        if seq_len > self.cos_cache.shape[0]:
+            self._build_cache(seq_len)
+        c = self.cos_cache[:seq_len]
+        s = self.sin_cache[:seq_len]
+        half = self.d_head // 2
+        x1, x2 = x[..., :half], x[..., half:]
+        return torch.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1)
+
+
+torch.manual_seed(42)
+x_long = torch.randn(1, 128, 32)
+std_mod = RotaryEmbedding(32, orig_max_len=32, mode="standard", scale=1.0)
+for mode in ("standard", "linear_pi", "ntk", "yarn"):
+    sc = 1.0 if mode == "standard" else 4.0
+    mod = RotaryEmbedding(32, orig_max_len=32, mode=mode, scale=sc)
+    y = mod(x_long)
+    norm_err = (y.norm(dim=-1) - x_long.norm(dim=-1)).abs().max().item()
+    r_fast = (std_mod.inv_freq[0] / mod.inv_freq[0]).item()
+    r_slow = (std_mod.inv_freq[-1] / mod.inv_freq[-1]).item()
+    print(
+        f"{mode:9s} | cache={mod.cos_cache.shape[0]:3d} | "
+        f"fast={r_fast:.2f}x | slow={r_slow:.2f}x | norm_err={norm_err:.1e}"
+    )
+    assert mod.cos_cache.shape[0] == 128 and norm_err < 1e-5
+```
+
+```text title="Output"
+standard  | cache=128 | fast=1.00x | slow=1.00x | norm_err=4.8e-07
+linear_pi | cache=128 | fast=4.00x | slow=4.00x | norm_err=4.8e-07
+ntk       | cache=128 | fast=1.00x | slow=4.00x | norm_err=4.8e-07
+yarn      | cache=128 | fast=1.00x | slow=4.00x | norm_err=4.8e-07
+```
+
+**How it works:**
+
+1. Dynamic `_build_cache` lets the module start with a tiny `32`-step cache and grow seamlessly on demand when a `128`-token prompt arrives.
+2. Comparing all four modes side by side shows why YaRN and NTK keep `fast = 1.00x` while stretching `slow = 4.00x`, whereas Linear PI distorts `fast = 4.00x`.
+
+</details>
+
+### M54-X03 · Build a word-order sensitivity probe: bag-of-embeddings vs. positional encoders
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: create a miniature synthetic sentiment-negation task with 200 training examples and 100 test examples of length 4 where every example contains the exact same multiset of tokens in one of two orders:
+- Class `1` (positive): `["not", "bad", "very", "good"]` or `["very", "good", "not", "bad"]`
+- Class `0` (negative): `["not", "good", "very", "bad"]` or `["very", "bad", "not", "good"]`
+(plus 4 random distractor tokens inserted consistently so both classes share identical unigram distributions!). Train two tiny classifiers for 60 epochs (`torch.manual_seed(42)`): (A) **Order-blind** mean-pooled embeddings, and (B) **Position-aware** embeddings (`tok_emb + pos_emb` followed by linear mix). Prove that (A) is mathematically stuck at `50.0%` accuracy while (B) hits `100.0%`!
+
+```text title="Expected output"
+use_pos=False | accuracy= 50.0%
+use_pos=True  | accuracy=100.0%
+```
+
+```python norun title="Starter"
+# Vocabulary: 0=not, 1=good, 2=bad, 3=very
+pos_patterns = [[0, 2, 3, 1], [3, 1, 0, 2]]  # not bad very good / very good not bad
+neg_patterns = [[0, 1, 3, 2], [3, 2, 0, 1]]  # not good very bad / very bad not good
+# TODO: build dataset, train order-blind vs position-aware classifier, compare accuracies
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Every positive and negative sequence contains the exact same 4 token IDs `{0, 1, 2, 3}`! An order-blind mean pool computes the identical input feature vector for both classes.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Let tokens interact via a single dot-product mixing step `scores = (x @ x.transpose(-1, -2)) / math.sqrt(d)`, `mixed = F.softmax(scores, dim=-1) @ x`, followed by `F.gelu(fc1(mixed)).mean(dim=1)`. Without `pos_emb`, dot-product mixing is permutation-equivariant (still stuck at 50%); with `pos_emb`, `"not"` at slot `0` interacts differently with `"bad"` vs. `"good"` at slot `1`!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+pos_patterns = [[0, 2, 3, 1], [3, 1, 0, 2]]
+neg_patterns = [[0, 1, 3, 2], [3, 2, 0, 1]]
+
+X = torch.tensor(pos_patterns * 50 + neg_patterns * 50, dtype=torch.long)
+y = torch.tensor([1] * 100 + [0] * 100, dtype=torch.long)
+
+
+class OrderProbe(nn.Module):
+    def __init__(self, use_pos: bool) -> None:
+        super().__init__()
+        self.use_pos = use_pos
+        self.tok = nn.Embedding(4, 16)
+        self.pos = nn.Embedding(4, 16)
+        self.fc1 = nn.Linear(16, 16)
+        self.out = nn.Linear(16, 2)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        x = self.tok(ids)
+        if self.use_pos:
+            x = x + self.pos(torch.arange(ids.shape[1]))
+        scores = (x @ x.transpose(-1, -2)) / math.sqrt(x.shape[-1])
+        mixed = F.softmax(scores, dim=-1) @ x
+        h = F.gelu(self.fc1(mixed)).mean(dim=1)
+        return self.out(h)
+
+
+accs = {}
+for use_pos in (False, True):
+    torch.manual_seed(42)
+    clf = OrderProbe(use_pos=use_pos)
+    opt = torch.optim.Adam(clf.parameters(), lr=0.05)
+    for _ in range(100):
+        loss = F.cross_entropy(clf(X), y)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        acc = (clf(X).argmax(dim=1) == y).float().mean().item()
+    accs[use_pos] = acc
+    print(f"use_pos={str(use_pos):5s} | accuracy={acc * 100:5.1f}%")
+
+assert abs(accs[False] - 0.5) < 1e-6
+assert accs[True] == 1.0
+```
+
+```text title="Output"
+use_pos=False | accuracy= 50.0%
+use_pos=True  | accuracy=100.0%
+```
+
+**How it works:**
+
+1. Without positional embeddings, dot-product mixing is strictly permutation-equivariant and mean pooling makes the output permutation-invariant—mathematically locking accuracy at `50.0%`.
+2. Adding positional embeddings before dot-product mixing breaks the symmetry so `"not"` + `"bad"` interacts differently from `"not"` + `"good"`, lifting accuracy to `100.0%`.
+
+</details>
+
+### M54-X04 · Analyze effective attention horizon across ALiBi heads
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: consider a causal sequence of length `T = 128` where all content scores are equal (`Q_m^T K_n / sqrt(d) = 0`), so the softmax distribution from the last token (`i = 127`) over past keys `j = 0..127` is driven purely by ALiBi's linear penalty `-m_h * (127 - j)`. For `H = 8` heads, compute each head's **90% attention horizon** (the smallest number of most-recent tokens needed to capture $\ge 90\%$ of the softmax probability mass) and **expected lookback distance** $\mathbb{E}[127 - j]$. Verify that head 0 focuses strictly locally while head 7 spans across nearly the full 128-token window.
+
+```text title="Expected output"
+Head 0 (m=0.50000) | 90% horizon=  5 tokens | E[dist]=  1.5
+Head 2 (m=0.12500) | 90% horizon= 19 tokens | E[dist]=  7.5
+Head 5 (m=0.01562) | 90% horizon= 97 tokens | E[dist]= 43.5
+Head 7 (m=0.00391) | 90% horizon=112 tokens | E[dist]= 58.2
+```
+
+```python norun title="Starter"
+H, T = 8, 128
+# TODO: build ALiBi row for query i=127, take softmax, compute 90% horizon and E[distance]
+```
+
+<details>
+<summary>Hint 1</summary>
+
+At query `i = 127`, distances `d = 0, 1, ..., 127` correspond to keys `j = 127, 126, ..., 0`, with logits `-m_h * d`.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Apply `probs = F.softmax(-m_h * dists, dim=0)`, compute `cdf = probs.cumsum(dim=0)`, and find the first index where `cdf >= 0.90` plus `1` for the token count.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+H, T = 8, 128
+slopes = [2.0 ** (-8.0 * h / H) for h in range(1, H + 1)]
+dists = torch.arange(T, dtype=torch.float32)
+
+horizons = []
+for h_idx, m_h in enumerate(slopes):
+    probs = F.softmax(-m_h * dists, dim=0)
+    horizon_90 = int((probs.cumsum(dim=0) >= 0.90).nonzero()[0].item()) + 1
+    mean_dist = float((probs * dists).sum().item())
+    horizons.append(horizon_90)
+    if h_idx in (0, 2, 5, 7):
+        print(
+            f"Head {h_idx} (m={m_h:.5f}) | "
+            f"90% horizon={horizon_90:3d} tokens | E[dist]={mean_dist:5.1f}"
+        )
+
+assert horizons[0] <= 6
+assert horizons[-1] >= 100
+assert horizons == sorted(horizons)
+```
+
+```text title="Output"
+Head 0 (m=0.50000) | 90% horizon=  5 tokens | E[dist]=  1.5
+Head 2 (m=0.12500) | 90% horizon= 19 tokens | E[dist]=  7.5
+Head 5 (m=0.01562) | 90% horizon= 97 tokens | E[dist]= 43.5
+Head 7 (m=0.00391) | 90% horizon=112 tokens | E[dist]= 58.2
+```
+
+**How it works:**
+
+1. Geometric slopes automatically create a multi-scale bank of causal recency windows—from a 5-token local window on Head 0 to a 112-token document window on Head 7.
+2. This mirrors the multi-frequency clock of sinusoidal and RoPE encodings, without adding a single learned parameter.
+
+</details>
+
+### M54-X05 · End-to-end weight-tied vs. untied perplexity & embedding quality benchmark
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: on `data/reviews.csv` (first 600 reviews, 3-token context windows, 75/25 train/val split, vocab min count `3`), train an untied and a weight-tied `TinyContextLM` (`d_model=48`, 25 epochs, AdamW `lr=0.015`, `weight_decay=1e-2`, seed `42`). For both models, report:
+1. Unique parameter count.
+2. Validation **perplexity** ($\exp(\text{val\_loss})$).
+3. Centered cosine similarity between `"battery"` and `"charge"` inside the learned `tok_emb` table!
+Verify that weight tying cuts parameters by exactly $V \times 48$, achieves lower validation perplexity, and yields a positive `"battery"`–`"charge"` similarity.
+
+```text title="Expected output"
+tie=False | params=43,296 | val_PPL=5.81 | cos(bat,chg)=-0.054
+tie=True  | params=25,248 | val_PPL=5.46 | cos(bat,chg)=+0.070
+```
+
+```python norun title="Starter"
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+# TODO: build 3-token windows, train untied & tied TinyContextLM, report params, PPL, and cos(battery, charge)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Perplexity is `math.exp(val_loss)`. Lower perplexity means the model assigns higher probability to the true next review word.
+
+</details>
+
+<details>
+<summary>Hint 2</summary>
+
+Center `E = model.tok_emb.weight.detach() - model.tok_emb.weight.detach().mean(dim=0)` and normalize with `F.normalize(E, dim=1)` before computing `torch.dot(W[stoi["battery"]], W[stoi["charge"]])`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+raw_docs = [re.findall(r"[a-z]+", t.lower()) for t in reviews["text"]]
+counts = Counter(w for d in raw_docs for w in d)
+vocab = ["<pad>", "<unk>"] + [w for w, c in counts.most_common() if c >= 3]
+stoi = {w: i for i, w in enumerate(vocab)}
+V = len(vocab)
+
+ctx, tgt = [], []
+for doc in raw_docs[:600]:
+    ids = [stoi.get(w, 1) for w in doc]
+    for i in range(3, len(ids)):
+        ctx.append(ids[i - 3 : i])
+        tgt.append(ids[i])
+X = torch.tensor(ctx, dtype=torch.long)
+y = torch.tensor(tgt, dtype=torch.long)
+cut = int(0.75 * len(X))
+X_tr, y_tr, X_va, y_va = X[:cut], y[:cut], X[cut:], y[cut:]
+
+
+class TinyContextLM(nn.Module):
+    def __init__(self, vocab_size: int, d_model: int, tie: bool) -> None:
+        super().__init__()
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(3, d_model)
+        self.fc1 = nn.Linear(3 * d_model, d_model)
+        self.norm = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        nn.init.normal_(self.tok_emb.weight, std=0.1)
+        nn.init.normal_(self.lm_head.weight, std=0.1)
+        if tie:
+            self.lm_head.weight = self.tok_emb.weight
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        pos = torch.arange(idx.shape[1], device=idx.device)
+        x = (self.tok_emb(idx) + self.pos_emb(pos)).reshape(idx.shape[0], -1)
+        return self.lm_head(self.norm(F.gelu(self.fc1(x))))
+
+
+stats = {}
+for tie in (False, True):
+    torch.manual_seed(42)
+    m = TinyContextLM(V, 48, tie=tie)
+    n_p = sum(p.numel() for p in set(m.parameters()))
+    opt = torch.optim.AdamW(m.parameters(), lr=0.015, weight_decay=1e-2)
+    for _ in range(25):
+        perm = torch.randperm(len(X_tr))
+        for k in range(0, len(X_tr), 512):
+            xb, yb = X_tr[perm[k : k + 512]], y_tr[perm[k : k + 512]]
+            loss = F.cross_entropy(m(xb), yb)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+    with torch.no_grad():
+        val_loss = F.cross_entropy(m(X_va), y_va).item()
+        ppl = math.exp(val_loss)
+        E_c = F.normalize(
+            m.tok_emb.weight - m.tok_emb.weight.mean(dim=0), dim=1
+        )
+        cos_bc = float(torch.dot(E_c[stoi["battery"]], E_c[stoi["charge"]]))
+    stats[tie] = (n_p, ppl, cos_bc)
+    print(
+        f"tie={str(tie):5s} | params={n_p:6,d} | "
+        f"val_PPL={ppl:.2f} | cos(bat,chg)={cos_bc:+.3f}"
+    )
+
+assert stats[False][0] - stats[True][0] == V * 48
+assert stats[True][1] < stats[False][1]
+assert stats[True][2] > 0.0
+```
+
+```text title="Output"
+tie=False | params=43,296 | val_PPL=5.81 | cos(bat,chg)=-0.054
+tie=True  | params=25,248 | val_PPL=5.46 | cos(bat,chg)=+0.070
+```
+
+**How it works:**
+
+1. Tying input embeddings to the output LM head eliminates $V \times 48 = 18{,}048$ parameters while cutting validation perplexity.
+2. Because next-token gradients flow straight back into `tok_emb`, the shared table learns stronger semantic alignment between co-occurring review terms like `"battery"` and `"charge"`.
+
+</details>

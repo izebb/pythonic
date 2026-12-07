@@ -1,0 +1,686 @@
+---
+title: "58. Supervised fine-tuning and LoRA — Mini-project"
+description: Build the LoRA SFT & Adapter-Merge Studio end to end—pre-train a compact MiniGPT on data/reviews.csv, run block-diagonal packed prompt-masked SFT comparing Full FT vs. LoRA (r=2, 4, 8), measure catastrophic forgetting, verify exact adapter merging, and plot a 2-panel diagnostic dashboard.
+sidebar:
+  order: 3
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Figure from '~/components/Figure.astro';
+
+## Brief
+
+Your applied-AI engineering team wants to ship an internal customer-review sentiment assistant built on top of an in-house pre-trained language model—without paying full fine-tuning VRAM costs or wrecking the base model's general review fluency. Before scaling up to a 7B checkpoint on multi-GPU clusters, you are tasked with building a self-contained, CPU-verifiable reference pipeline (**LoRA SFT & Adapter-Merge Studio**, `lora_sft_studio.py`) that proves four production guarantees end to end:
+
+1. **Base pre-training checkpoint:** Pre-train a compact `MiniGPT` on raw review documents from `data/reviews.csv` and record its held-out base review perplexity (`base_ppl`).
+2. **Packed, prompt-masked (`-100`) SFT:** Pack pairs of variable-length `<|user|> ... <|assistant|> sentiment <|eos|>` demonstrations into fixed-length slots with a 2D **block-diagonal causal attention mask** and reset per-document `pos_ids`, proving zero cross-document attention leak (`< 1e-5`) before training.
+3. **Full FT vs. LoRA rank sweep ($r = 2, 4, 8$):** Train Full FT and `LoRALinear` adapters (`Q/K/V/O + FFN`, $\alpha = 2r$) on the exact same packed SFT batches, tracking trainable parameter percentage, validation response cross-entropy, sentiment accuracy, and **catastrophic forgetting** (post-SFT base review perplexity).
+4. **Zero-overhead adapter merge audit:** Merge the trained rank-8 LoRA adapter back into plain `nn.Linear` layers via $W_{\text{merged}} = W_0 + \frac{\alpha}{r}BA$, assert `torch.allclose(unmerged_logits, merged_logits, atol=1e-5)`, confirm merged parameter count equals base parameter count, and render a 2-panel diagnostic figure.
+
+## Dataset
+
+This project uses `data/reviews.csv` and `data/products.csv` documented in the [data dictionary](/start-here/data-dictionary/):
+
+| File | Rows | Columns used | Preparation |
+|---|---:|---|---|
+| `data/reviews.csv` | 3,000 | `product`, `category`, `title`, `text`, `sentiment` | Read with `keep_default_na=False`; rows `0..1499` for raw pre-training stream (85/15 split); balanced positive/negative rows from `1500..2999` for SFT train/val |
+| `data/products.csv` | 30 | `product`, `category` | Used to ensure all product and category vocabulary words are represented cleanly in the word tokenizer |
+
+## Requirements
+
+Your script must:
+
+1. Pin single-threaded deterministic execution (`torch.set_num_threads(1)`, `torch.manual_seed(42)`) and build a word-level vocabulary containing atomic special tokens (`<|pad|>`, `<|unk|>`, `<|user|>`, `<|assistant|>`, `<|eos|>`) plus the top 220 domain/task tokens.
+2. Implement `MiniGPT` (`d_model=48`, `n_layers=2`, `n_heads=4`, `hidden_dim=96`, `RMSNorm`, weight-tied `tok_emb`/`lm_head`) accepting both a custom 2D/4D `attn_mask` and per-token `pos_ids`.
+3. Pre-train `base_model` on raw review documents for `140` AdamW steps, mean-initialize `<|user|>` and `<|assistant|>` embeddings, and assert held-out base review perplexity is below `10.0`.
+4. Implement `build_packed_causal_mask(doc_ids)` and `pack_sft_pairs(examples, slot_len=60)` that packs two SFT review examples per row with `-100` prompt masking, reset `pos_ids`, and a `(B, 1, T, T)` block-diagonal mask. Assert that mutating Document 1 changes Document 2's logits by less than `1e-5`.
+5. Implement `LoRALinear` (frozen `base`, Kaiming uniform `lora_A`, zero-initialized `lora_B`, scaling $\alpha / r$, `.merge()`) and assert exact step-0 base equivalence (`max_diff == 0.0`).
+6. Run packed prompt-masked SFT (`90` cosine-annealed AdamW steps) for **Full FT** and **LoRA ($r = 2, 4, 8$, $\alpha = 2r$, targeting `Q/K/V/O + FFN`)**, reporting trainable parameter count & %, validation response loss, sentiment accuracy, and post-SFT base review perplexity.
+7. Merge the trained rank-8 LoRA model with `merge_lora_weights()` and assert:
+   - `torch.allclose(unmerged_logits, merged_logits, atol=1e-5)` is `True`,
+   - `sum(p.numel() for p in merged.parameters()) == sum(p.numel() for p in base_model.parameters())`,
+   - zero `LoRALinear` modules remain in the merged model.
+8. Generate one clean 2-panel Matplotlib dashboard:
+   - **Panel 1:** Validation response loss across LoRA $r = 2, 4, 8$ and Full FT, annotated with trainable parameter % and validation accuracy.
+   - **Panel 2:** Catastrophic forgetting frontier plotting post-SFT base review perplexity vs. validation sentiment accuracy for Base (zero-shot), LoRA ($r = 2, 4, 8$), and Full FT.
+
+## Step plan
+
+<Steps>
+
+1. **Build the vocabulary and pre-train `MiniGPT`.** Load `data/reviews.csv` and `data/products.csv` with `keep_default_na=False`, pre-train `base_model` on the first 1,500 raw reviews, mean-init `<|user|>`/`<|assistant|>`, and record `base_ppl`.
+
+2. **Format and pack SFT demonstrations.** Build balanced positive/negative SFT prompts from rows `1500..2999` with `-100` prompt masks, then pack pairs into length-60 rows with per-document `pos_ids` and `(B, 1, T, T)` block-diagonal attention masks.
+
+3. **Run pre-flight packing & LoRA assertions.** Verify zero cross-document leak when mutating Document 1 in a packed slot, and verify `LoRALinear` has exact `0.0` step-0 logit drift before training.
+
+4. **Train Full FT and LoRA ($r = 2, 4, 8$) on packed batches.** Run 90 cosine-annealed AdamW steps for each configuration and log trainable %, masked response loss, sentiment accuracy, and post-SFT base perplexity.
+
+5. **Audit adapter merging.** Fold the trained rank-8 LoRA matrices into standard `nn.Linear` layers, verify `torch.allclose(..., atol=1e-5)`, and assert exact base parameter count restoration.
+
+6. **Render the 2-panel diagnostic studio chart.** Plot the response-loss/parameter-efficiency bars beside the forgetting-vs-accuracy Pareto frontier and call `plt.show()`.
+
+</Steps>
+
+A starter skeleton to organize your studio script:
+
+```python norun title="lora_sft_studio.py (starter)"
+import copy
+import math
+import re
+from collections import Counter
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+pd.set_option("display.width", 100)
+pd.set_option("display.precision", 4)
+
+
+def build_packed_causal_mask(doc_ids: torch.Tensor) -> torch.Tensor:
+    # TODO: support 1D (T,) or 2D (B, T) doc_ids; return bool causal & same_doc
+    raise NotImplementedError
+
+
+def pack_sft_pairs(
+    examples: list[tuple[list[int], list[int]]], slot_len: int = 60
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # TODO: pack 2 examples per slot -> (x_in, y_masked, pos_ids, doc_ids)
+    raise NotImplementedError
+
+
+class LoRALinear(nn.Module):
+    # TODO: freeze base, Kaiming A, zero B, scaling = alpha / r, merge()
+    pass
+
+
+def merge_lora_weights(model: nn.Module) -> nn.Module:
+    # TODO: replace every LoRALinear with child.merge() on a deep copy
+    raise NotImplementedError
+```
+
+## Rubric
+
+| Criterion | Needs work (1) | Solid (2) | Strong (3) |
+|---|---|---|---|
+| **Chat template & `-100` masking** | Prompt tokens leak into loss or `<\|eos\|>` omitted | Correct shift-by-1 `-100` mask on single examples | Exact `-100` masking preserved cleanly across packed pairs with `<\|eos\|>` supervised |
+| **Block-diagonal packing** | Naive causal mask or missing `pos_ids` reset | Correct block-diagonal mask on 1D sequences | Batched `(B, 1, T, T)` mask + reset `pos_ids` + automated mutation test (`< 1e-5` drift) |
+| **LoRA & rank sweep** | Base weights left unfrozen or $A, B$ both zeroed | Working `LoRALinear` with frozen base across ranks | Full sweep ($r=2, 4, 8$ vs. Full FT) quantifying trainable %, loss, accuracy, and forgetting |
+| **Merge verification & visuals** | Unverified merge or missing chart | Merge matches within `1e-4` with basic plot | `torch.allclose(..., atol=1e-5)` + param audit + annotated 2-panel diagnostic figure |
+
+## Stretch goals
+
+- **Add `DoRALinear` to the rank sweep:** Compare `DoRALinear` against standard `LoRALinear` at $r = 2$ and $r = 4$ on both sentiment accuracy and base perplexity.
+- **Replay regularization against forgetting:** Mix 15% raw pre-training review sequences into each SFT batch and measure how much `base_ppl` drops for both Full FT and LoRA $r = 8$.
+- **Multi-adapter hot-swapping benchmark:** Train a second adapter for 6-way product category routing (`data/products.csv`) and verify switching adapters on one shared `MiniGPT` instance.
+
+## Reference solution
+
+<details>
+<summary>Reference solution</summary>
+
+```python
+import copy
+import math
+import re
+from collections import Counter
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+pd.set_option("display.width", 100)
+pd.set_option("display.precision", 4)
+
+# 1. Load datasets and build vocabulary with atomic role markers
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv", keep_default_na=False)
+SPECIAL_TOKENS = ["<|pad|>", "<|unk|>", "<|user|>", "<|assistant|>", "<|eos|>"]
+
+
+def tokenize_words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+counts: Counter[str] = Counter()
+for txt in reviews["text"]:
+    counts.update(tokenize_words(txt))
+for title in reviews["title"]:
+    counts.update(tokenize_words(title))
+for name in products["product"]:
+    counts.update(tokenize_words(name))
+for cat in products["category"]:
+    counts.update(tokenize_words(cat))
+for word in [
+    "classify",
+    "sentiment",
+    "review",
+    "positive",
+    "negative",
+    "neutral",
+    "product",
+    "category",
+    "summarize",
+    "electronics",
+    "home",
+    "clothing",
+    "sports",
+    "books",
+    "beauty",
+]:
+    counts[word] += 1000
+
+vocab = SPECIAL_TOKENS + [w for w, _ in counts.most_common(220)]
+stoi = {tok: i for i, tok in enumerate(vocab)}
+PAD_ID, UNK_ID = stoi["<|pad|>"], stoi["<|unk|>"]
+USER_ID, ASST_ID, EOS_ID = stoi["<|user|>"], stoi["<|assistant|>"], stoi["<|eos|>"]
+V = len(vocab)
+
+
+def encode_words(text: str) -> list[int]:
+    return [stoi.get(w, UNK_ID) for w in tokenize_words(text)]
+
+
+# 2. Compact MiniGPT supporting batched 4D block-diagonal masks and pos_ids
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * rms * self.weight
+
+
+class CausalSelfAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.k_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        self.o_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        bsz, seq_len, d_model = x.shape
+        q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim)
+        k = self.k_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim)
+        v = self.v_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if attn_mask is None:
+            causal = torch.tril(
+                torch.ones(seq_len, seq_len, dtype=torch.bool, device=x.device)
+            )
+            scores = scores.masked_fill(~causal, float("-inf"))
+        else:
+            scores = scores.masked_fill(~attn_mask, float("-inf"))
+        weights = F.softmax(scores, dim=-1)
+        out = (weights @ v).transpose(1, 2).contiguous().view(bsz, seq_len, d_model)
+        return self.o_proj(out)
+
+
+class MLP(nn.Module):
+    def __init__(self, d_model: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.up_proj = nn.Linear(d_model, hidden_dim, bias=False)
+        self.down_proj = nn.Linear(hidden_dim, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.up_proj(x)))
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(d_model)
+        self.attn = CausalSelfAttention(d_model, n_heads)
+        self.norm2 = RMSNorm(d_model)
+        self.mlp = MLP(d_model, hidden_dim)
+
+    def forward(
+        self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), attn_mask=attn_mask)
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class MiniGPT(nn.Module):
+    def __init__(
+        self,
+        vocab_size: int,
+        d_model: int = 48,
+        n_layers: int = 2,
+        n_heads: int = 4,
+        hidden_dim: int = 96,
+        max_len: int = 96,
+    ) -> None:
+        super().__init__()
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(max_len, d_model)
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(d_model, n_heads, hidden_dim) for _ in range(n_layers)]
+        )
+        self.norm_f = RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.lm_head.weight = self.tok_emb.weight
+        for m in self.modules():
+            if isinstance(m, (nn.Linear, nn.Embedding)):
+                nn.init.normal_(m.weight, mean=0.0, std=0.02)
+
+    def forward(
+        self,
+        idx: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        pos_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        _, seq_len = idx.shape
+        if pos_ids is None:
+            pos_ids = torch.arange(seq_len, device=idx.device).unsqueeze(0)
+        x = self.tok_emb(idx) + self.pos_emb(pos_ids)
+        for blk in self.blocks:
+            x = blk(x, attn_mask=attn_mask)
+        return self.lm_head(self.norm_f(x))
+
+
+# 3. Pre-train base MiniGPT on raw reviews
+pt_docs: list[str] = []
+for i, (_, row) in enumerate(reviews.iloc[:1500].iterrows()):
+    if i % 5 == 0:
+        pt_docs.append(
+            f"{row['product']} {row['category']} {row['sentiment']} "
+            f"review {row['text']}"
+        )
+    else:
+        pt_docs.append(
+            f"{row['product']} {row['category']} {row['title']} {row['text']}"
+        )
+
+pt_tokens: list[int] = []
+for doc in pt_docs:
+    pt_tokens.extend(encode_words(doc) + [EOS_ID])
+pt_stream = torch.tensor(pt_tokens, dtype=torch.long)
+pt_split = int(0.85 * len(pt_stream))
+pt_train, pt_val = pt_stream[:pt_split], pt_stream[pt_split:]
+
+
+def eval_lm_ppl(model: nn.Module, stream: torch.Tensor, seq_len: int = 32) -> float:
+    model.eval()
+    n_chunks = min(35, (len(stream) - 1) // seq_len)
+    losses = []
+    with torch.no_grad():
+        for i in range(n_chunks):
+            chunk = stream[i * seq_len : i * seq_len + seq_len + 1]
+            logits = model(chunk[:-1].unsqueeze(0))
+            losses.append(
+                F.cross_entropy(logits.reshape(-1, V), chunk[1:].reshape(-1)).item()
+            )
+    model.train()
+    return math.exp(float(np.mean(losses)))
+
+
+torch.manual_seed(42)
+base_model = MiniGPT(V)
+pt_opt = torch.optim.AdamW(base_model.parameters(), lr=8e-3, weight_decay=0.01)
+for _ in range(140):
+    starts = torch.randint(0, len(pt_train) - 33, (24,))
+    batch = torch.stack([pt_train[s : s + 33] for s in starts])
+    logits = base_model(batch[:, :-1])
+    loss = F.cross_entropy(logits.reshape(-1, V), batch[:, 1:].reshape(-1))
+    pt_opt.zero_grad()
+    loss.backward()
+    nn.utils.clip_grad_norm_(base_model.parameters(), 1.0)
+    pt_opt.step()
+
+with torch.no_grad():
+    mean_emb = base_model.tok_emb.weight[5:].mean(dim=0)
+    base_model.tok_emb.weight[USER_ID].copy_(
+        mean_emb + 0.05 * torch.randn_like(mean_emb)
+    )
+    base_model.tok_emb.weight[ASST_ID].copy_(
+        mean_emb + 0.05 * torch.randn_like(mean_emb)
+    )
+
+base_ppl = eval_lm_ppl(base_model, pt_val)
+n_base_params = sum(p.numel() for p in base_model.parameters())
+assert base_ppl < 10.0, f"Expected base_ppl < 10, got {base_ppl:.2f}"
+print(f"Pre-trained MiniGPT | params={n_base_params:,} | base_val_ppl={base_ppl:.2f}")
+
+# 4. Build balanced SFT examples and pack pairs with block-diagonal causal masks
+sft_pool = reviews.iloc[1500:].copy()
+pos_df = sft_pool[sft_pool["sentiment"] == "positive"].iloc[:260]
+neg_df = sft_pool[sft_pool["sentiment"] == "negative"].iloc[:260]
+sft_df = (
+    pd.concat([pos_df, neg_df])
+    .sample(frac=1.0, random_state=42)
+    .reset_index(drop=True)
+)
+
+
+def format_sft(text: str, label: str, max_len: int = 28) -> tuple[list[int], list[int]]:
+    prompt = (
+        [USER_ID]
+        + encode_words("classify sentiment review")
+        + encode_words(text)[: max_len - 7]
+        + [ASST_ID]
+    )
+    resp = [stoi[label], EOS_ID]
+    full = prompt + resp
+    y_m = [-100] * (len(prompt) - 1) + resp
+    return full, y_m
+
+
+sft_all = [format_sft(r["text"], r["sentiment"]) for _, r in sft_df.iterrows()]
+sft_train, sft_val = sft_all[:380], sft_all[380:520]
+
+
+def build_packed_causal_mask(doc_ids: torch.Tensor) -> torch.Tensor:
+    """Build bool (B, 1, T, T) block-diagonal causal mask from (B, T) doc_ids."""
+    bsz, seq_len = doc_ids.shape
+    causal = torch.tril(
+        torch.ones(seq_len, seq_len, dtype=torch.bool, device=doc_ids.device)
+    )
+    same_doc = doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)
+    return (causal.unsqueeze(0) & same_doc).unsqueeze(1)
+
+
+def pack_sft_pairs(
+    examples: list[tuple[list[int], list[int]]], slot_len: int = 60
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    xs, ys, poss, docs = [], [], [], []
+    for i in range(0, len(examples) - 1, 2):
+        (f1, y1), (f2, y2) = examples[i], examples[i + 1]
+        x1, x2 = f1[:-1], f2[:-1]
+        x_row = x1 + x2
+        y_row = y1 + y2
+        p_row = list(range(len(x1))) + list(range(len(x2)))
+        d_row = [0] * len(x1) + [1] * len(x2)
+        pad_n = slot_len - len(x_row)
+        xs.append(x_row + [PAD_ID] * pad_n)
+        ys.append(y_row + [-100] * pad_n)
+        poss.append(p_row + [0] * pad_n)
+        docs.append(d_row + [-1] * pad_n)
+    return (
+        torch.tensor(xs, dtype=torch.long),
+        torch.tensor(ys, dtype=torch.long),
+        torch.tensor(poss, dtype=torch.long),
+        torch.tensor(docs, dtype=torch.long),
+    )
+
+
+tr_x, tr_y, tr_pos, tr_doc = pack_sft_pairs(sft_train, slot_len=60)
+
+# Pre-flight packing isolation audit
+probe_mask = build_packed_causal_mask(tr_doc[:2])
+mut_x = tr_x[:2].clone()
+mut_x[:, 1:4] = stoi["terrible"]
+base_model.eval()
+with torch.no_grad():
+    orig_out = base_model(tr_x[:2], attn_mask=probe_mask, pos_ids=tr_pos[:2])
+    mut_out = base_model(mut_x, attn_mask=probe_mask, pos_ids=tr_pos[:2])
+doc2_sel = tr_doc[:2] == 1
+pack_leak = (orig_out[doc2_sel] - mut_out[doc2_sel]).abs().max().item()
+assert pack_leak < 1e-5, f"Cross-document leak detected: {pack_leak}"
+print(f"Packed SFT rows={len(tr_x)} (2 docs/row) | Doc-2 leak={pack_leak:.2e}")
+
+# Unpacked validation batch for crisp per-example accuracy
+val_xs, val_ys = [], []
+for full, ym in sft_val:
+    pad_n = 30 - len(full[:-1])
+    val_xs.append(full[:-1] + [PAD_ID] * pad_n)
+    val_ys.append(ym + [-100] * pad_n)
+val_x = torch.tensor(val_xs, dtype=torch.long)
+val_y = torch.tensor(val_ys, dtype=torch.long)
+
+
+def eval_sft(model: nn.Module) -> tuple[float, float]:
+    model.eval()
+    with torch.no_grad():
+        logits = model(val_x)
+        resp_loss = F.cross_entropy(
+            logits.reshape(-1, V), val_y.reshape(-1), ignore_index=-100
+        ).item()
+        pos_id, neg_id = stoi["positive"], stoi["negative"]
+        correct = 0
+        for i in range(len(sft_val)):
+            ans_pos = (val_y[i] != -100).nonzero(as_tuple=True)[0][0].item()
+            true_tok = val_y[i, ans_pos].item()
+            sub = logits[i, ans_pos, [pos_id, neg_id]]
+            pred_tok = pos_id if sub[0] >= sub[1] else neg_id
+            correct += int(pred_tok == true_tok)
+    model.train()
+    return resp_loss, correct / len(sft_val)
+
+
+base_rl, base_acc = eval_sft(base_model)
+
+
+# 5. LoRA module, injector, and merger
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        self.base = base
+        self.r = r
+        self.alpha = alpha
+        self.scaling = alpha / r
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.lora_A = nn.Parameter(torch.empty(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + self.scaling * ((x @ self.lora_A.T) @ self.lora_B.T)
+
+    def merge(self) -> nn.Linear:
+        merged = nn.Linear(
+            self.base.in_features,
+            self.base.out_features,
+            bias=self.base.bias is not None,
+        )
+        with torch.no_grad():
+            delta = self.scaling * (self.lora_B @ self.lora_A)
+            merged.weight.copy_(self.base.weight + delta)
+            if self.base.bias is not None and merged.bias is not None:
+                merged.bias.copy_(self.base.bias)
+        return merged
+
+
+ALL_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj")
+
+
+def apply_lora(model: nn.Module, r: int, alpha: float) -> nn.Module:
+    for p in model.parameters():
+        p.requires_grad = False
+    for parent in model.modules():
+        for name, child in list(parent.named_children()):
+            if isinstance(child, nn.Linear) and name in ALL_TARGETS:
+                setattr(parent, name, LoRALinear(child, r=r, alpha=alpha))
+    return model
+
+
+def merge_lora_weights(model: nn.Module) -> nn.Module:
+    out = copy.deepcopy(model)
+    for parent in out.modules():
+        for name, child in list(parent.named_children()):
+            if isinstance(child, LoRALinear):
+                setattr(parent, name, child.merge())
+    return out
+
+
+# Pre-flight step-0 identity assertion
+step0_probe = apply_lora(copy.deepcopy(base_model), r=4, alpha=8.0).eval()
+with torch.no_grad():
+    step0_err = (base_model(val_x[:4]) - step0_probe(val_x[:4])).abs().max().item()
+assert step0_err == 0.0, f"Step-0 LoRA must be exact identity, got {step0_err}"
+print(f"Pre-flight LoRA step-0 diff={step0_err:.2e}")
+
+# 6. Packed SFT benchmark: LoRA r=2, 4, 8 vs Full FT
+results = []
+lora_r8 = None
+
+for mode in [2, 4, 8, "full"]:
+    torch.manual_seed(42)
+    m = copy.deepcopy(base_model)
+    if mode != "full":
+        apply_lora(m, r=mode, alpha=float(2 * mode))
+        lr = 4.0e-3
+    else:
+        lr = 2.5e-3
+    total_p = sum(p.numel() for p in m.parameters())
+    train_p = sum(p.numel() for p in m.parameters() if p.requires_grad)
+    params = [p for p in m.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=90, eta_min=lr * 0.1)
+
+    for _ in range(90):
+        idx = torch.randint(0, len(tr_x), (16,))  # 16 packed rows = 32 docs/step
+        mask_b = build_packed_causal_mask(tr_doc[idx])
+        logits = m(tr_x[idx], attn_mask=mask_b, pos_ids=tr_pos[idx])
+        loss = F.cross_entropy(
+            logits.reshape(-1, V), tr_y[idx].reshape(-1), ignore_index=-100
+        )
+        opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step()
+        sched.step()
+
+    rl, acc = eval_sft(m)
+    ppl = eval_lm_ppl(m, pt_val)
+    if mode == 8:
+        lora_r8 = m
+    label = "Full FT" if mode == "full" else f"LoRA r={mode}"
+    results.append(
+        {
+            "mode": label,
+            "train_pct": 100 * train_p / total_p,
+            "train_params": train_p,
+            "resp_loss": rl,
+            "acc": acc,
+            "base_ppl": ppl,
+        }
+    )
+
+res_df = pd.DataFrame(results)
+print(res_df.to_string(index=False))
+
+# 7. Merge audit on trained LoRA r=8
+lora_r8.eval()
+merged_r8 = merge_lora_weights(lora_r8).eval()
+with torch.no_grad():
+    unmerged_logits = lora_r8(val_x[:20])
+    merged_logits = merged_r8(val_x[:20])
+merge_diff = (unmerged_logits - merged_logits).abs().max().item()
+assert torch.allclose(unmerged_logits, merged_logits, atol=1e-5)
+assert sum(p.numel() for p in merged_r8.parameters()) == n_base_params
+assert not any(isinstance(mod, LoRALinear) for mod in merged_r8.modules())
+print(
+    f"Merge audit PASS | max_diff={merge_diff:.2e} | "
+    f"merged_params={sum(p.numel() for p in merged_r8.parameters()):,}"
+)
+
+# 8. Plot 2-panel studio diagnostic dashboard
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.3))
+x_pos = np.arange(len(res_df))
+colors = ["#60a5fa", "#3b82f6", "#1d4ed8", "#ef4444"]
+
+bars = axes[0].bar(x_pos, res_df["resp_loss"], color=colors, width=0.55)
+axes[0].set_xticks(x_pos)
+axes[0].set_xticklabels(res_df["mode"])
+axes[0].set_ylabel("Validation response loss (nats)")
+axes[0].set_title("Packed SFT loss (% trainable params & acc)")
+axes[0].set_ylim(0, res_df["resp_loss"].max() * 1.25)
+axes[0].grid(axis="y", alpha=0.3)
+for b, row in zip(bars, res_df.itertuples()):
+    axes[0].text(
+        b.get_x() + b.get_width() / 2,
+        b.get_height() + 0.015,
+        f"{row.train_pct:.1f}%\n({100 * row.acc:.0f}%)",
+        ha="center",
+        va="bottom",
+        fontsize=8,
+    )
+
+axes[1].scatter(
+    [base_ppl],
+    [100 * base_acc],
+    color="#64748b",
+    marker="s",
+    s=80,
+    label="Base (0-shot)",
+)
+axes[1].plot(
+    res_df["base_ppl"][:-1],
+    100 * res_df["acc"][:-1],
+    marker="o",
+    color="#2563eb",
+    label="LoRA (r=2, 4, 8)",
+)
+axes[1].scatter(
+    [res_df["base_ppl"].iloc[-1]],
+    [100 * res_df["acc"].iloc[-1]],
+    color="#ef4444",
+    s=95,
+    zorder=5,
+    label="Full FT (100%)",
+)
+axes[1].annotate(
+    "Base",
+    (base_ppl, 100 * base_acc),
+    xytext=(6, 4),
+    textcoords="offset points",
+    fontsize=8,
+)
+for row in res_df.itertuples():
+    axes[1].annotate(
+        row.mode,
+        (row.base_ppl, 100 * row.acc),
+        xytext=(6, 4),
+        textcoords="offset points",
+        fontsize=8,
+    )
+axes[1].set_xlabel("Post-SFT base review perplexity (lower = less forgetting)")
+axes[1].set_ylabel("Validation sentiment accuracy (%)")
+axes[1].set_xlim(-5, 205)
+axes[1].set_ylim(42, 91)
+axes[1].set_title("Forgetting vs. instruction accuracy frontier")
+axes[1].legend(loc="lower right")
+axes[1].grid(alpha=0.3)
+
+fig.suptitle("LoRA SFT & Adapter-Merge Studio: packed prompt-masked SFT benchmark")
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Pre-trained MiniGPT | params=52,512 | base_val_ppl=6.28
+Packed SFT rows=190 (2 docs/row) | Doc-2 leak=0.00e+00
+Pre-flight LoRA step-0 diff=0.00e+00
+    mode  train_pct  train_params  resp_loss    acc  base_ppl
+LoRA r=2     4.8696          2688     0.3835 0.7357   36.3395
+LoRA r=4     9.2869          5376     0.3502 0.7571   72.9182
+LoRA r=8    16.9954         10752     0.3328 0.7500  165.9638
+ Full FT   100.0000         52512     0.1869 0.8643  119.6865
+Merge audit PASS | max_diff=4.05e-06 | merged_params=52,512
+```
+
+<Figure src="generated/llms/58-sft-and-lora/project/fig-01.png" alt="Two-panel diagnostic studio figure comparing LoRA ranks 2, 4, and 8 against Full FT on packed prompt-masked SFT response loss, trainable parameter share, base review perplexity forgetting, and validation sentiment accuracy." caption="LoRA SFT & Adapter-Merge Studio diagnostic dashboard on data/reviews.csv." />
+
+</details>

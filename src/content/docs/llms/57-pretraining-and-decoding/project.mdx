@@ -1,0 +1,649 @@
+---
+title: "57. Pre-training, KV-cache and decoding — Mini-project"
+description: Train a compact RMSNorm, SwiGLU, RoPE, and GQA MiniGPT from scratch on data/reviews.csv with selective AdamW, cosine warmup, gradient accumulation, and clipping, verify KV-cache equivalence, and benchmark modern decoding strategies.
+sidebar:
+  order: 3
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Figure from '~/components/Figure.astro';
+
+## Brief
+
+Your NLP platform team is preparing to pre-train an internal domain language model on customer product feedback before moving to supervised fine-tuning in [module 58](/llms/58-sft-and-lora/). Before spending GPU budget on a multi-billion-parameter run, the team needs a clean, CPU-verifiable reference harness (`review_minigpt.py`) that proves every component of the training and inference stack works end to end without silent bugs:
+
+1. **Architecture & initialization:** A compact weight-tied Pre-LN `MiniGPT` combining `RMSNorm`, `SwiGLU`, `RoPE` (with explicit `start_pos` offset), and `GQA` (`n_q=4, n_kv=2`) initialized with $\mathcal{N}(0, 0.02)$ weights so step 0 starts right near theoretical $\ln V$.
+2. **Pre-training harness:** Selective AdamW parameter groups (`ndim >= 2` decayed, `ndim < 2` untouched, tied weights deduplicated), linear warmup + cosine learning-rate decay, $K$-step gradient accumulation (`loss / K`), and global $L_2$ gradient clipping (`max_norm=1.0`).
+3. **KV-cache verification:** Two-phase inference (parallel prefill + sequential cached decode) verified against an uncached full-sequence forward pass with `torch.allclose(..., atol=1e-4)`, alongside exact KV-cache byte accounting.
+4. **Decoding benchmark:** Side-by-side comparison of Greedy, Temperature ($T = 0.5, 1.0, 1.5$), Top-k, Top-p (with the shift-right rule), and Min-p on next-token entropy, continuation perplexity, and distinct-2 diversity, summarized in a 2-panel Matplotlib dashboard.
+
+## Dataset
+
+This project uses `data/reviews.csv` documented in the [data dictionary](/start-here/data-dictionary/):
+
+| File | Rows | Columns used | Preparation |
+|---|---:|---|---|
+| `data/reviews.csv` | 3,000 | `text` | Read with `keep_default_na=False`; lowercase and collapse whitespace; use first 1,000 reviews split 85% train / 15% validation by contiguous token stream |
+
+## Requirements
+
+Your script must:
+
+1. Build a deterministic character-level vocabulary on the first 1,000 normalized reviews from `data/reviews.csv` and split the token stream 85% train / 15% validation without shuffling characters across the split boundary.
+2. Implement `MiniGPT` (`d_model=48`, `n_layers=2`, `n_q=4`, `n_kv=2`, `hidden_dim=96`, weight-tied `tok_emb` and `lm_head`, $\mathcal{N}(0, 0.02)$ linear/embedding init) supporting both full-sequence forward passes and incremental KV-cached forward passes with `start_pos`.
+3. Implement `build_selective_adamw(model, lr, weight_decay)` and assert that:
+   - every parameter in group 0 has `ndim >= 2` and `weight_decay > 0`,
+   - every parameter in group 1 has `ndim < 2` and `weight_decay == 0.0`,
+   - the sum of parameter counts across both groups equals `sum(p.numel() for p in model.parameters())` (no tied-weight duplication).
+4. Prove gradient accumulation equivalence on a cloned model before training: 4 micro-batches of size 4 scaled by `loss / 4` must match a single batch of size 16 within `max_grad_diff < 1e-5`.
+5. Pre-train `MiniGPT` for `160` optimizer steps (`warmup_steps=16`, `max_lr=1.2e-2`, `min_lr=1.2e-3`, `accum_steps=2`, `micro_bs=12`, `seq_len=48`, `max_norm=1.0`), tracking train/validation cross-entropy loss, perplexity, and bits-per-byte (BPB). Assert validation perplexity drops from above `35.0` at step 0 to below `10.0` by step 160.
+6. Run the KV-cache audit on a 28-token validation slice (prefill 14, decode 14 one by one) and assert:
+   - `torch.allclose(full_logits, cached_logits, atol=1e-4)` is `True`,
+   - actual KV-cache byte usage equals $2 \cdot B \cdot L \cdot n_{kv} \cdot d_h \cdot T \cdot 4$.
+7. Implement Greedy, Temperature ($T=0.5, 1.0, 1.5$), Top-k ($k=5$), Top-p ($p=0.80$, shift-right rule), and Min-p ($p_{\min}=0.12$) using KV-cached decoding on prompt `"the quality "` (`max_new=40`, fixed seed), reporting continuation perplexity ($\exp(-\text{mean log } p)$), distinct-2 ratio, and next-token probability distributions.
+8. Generate one clean 2-panel Matplotlib figure:
+   - **Panel 1:** Training and validation perplexity curves across pre-training steps (with validation BPB annotated at start and end).
+   - **Panel 2:** Next-token probability distributions across the top-8 candidate characters for Greedy, Temp $0.5$, Temp $1.5$, Top-k, Top-p, and Min-p (grouped comparison or heatmap/bars).
+
+## Step plan
+
+<Steps>
+
+1. **Load and tokenize the review stream.** Read `data/reviews.csv` with `keep_default_na=False`, normalize whitespace and case on the first 1,000 rows, build `stoi`/`itos`, and split 85/15 into `train_ids` and `val_ids`.
+
+2. **Build `MiniGPT` with RoPE offset and KV-cache.** Implement `RMSNorm`, `SwiGLU`, `precompute_rope`/`apply_rope`, and `CausalGQAAttention` that appends `(k, v)` to `kv_cache` and applies causal masking only when `seq_len > 1`.
+
+3. **Run pre-flight training assertions.** Audit selective AdamW groups and run the $K = 4$ micro-batch vs. single-batch gradient equivalence test on a cloned model before starting pre-training.
+
+4. **Pre-train with cosine warmup, accumulation, and clipping.** Train for 160 steps while logging train/val loss, perplexity, and BPB at regular checkpoints.
+
+5. **Prove exact KV-cache equivalence.** Compare uncached 28-token logits against 14-token prefill + 14 single-token cached decode steps, and verify exact KV-cache RAM bytes.
+
+6. **Benchmark decoding strategies.** Implement composable warpers (`apply_temperature`, `apply_top_k`, `apply_top_p`, `apply_min_p`), run all 7 decoding configurations on `"the quality "`, and measure continuation perplexity, distinct-2, and next-token entropy.
+
+7. **Plot the 2-panel dashboard.** Render the train/val perplexity curve beside the sampler next-token probability comparison and call `plt.show()`.
+
+</Steps>
+
+A starter skeleton to structure your implementation:
+
+```python norun title="review_minigpt.py (starter)"
+import math
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+
+def load_review_tokens(path: str = "data/reviews.csv", n_reviews: int = 1000):
+    # TODO: read CSV with keep_default_na=False, normalize, split 85/15
+    raise NotImplementedError
+
+
+class MiniGPT(nn.Module):
+    # TODO: RMSNorm, SwiGLU, RoPE(start_pos), GQA(kv_cache), tied lm_head
+    pass
+
+
+def build_selective_adamw(model: nn.Module, lr: float, weight_decay: float = 0.05):
+    # TODO: separate ndim >= 2 (decay) from ndim < 2 (no decay) via named_parameters()
+    raise NotImplementedError
+
+
+def cosine_warmup_lr(
+    step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr: float
+) -> float:
+    # TODO: linear ramp up to warmup_steps, then half-cosine to min_lr
+    raise NotImplementedError
+
+
+def apply_top_p(logits: torch.Tensor, p: float) -> torch.Tensor:
+    # TODO: sort descending, cumsum > p, shift-right rule, scatter mask
+    raise NotImplementedError
+
+
+def apply_min_p(logits: torch.Tensor, min_p: float) -> torch.Tensor:
+    # TODO: keep tokens with prob >= min_p * max(probs)
+    raise NotImplementedError
+```
+
+## Rubric
+
+| Criterion | Needs work (1) | Solid (2) | Strong (3) |
+|---|---|---|---|
+| **Pre-training harness** | Missing selective decay, clipping, or cosine schedule | All four safeguards implemented and loss decreases | Exact gradient-accumulation proof (`< 1e-5`), deduplicated tied weights, val PPL `< 10.0` |
+| **KV-cache & RoPE** | Cache omits `start_pos` or fails shape/masking | Runs prefill + decode without error | `torch.allclose(..., atol=1e-4)` passes and KV-cache byte formula verified exactly |
+| **Decoding & sampling** | Only greedy + temperature implemented | Adds top-k and top-p, minor edge-case bugs | Shift-right top-p, adaptive min-p, and full diversity/perplexity comparison table |
+| **Visuals & reproducibility** | No seed or cramped/unlabeled plots | Single seed and readable plots | Fully deterministic (`set_num_threads(1)`, seed 42), clear 2-panel dashboard with annotations |
+
+## Stretch goals
+
+- **Byte-level BPE tokenizer:** Plug in your BPE tokenizer from [module 53](/llms/53-tokenization/) (`V = 256 + 128` merges) and compare character-level vs. BPE validation **bits-per-byte (BPB)** on the exact same 15% review split.
+- **Add sign-aware repetition penalty & beam search:** Extend the benchmark table with `Top-p + RepPen (theta=1.18)` and length-normalized `Beam (B=4)` across five prompts from different product categories.
+- **KV-cache wall-clock speedup curve:** Time uncached vs. KV-cached generation at lengths $T \in \{16, 32, 64, 128\}$ on your machine and overlay the empirical latency ratio on the theoretical $O(T^3)/O(T^2)$ curve.
+
+## Reference solution
+
+<Aside type="tip">
+Try building the harness yourself first—especially the gradient-accumulation equivalence proof, the RoPE `start_pos` slice, and the top-$p$ shift-right mask. Open the reference solution once your own assertions pass or if you want to compare implementation details.
+</Aside>
+
+<details>
+<summary>Reference solution</summary>
+
+```python
+import copy
+import math
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+# 1. Load and tokenize the first 1,000 reviews (85/15 contiguous split)
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+texts = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"][:1000]]
+corpus = "\n".join(texts) + "\n"
+chars = sorted(set(corpus))
+stoi = {ch: i for i, ch in enumerate(chars)}
+itos = {i: ch for i, ch in enumerate(chars)}
+vocab_size = len(chars)
+all_ids = torch.tensor([stoi[ch] for ch in corpus], dtype=torch.long)
+
+split = int(0.85 * len(all_ids))
+train_ids, val_ids = all_ids[:split], all_ids[split:]
+val_bytes = len("".join(itos[i] for i in val_ids.tolist()).encode("utf-8"))
+bytes_per_tok = val_bytes / len(val_ids)
+
+
+# 2. Compact Pre-LN RMSNorm + SwiGLU + RoPE + GQA MiniGPT with KV-cache
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+
+
+def precompute_rope(
+    head_dim: int, max_len: int, theta: float = 10000.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
+    angles = torch.outer(torch.arange(max_len).float(), freqs)
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_rope(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    x0, x1 = x[..., 0::2], x[..., 1::2]
+    c = cos.unsqueeze(0).unsqueeze(0)
+    s = sin.unsqueeze(0).unsqueeze(0)
+    return torch.stack([x0 * c - x1 * s, x0 * s + x1 * c], dim=-1).flatten(-2)
+
+
+class CausalGQAAttention(nn.Module):
+    def __init__(self, d_model: int, n_q: int, n_kv: int) -> None:
+        super().__init__()
+        self.n_q, self.n_kv = n_q, n_kv
+        self.head_dim = d_model // n_q
+        self.wq = nn.Linear(d_model, n_q * self.head_dim, bias=False)
+        self.wk = nn.Linear(d_model, n_kv * self.head_dim, bias=False)
+        self.wv = nn.Linear(d_model, n_kv * self.head_dim, bias=False)
+        self.wo = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        bsz, seq_len, _ = x.shape
+        q = self.wq(x).view(bsz, seq_len, self.n_q, self.head_dim).transpose(1, 2)
+        k = self.wk(x).view(bsz, seq_len, self.n_kv, self.head_dim).transpose(1, 2)
+        v = self.wv(x).view(bsz, seq_len, self.n_kv, self.head_dim).transpose(1, 2)
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+        if kv_cache is not None:
+            k = torch.cat([kv_cache[0], k], dim=2)
+            v = torch.cat([kv_cache[1], v], dim=2)
+        new_cache = (k, v)
+        rep = self.n_q // self.n_kv
+        k_exp = k.repeat_interleave(rep, dim=1)
+        v_exp = v.repeat_interleave(rep, dim=1)
+        scores = (q @ k_exp.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        total_len = k.shape[2]
+        if seq_len > 1:
+            q_pos = torch.arange(total_len - seq_len, total_len).unsqueeze(1)
+            k_pos = torch.arange(total_len).unsqueeze(0)
+            scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+        attn = F.softmax(scores, dim=-1)
+        out = (attn @ v_exp).transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        return self.wo(out), new_cache
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, d_model: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(d_model, hidden_dim, bias=False)
+        self.w_up = nn.Linear(d_model, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class Block(nn.Module):
+    def __init__(self, d_model: int, n_q: int, n_kv: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(d_model)
+        self.attn = CausalGQAAttention(d_model, n_q, n_kv)
+        self.norm2 = RMSNorm(d_model)
+        self.ffn = SwiGLU(d_model, hidden_dim)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        a, c = self.attn(self.norm1(x), cos, sin, kv_cache)
+        x = x + a
+        x = x + self.ffn(self.norm2(x))
+        return x, c
+
+
+class MiniGPT(nn.Module):
+    def __init__(
+        self,
+        vocab_size: int,
+        d_model: int = 48,
+        n_layers: int = 2,
+        n_q: int = 4,
+        n_kv: int = 2,
+        max_len: int = 128,
+    ) -> None:
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.n_layers = n_layers
+        self.n_kv = n_kv
+        self.head_dim = d_model // n_q
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.blocks = nn.ModuleList(
+            [Block(d_model, n_q, n_kv, d_model * 2) for _ in range(n_layers)]
+        )
+        self.norm_f = RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.apply(self._init_weights)
+        self.lm_head.weight = self.tok_emb.weight
+        cos, sin = precompute_rope(self.head_dim, max_len)
+        self.register_buffer("rope_cos", cos)
+        self.register_buffer("rope_sin", sin)
+
+    @staticmethod
+    def _init_weights(m: nn.Module) -> None:
+        if isinstance(m, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(m.weight, mean=0.0, std=0.02)
+
+    def forward(
+        self,
+        idx: torch.Tensor,
+        kv_caches: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        start_pos: int = 0,
+    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+        _, seq_len = idx.shape
+        x = self.tok_emb(idx)
+        cos = self.rope_cos[start_pos : start_pos + seq_len]
+        sin = self.rope_sin[start_pos : start_pos + seq_len]
+        new_caches = []
+        for i, blk in enumerate(self.blocks):
+            c_in = None if kv_caches is None else kv_caches[i]
+            x, c_out = blk(x, cos, sin, c_in)
+            new_caches.append(c_out)
+        return self.lm_head(self.norm_f(x)), new_caches
+
+
+def build_selective_adamw(
+    model: nn.Module, lr: float, weight_decay: float = 0.05
+) -> torch.optim.AdamW:
+    decay, no_decay = [], []
+    for _, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        (decay if p.ndim >= 2 else no_decay).append(p)
+    return torch.optim.AdamW(
+        [
+            {"params": decay, "weight_decay": weight_decay},
+            {"params": no_decay, "weight_decay": 0.0},
+        ],
+        lr=lr,
+        betas=(0.9, 0.95),
+    )
+
+
+def cosine_warmup_lr(
+    step: int, warmup_steps: int, total_steps: int, max_lr: float, min_lr: float
+) -> float:
+    if step <= warmup_steps:
+        return max_lr * (step / max(1, warmup_steps))
+    prog = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    prog = min(1.0, max(0.0, prog))
+    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * prog))
+
+
+def get_batch(
+    ids: torch.Tensor, batch_size: int, seq_len: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    starts = torch.randint(0, len(ids) - seq_len - 1, (batch_size,))
+    chunk = torch.stack([ids[s : s + seq_len + 1] for s in starts])
+    return chunk[:, :-1], chunk[:, 1:]
+
+
+@torch.no_grad()
+def evaluate_loss(model: MiniGPT, ids: torch.Tensor, seq_len: int = 48) -> float:
+    model.eval()
+    n_eval = 8
+    stride = (len(ids) - seq_len - 1) // n_eval
+    losses = []
+    for i in range(n_eval):
+        s = i * stride
+        x = ids[s : s + seq_len].unsqueeze(0)
+        y = ids[s + 1 : s + seq_len + 1].unsqueeze(0)
+        logits, _ = model(x)
+        losses.append(
+            F.cross_entropy(logits.reshape(-1, model.vocab_size), y.reshape(-1)).item()
+        )
+    model.train()
+    return float(np.mean(losses))
+
+
+# 3. Pre-flight audits: selective AdamW + gradient accumulation equivalence
+torch.manual_seed(42)
+model = MiniGPT(vocab_size=vocab_size, d_model=48, n_layers=2, n_q=4, n_kv=2)
+optimizer = build_selective_adamw(model, lr=1.2e-2, weight_decay=0.05)
+
+g_dec, g_no = optimizer.param_groups[0], optimizer.param_groups[1]
+assert all(p.ndim >= 2 for p in g_dec["params"]) and g_dec["weight_decay"] > 0
+assert all(p.ndim < 2 for p in g_no["params"]) and g_no["weight_decay"] == 0.0
+n_dec = sum(p.numel() for p in g_dec["params"])
+n_no = sum(p.numel() for p in g_no["params"])
+n_tot = sum(p.numel() for p in model.parameters())
+assert n_dec + n_no == n_tot
+
+m_a, m_b = copy.deepcopy(model), copy.deepcopy(model)
+x_chk, y_chk = get_batch(train_ids, batch_size=16, seq_len=32)
+m_a.zero_grad()
+F.cross_entropy(m_a(x_chk)[0].reshape(-1, vocab_size), y_chk.reshape(-1)).backward()
+m_b.zero_grad()
+for k in range(4):
+    l_k = F.cross_entropy(
+        m_b(x_chk[k * 4 : (k + 1) * 4])[0].reshape(-1, vocab_size),
+        y_chk[k * 4 : (k + 1) * 4].reshape(-1),
+    )
+    (l_k / 4).backward()
+grad_diff = max(
+    (p1.grad - p2.grad).abs().max().item()
+    for p1, p2 in zip(m_a.parameters(), m_b.parameters())
+)
+assert grad_diff < 1e-5
+print(
+    f"Audit | params={n_tot} (decay={n_dec}, no_decay={n_no}), "
+    f"grad_diff={grad_diff:.2e}"
+)
+
+# 4. Pre-training loop (160 steps, cosine warmup, K=2 accumulation, clip 1.0)
+total_steps, warmup_steps = 160, 16
+accum_steps, micro_bs, seq_len = 2, 12, 48
+max_lr, min_lr = 1.2e-2, 1.2e-3
+
+eval_steps = (0, 20, 40, 60, 80, 100, 120, 140, 160)
+log_steps = [0]
+tr_ppls = [math.exp(evaluate_loss(model, train_ids, seq_len))]
+va_losses = [evaluate_loss(model, val_ids, seq_len)]
+va_ppls = [math.exp(va_losses[0])]
+
+for step in range(1, total_steps + 1):
+    lr = cosine_warmup_lr(step, warmup_steps, total_steps, max_lr, min_lr)
+    for grp in optimizer.param_groups:
+        grp["lr"] = lr
+    optimizer.zero_grad()
+    tr_loss = 0.0
+    for _ in range(accum_steps):
+        xb, yb = get_batch(train_ids, micro_bs, seq_len)
+        logits, _ = model(xb)
+        loss = F.cross_entropy(logits.reshape(-1, vocab_size), yb.reshape(-1))
+        (loss / accum_steps).backward()
+        tr_loss += loss.item() / accum_steps
+    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    optimizer.step()
+    if step in eval_steps:
+        va_l = evaluate_loss(model, val_ids, seq_len)
+        log_steps.append(step)
+        tr_ppls.append(math.exp(tr_loss))
+        va_losses.append(va_l)
+        va_ppls.append(math.exp(va_l))
+
+va_bpb_start = (va_losses[0] / math.log(2)) / bytes_per_tok
+va_bpb_end = (va_losses[-1] / math.log(2)) / bytes_per_tok
+assert va_ppls[0] > 35.0 and va_ppls[-1] < 10.0
+print(
+    f"Train | step 0 val_ppl={va_ppls[0]:.1f} (BPB={va_bpb_start:.2f}) -> "
+    f"step 160 val_ppl={va_ppls[-1]:.2f} (BPB={va_bpb_end:.2f})"
+)
+
+# 5. KV-cache exact equivalence + memory audit
+model.eval()
+seq_kv = val_ids[:28].unsqueeze(0)
+with torch.no_grad():
+    full_logits, _ = model(seq_kv, start_pos=0)
+    pre_logits, caches = model(seq_kv[:, :14], start_pos=0)
+    parts = [pre_logits]
+    for pos in range(14, 28):
+        st_logits, caches = model(
+            seq_kv[:, pos : pos + 1], kv_caches=caches, start_pos=pos
+        )
+        parts.append(st_logits)
+    cached_logits = torch.cat(parts, dim=1)
+
+kv_diff = (full_logits - cached_logits).abs().max().item()
+kv_bytes = sum(
+    k.numel() * k.element_size() + v.numel() * v.element_size() for k, v in caches
+)
+kv_formula = 2 * 1 * model.n_layers * model.n_kv * model.head_dim * 28 * 4
+assert torch.allclose(full_logits, cached_logits, atol=1e-4)
+assert kv_bytes == kv_formula
+print(
+    f"KV    | max_diff={kv_diff:.2e}, bytes={kv_bytes} "
+    f"(matches formula={kv_formula})"
+)
+
+
+# 6. Decoding benchmark across 7 strategies
+def apply_top_k(logits: torch.Tensor, k: int) -> torch.Tensor:
+    out = logits.clone()
+    kth = torch.topk(out, k).values[..., -1, None]
+    return out.masked_fill(out < kth, float("-inf"))
+
+
+def apply_top_p(logits: torch.Tensor, p: float) -> torch.Tensor:
+    s_logits, s_idx = torch.sort(logits, descending=True)
+    cum = F.softmax(s_logits, dim=-1).cumsum(dim=-1)
+    rm = cum > p
+    rm[..., 1:] = rm[..., :-1].clone()
+    rm[..., 0] = False
+    mask = torch.zeros_like(rm).scatter(-1, s_idx, rm)
+    return logits.masked_fill(mask, float("-inf"))
+
+
+def apply_min_p(logits: torch.Tensor, min_p: float) -> torch.Tensor:
+    probs = F.softmax(logits, dim=-1)
+    thresh = min_p * probs.max(dim=-1, keepdim=True).values
+    return logits.masked_fill(probs < thresh, float("-inf"))
+
+
+@torch.no_grad()
+def decode_prompt(
+    prompt: str,
+    max_new: int = 40,
+    temperature: float = 1.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+    greedy: bool = False,
+    seed: int = 42,
+) -> tuple[str, float, torch.Tensor]:
+    gen = torch.Generator().manual_seed(seed)
+    ids = [stoi[c] for c in prompt]
+    logits, caches = model(torch.tensor([ids], dtype=torch.long), start_pos=0)
+    first_probs = None
+    lp_sum = 0.0
+    for step in range(max_new):
+        z = logits[0, -1].clone()
+        base_lp = F.log_softmax(z, dim=-1)
+        if greedy:
+            probs = F.one_hot(z.argmax(), vocab_size).float()
+            nxt = int(z.argmax().item())
+        else:
+            z = z / temperature
+            if top_k > 0:
+                z = apply_top_k(z, top_k)
+            if top_p < 1.0:
+                z = apply_top_p(z, top_p)
+            if min_p > 0.0:
+                z = apply_min_p(z, min_p)
+            probs = F.softmax(z, dim=-1)
+            nxt = int(torch.multinomial(probs, 1, generator=gen).item())
+        if step == 0:
+            first_probs = probs
+        lp_sum += float(base_lp[nxt].item())
+        ids.append(nxt)
+        logits, caches = model(
+            torch.tensor([[nxt]], dtype=torch.long),
+            kv_caches=caches,
+            start_pos=len(ids) - 1,
+        )
+    text = "".join(itos[i] for i in ids)
+    cont_ppl = math.exp(-lp_sum / max_new)
+    assert first_probs is not None
+    return text, cont_ppl, first_probs
+
+
+def distinct_2(text: str) -> float:
+    bgs = [text[i : i + 2] for i in range(len(text) - 1)]
+    return len(set(bgs)) / max(1, len(bgs))
+
+
+prompt = "the quality "
+sampler_specs = [
+    ("Greedy", dict(greedy=True)),
+    ("Temp 0.5", dict(temperature=0.5)),
+    ("Temp 1.0", dict(temperature=1.0)),
+    ("Temp 1.5", dict(temperature=1.5)),
+    ("Top-k (5)", dict(temperature=1.0, top_k=5)),
+    ("Top-p (0.8)", dict(temperature=1.0, top_p=0.80)),
+    ("Min-p (0.12)", dict(temperature=1.0, min_p=0.12)),
+]
+
+results = []
+for name, kw in sampler_specs:
+    txt, cppl, p0 = decode_prompt(prompt, **kw)
+    d2 = distinct_2(txt)
+    nz = p0[p0 > 0]
+    h_bits = max(0.0, float(-(nz * torch.log2(nz)).sum().item()))
+    results.append((name, cppl, d2, h_bits, p0))
+    print(f"{name:12s} | cont_ppl={cppl:5.2f} | d2={d2:.2f} | H0={h_bits:.2f} bits")
+
+# 7. Two-panel Matplotlib dashboard
+fig, axes = plt.subplots(1, 2, figsize=(10.8, 4.0))
+axes[0].plot(log_steps, tr_ppls, "o-", color="tab:blue", lw=2, label="Train PPL")
+axes[0].plot(log_steps, va_ppls, "s-", color="tab:orange", lw=2, label="Val PPL")
+axes[0].annotate(
+    f"Start BPB={va_bpb_start:.2f}",
+    xy=(0, va_ppls[0]),
+    xytext=(24, va_ppls[0] - 4),
+    arrowprops={"arrowstyle": "->", "color": "gray"},
+    fontsize=8.5,
+)
+axes[0].annotate(
+    f"End BPB={va_bpb_end:.2f}",
+    xy=(160, va_ppls[-1]),
+    xytext=(100, va_ppls[-1] + 9),
+    arrowprops={"arrowstyle": "->", "color": "gray"},
+    fontsize=8.5,
+)
+axes[0].set_title("MiniGPT pre-training perplexity on reviews.csv")
+axes[0].set_xlabel("Optimizer step")
+axes[0].set_ylabel("Perplexity (exp loss)")
+axes[0].legend(frameon=False, fontsize=8.5)
+axes[0].grid(alpha=0.25)
+
+# Panel 2: Top-8 next-char probability profiles across samplers
+with torch.no_grad():
+    p_ids = torch.tensor([[stoi[c] for c in prompt]], dtype=torch.long)
+    base_z = model(p_ids)[0][0, -1]
+top8_idx = torch.topk(base_z, 8).indices
+top8_labels = [repr(itos[i])[1:-1] for i in top8_idx.tolist()]
+plot_names = [
+    "Greedy",
+    "Temp 0.5",
+    "Temp 1.5",
+    "Top-k (5)",
+    "Top-p (0.8)",
+    "Min-p (0.12)",
+]
+x_pos = np.arange(len(top8_labels))
+width = 0.13
+for j, pname in enumerate(plot_names):
+    p_vec = next(r[4] for r in results if r[0] == pname)
+    axes[1].bar(
+        x_pos + (j - 2.5) * width,
+        p_vec[top8_idx].numpy(),
+        width=width,
+        label=pname,
+        alpha=0.88,
+    )
+axes[1].set_xticks(x_pos)
+axes[1].set_xticklabels(top8_labels, fontsize=9)
+axes[1].set_title("Next-char distributions after 'the quality '")
+axes[1].set_xlabel("Top-8 candidate next characters")
+axes[1].set_ylabel("Probability")
+axes[1].legend(frameon=False, fontsize=7.5, ncol=2)
+axes[1].grid(axis="y", alpha=0.25)
+
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Audit | params=43920 (decay=43680, no_decay=240), grad_diff=3.73e-08
+Train | step 0 val_ppl=48.4 (BPB=5.60) -> step 160 val_ppl=6.30 (BPB=2.65)
+KV    | max_diff=4.77e-06, bytes=10752 (matches formula=10752)
+Greedy       | cont_ppl= 2.50 | d2=0.27 | H0=0.00 bits
+Temp 0.5     | cont_ppl= 3.65 | d2=0.61 | H0=3.18 bits
+Temp 1.0     | cont_ppl=10.20 | d2=0.96 | H0=4.15 bits
+Temp 1.5     | cont_ppl=11.45 | d2=0.88 | H0=4.55 bits
+Top-k (5)    | cont_ppl= 6.58 | d2=0.71 | H0=2.25 bits
+Top-p (0.8)  | cont_ppl= 6.45 | d2=0.82 | H0=3.49 bits
+Min-p (0.12) | cont_ppl= 6.16 | d2=0.84 | H0=3.89 bits
+```
+
+<Figure src="generated/llms/57-pretraining-and-decoding/project/fig-01.png" alt="Left panel shows MiniGPT train and validation perplexity dropping from above 40 to under 9 over 160 pre-training steps on reviews.csv with start and end BPB annotations. Right panel compares next-character probability bars across Greedy, Temperature 0.5 and 1.5, Top-k, Top-p, and Min-p for the top 8 candidates after 'the quality '." caption="Mini-project dashboard: MiniGPT pre-training perplexity trajectory and sampler probability profiles on data/reviews.csv." />
+
+</details>

@@ -1,0 +1,1533 @@
+---
+title: "56. The Transformer and GPT architecture"
+description: Assemble a modern decoder-only Transformer (MiniGPT) from scratch—mastering the residual stream, LayerNorm vs. RMSNorm, Pre-LN vs. Post-LN stability, SwiGLU MLPs, GPT-2 scaled residual initialization, parameter and 6ND FLOPs accounting, and Sparse Mixture-of-Experts routing.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+Over the past three modules you forged the individual parts of a language model: tokenizers that turn text into integers, embeddings and RoPE that encode meaning and position, and causal self-attention with Grouped-Query Attention (GQA) that lets tokens talk to earlier tokens. Yet a raw stack of attention layers is **not** a working GPT. Stack 16 attention layers carelessly and gradients either implode or spike wildly, residual activations drift out of bounds, and attention alone cannot perform rich nonlinear computation on each token. This module assembles the complete modern **decoder-only Transformer architecture** (`MiniGPT`) from scratch—from the residual stream and RMSNorm to SwiGLU, GPT-2 scaled residual initialization, exact $6ND$ compute accounting, and Sparse Mixture-of-Experts (MoE) routing.
+
+## What you will learn
+
+- Explain the **residual stream** ($x_{l+1} = x_l + f(x_l)$) as a gradient highway and verify numerically why skip connections preserve signal across deep stacks.
+- Implement **LayerNorm** and **RMSNorm** from scratch in PyTorch, and measure why **Pre-LN** outperforms **Post-LN** across a 16-layer stack.
+- Build standard $4\times$ **GELU** feed-forward networks and parameter-matched **SwiGLU** ($\frac{8}{3}d$) layers, understanding why attention mixes *across* tokens while the FFN computes *per* token.
+- Prove why **GPT-2 scaled residual initialization** ($0.02 / \sqrt{2L}$) keeps residual-stream variance flat across depth.
+- Assemble a complete, modern Llama-style **`MiniGPT`** (`GPTConfig`, RoPE, GQA, RMSNorm, SwiGLU, weight tying) and audit its exact parameters, **$6ND$ FLOPs**, and a minimal **`TopKMoE`** sparse expert router.
+
+## Prerequisites
+
+- Subword and byte-level tokenization: [53. Tokenization from scratch](/llms/53-tokenization/).
+- Token embeddings and Rotary Position Embeddings (RoPE): [54. Embeddings and positional encodings](/llms/54-embeddings-and-positions/).
+- Causal self-attention and Grouped-Query Attention (GQA): [55. Attention mechanisms from scratch](/llms/55-attention-mechanisms/).
+- Customer product reviews in `data/reviews.csv`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one setup block for the entire lesson. We lock PyTorch to a single CPU thread for clean deterministic runs, fix random seeds, and load `data/reviews.csv` along with a lossless UTF-8 byte encoder (`vocab_size = 256`) so every architecture experiment runs on real review token sequences.
+
+```python
+import math
+from dataclasses import dataclass
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.random.seed(42)
+
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 3)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+
+
+def encode_reviews(texts: list[str], seq_len: int = 32) -> torch.Tensor:
+    """Encode review strings as fixed-length UTF-8 byte token IDs."""
+    rows: list[list[int]] = []
+    for text in texts:
+        raw = list(text.encode("utf-8"))[:seq_len]
+        raw += [0] * (seq_len - len(raw))
+        rows.append(raw)
+    return torch.tensor(rows, dtype=torch.long)
+
+
+batch_tokens = encode_reviews(reviews["text"].iloc[:8].tolist(), seq_len=32)
+print(
+    f"Loaded {len(reviews):,} reviews; sample token batch: {tuple(batch_tokens.shape)}"
+)
+print(f"First review snippet: {reviews['text'].iloc[0][:56]!r}")
+```
+
+```text title="Output"
+Loaded 3,000 reviews; sample token batch: (8, 32)
+First review snippet: 'The quality is impressive. Easy to use, even for my pare'
+```
+
+### The residual stream and the gradient highway
+
+*Before adding a single normalization layer or MLP, ask a foundational question: if you stack 16 nonlinear neural layers back-to-back, why does the gradient almost completely vanish before it reaches layer 1—and how does a single `+` sign rescue it?*
+
+Think of the **residual stream** as a multi-lane express highway carrying a token's $d$-dimensional state vector $x_l \in \mathbb{R}^d$ straight from the token embedding table to the final prediction head. Instead of forcing every layer to completely rewrite the representation from scratch ($x_{l+1} = f_l(x_l)$), a residual layer acts like an **on-ramp and off-ramp**: it reads the current highway state, computes a small incremental update $f_l(x_l)$, and merges that update back onto the highway by addition:
+
+$$
+x_{l+1} = x_l + f_l(x_l)
+$$
+
+Unrolling $L$ sub-layers from input $x_0$ to output $x_L$ exposes why the highway works so well during backpropagation:
+
+$$
+x_L = x_0 + \sum_{l=0}^{L-1} f_l(x_l)
+\quad\Longrightarrow\quad
+\frac{\partial \mathcal{L}}{\partial x_0} = \frac{\partial \mathcal{L}}{\partial x_L} \left(I + \sum_{l=0}^{L-1} \frac{\partial f_l(x_l)}{\partial x_0}\right)
+$$
+
+Notice that identity matrix $I$. Even if the sub-layer Jacobians $\partial f_l / \partial x_l$ are tiny at initialization, the loss gradient $\partial \mathcal{L} / \partial x_L$ rides the `+` identity lane unimpeded all the way back to $x_0$.
+
+<Aside type="tip" title="Pause and predict">
+Suppose we pass a random tensor through 16 identical `Linear -> tanh` layers whose weights have standard deviation `0.12`. In the plain stack (`h = tanh(W h)`), each layer shrinks the vector by roughly a factor of $0.5$. Roughly how many times stronger will the input gradient $\lVert \partial \mathcal{L} / \partial x_0 \rVert$ be in the residual stack (`h = h + tanh(W h)`) compared with the plain stack?
+</Aside>
+
+Let's measure the gradient norm arriving at `x0` across both 16-layer stacks using the exact same weights.
+
+```python
+torch.manual_seed(42)
+depth, d_toy = 16, 32
+x0 = torch.randn(4, 8, d_toy, requires_grad=True)
+
+plain_layers = nn.ModuleList(
+    [nn.Linear(d_toy, d_toy, bias=False) for _ in range(depth)]
+)
+for layer in plain_layers:
+    nn.init.normal_(layer.weight, std=0.12)
+
+h = x0
+for layer in plain_layers:
+    h = torch.tanh(layer(h))
+h.pow(2).mean().backward()
+grad_plain = x0.grad.norm().item()
+
+x0_res = x0.detach().clone().requires_grad_(True)
+h = x0_res
+for layer in plain_layers:
+    h = h + torch.tanh(layer(h))
+h.pow(2).mean().backward()
+grad_res = x0_res.grad.norm().item()
+
+print(f"Plain 16-layer input grad norm:    {grad_plain:.6f}")
+print(f"Residual 16-layer input grad norm: {grad_res:.6f}")
+print(f"Signal preservation ratio:         {grad_res / grad_plain:,.1f}x")
+```
+
+```text title="Output"
+Plain 16-layer input grad norm:    0.000000
+Residual 16-layer input grad norm: 0.754295
+Signal preservation ratio:         1,789,471.2x
+```
+
+Without the residual highway, the gradient collapses by more than **1.7 million times** over just 16 layers—layer 1 effectively receives zero learning signal. With the single `+` residual connection, a clean `0.754` gradient flows directly back to the input. Every **Transformer block** (one repeating layer containing an attention branch and a feed-forward branch) is built around two consecutive reads and writes to this shared residual stream.
+
+### Normalization from scratch: LayerNorm vs. RMSNorm and Pre-LN vs. Post-LN
+
+*Now ask the architectural question that separates 2017 Transformers from GPT-3, Llama-3, and Mistral: why did modern LLMs switch from Post-LN to Pre-LN—and from LayerNorm to RMSNorm?*
+
+First, look at **where** normalization sits relative to the residual highway.
+
+- In **Post-LN (post-layer normalization)** (Vaswani et al., 2017), normalization wraps the sum directly on the highway: $x_{l+1} = \operatorname{Norm}(x_l + f(x_l))$. Picture putting a **speed bump across the express highway** after every single exit. Every backward gradient has to pass through $2L$ normalization Jacobians before reaching layer 1, creating uneven, high-variance gradients near the top layers that destabilize optimization unless you use a delicate learning-rate warmup.
+- In **Pre-LN (pre-layer normalization)** (GPT-2, Llama, Mistral), normalization moves off the highway and onto the **on-ramp**: $x_{l+1} = x_l + f(\operatorname{Norm}(x_l))$. Now the speed bump only regulates the traffic entering each sub-layer, while the express highway remains a completely unobstructed identity path from layer 0 to layer $L$ (with one final normalization layer `norm_f` right before the output head).
+
+```mermaid
+flowchart LR
+    subgraph POST["Post-LN Block (2017 Original)"]
+        direction TB
+        P0["x_l"] --> P1["Attention"]
+        P0 --> PADD1((+))
+        P1 --> PADD1
+        PADD1 --> PN1["LayerNorm (on highway)"]
+        PN1 --> P2["FFN"]
+        PN1 --> PADD2((+))
+        P2 --> PADD2
+        PADD2 --> PN2["LayerNorm (on highway)"]
+        PN2 --> P3["x_{l+1}"]
+    end
+
+    subgraph PRE["Pre-LN Block (Modern Llama / GPT)"]
+        direction TB
+        R0["x_l (Express Highway)"] --> RN1["RMSNorm (on-ramp)"]
+        RN1 --> R1["Causal GQA + RoPE"]
+        R0 --> RADD1((+))
+        R1 --> RADD1
+        RADD1 --> RN2["RMSNorm (on-ramp)"]
+        RN2 --> R2["SwiGLU FFN"]
+        RADD1 --> RADD2((+))
+        R2 --> RADD2
+        RADD2 --> R3["x_{l+1} (Unobstructed Highway)"]
+    end
+```
+
+Second, look at **what** the normalization layer computes. **LayerNorm** centers every token vector to zero mean and unit variance, then applies learned scale $\gamma$ and bias $\beta$:
+
+$$
+\operatorname{LayerNorm}(x) = \gamma \odot \frac{x - \mu}{\sqrt{\sigma^2 + \varepsilon}} + \beta,
+\qquad
+\mu = \frac{1}{d}\sum_{i=1}^d x_i,
+\qquad
+\sigma^2 = \frac{1}{d}\sum_{i=1}^d (x_i - \mu)^2
+$$
+
+Researchers (Zhang & Sennrich, 2019) discovered that most of LayerNorm's stabilizing benefit comes from **re-scaling** the vector magnitude, not from re-centering its mean. **RMSNorm (Root Mean Square Normalization)** drops the mean subtraction and the bias vector $\beta$ completely:
+
+$$
+\operatorname{RMSNorm}(x) = \gamma \odot \frac{x}{\operatorname{RMS}(x)},
+\qquad
+\operatorname{RMS}(x) = \sqrt{\frac{1}{d}\sum_{i=1}^d x_i^2 + \varepsilon}
+$$
+
+Think of RMSNorm as an **automatic audio leveler** on a studio mixing board: it measures the signal's loudness (root-mean-square amplitude) and turns the gain knob so every token enters attention or the MLP at unit volume, without wasting memory reads to compute and subtract a DC offset. It halves the normalization parameters ($\gamma$ only) and runs noticeably faster on GPUs because it needs only a single reduction pass over the feature dimension.
+
+<Aside type="tip" title="Pause and predict">
+If you multiply every entry of a token vector $x$ by a positive constant $c = 7.5$, what happens to $\operatorname{RMSNorm}(7.5x)$ compared with $\operatorname{RMSNorm}(x)$? And what happens if you instead add a constant shift `+5.0` to every coordinate—does `RMSNorm` cancel a shift the way `LayerNorm` does?
+</Aside>
+
+Let's implement both `LayerNormScratch` and `RMSNorm` from scratch and verify their properties against PyTorch's built-in `nn.LayerNorm`.
+
+```python
+class LayerNormScratch(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.bias = nn.Parameter(torch.zeros(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean = x.mean(dim=-1, keepdim=True)
+        var = x.var(dim=-1, unbiased=False, keepdim=True)
+        return self.weight * (x - mean) / torch.sqrt(var + self.eps) + self.bias
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        inv_rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * inv_rms * self.weight
+
+
+torch.manual_seed(42)
+sample_vec = torch.randn(2, 6, 64) * 3.5 + 2.0
+ln_scratch = LayerNormScratch(64)
+ln_torch = nn.LayerNorm(64, eps=1e-6)
+rms_norm = RMSNorm(64)
+
+y_ln = ln_scratch(sample_vec)
+y_rms = rms_norm(sample_vec)
+y_rms_scaled = rms_norm(sample_vec * 7.5)
+y_rms_shifted = rms_norm(sample_vec + 5.0)
+
+ln_diff = (y_ln - ln_torch(sample_vec)).abs().max().item()
+ln_rms = y_ln.pow(2).mean().sqrt().item()
+rms_rms = y_rms.pow(2).mean().sqrt().item()
+print(f"LayerNorm max diff vs nn.LayerNorm: {ln_diff:.2e}")
+print(f"LayerNorm mean / rms:               {y_ln.mean().item():+.4f} / {ln_rms:.4f}")
+print(f"RMSNorm mean / rms:                 {y_rms.mean().item():+.4f} / {rms_rms:.4f}")
+print(f"RMSNorm scale invariance (x*7.5):   {(y_rms - y_rms_scaled).abs().max():.2e}")
+print(f"RMSNorm shift sensitivity (x+5.0):  {(y_rms - y_rms_shifted).abs().max():.4f}")
+```
+
+```text title="Output"
+LayerNorm max diff vs nn.LayerNorm: 3.58e-07
+LayerNorm mean / rms:               +0.0000 / 1.0000
+RMSNorm mean / rms:                 +0.5217 / 1.0000
+RMSNorm scale invariance (x*7.5):   4.77e-07
+RMSNorm shift sensitivity (x+5.0):  1.6877
+```
+
+`RMSNorm` is strictly **scale-invariant** (the factor `7.5` cancels out of numerator and denominator up to floating-point $\varepsilon$), normalizes the root-mean-square magnitude to `1.0000`, and intentionally preserves the mean (`+0.5217`) rather than subtracting it.
+
+Now let's test **Post-LN vs. Pre-LN vs. Pre-LN with scaled residual init ($1/\sqrt{2L}$)** directly across a 16-layer Transformer stack and plot both the gradient norm profile and the residual-stream standard deviation across layers.
+
+```python
+def measure_stack_stability(
+    mode: str, scale_resid: bool, n_layers: int = 16, dim: int = 64, n_heads: int = 4
+) -> tuple[list[float], list[float]]:
+    """Measure per-layer total gradient norm and residual std across 16 layers."""
+    torch.manual_seed(42)
+    blocks = nn.ModuleList()
+    for _ in range(n_layers):
+        norm_cls = nn.LayerNorm if mode == "post" else RMSNorm
+        blk = nn.ModuleDict(
+            {
+                "n1": norm_cls(dim),
+                "n2": norm_cls(dim),
+                "qkv": nn.Linear(dim, 3 * dim, bias=False),
+                "o": nn.Linear(dim, dim, bias=False),
+                "f1": nn.Linear(dim, 4 * dim, bias=False),
+                "f2": nn.Linear(4 * dim, dim, bias=False),
+            }
+        )
+        for mod in blk.values():
+            if isinstance(mod, nn.Linear):
+                nn.init.xavier_uniform_(mod.weight)
+        if scale_resid:
+            blk["o"].weight.data /= math.sqrt(2 * n_layers)
+            blk["f2"].weight.data /= math.sqrt(2 * n_layers)
+        blocks.append(blk)
+
+    norm_f = RMSNorm(dim)
+    head = nn.Linear(dim, 256, bias=False)
+    nn.init.xavier_uniform_(head.weight)
+
+    x = torch.randn(4, 16, dim)
+    targets = torch.randint(0, 256, (4, 16))
+    mask = torch.triu(torch.ones(16, 16, dtype=torch.bool), diagonal=1)
+    head_dim = dim // n_heads
+
+    h = x
+    stds: list[float] = []
+    for blk in blocks:
+        def run_attn(z: torch.Tensor, layer: nn.ModuleDict = blk) -> torch.Tensor:
+            bsz, seq_len, channels = z.shape
+            q, k, v = layer["qkv"](z).chunk(3, dim=-1)
+            q = q.view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)
+            k = k.view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)
+            v = v.view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)
+            sc = (q @ k.transpose(-2, -1)) / math.sqrt(head_dim)
+            sc = sc.masked_fill(mask, float("-inf"))
+            out = (F.softmax(sc, dim=-1) @ v).transpose(1, 2).contiguous()
+            return layer["o"](out.view(bsz, seq_len, channels))
+
+        def run_ffn(z: torch.Tensor, layer: nn.ModuleDict = blk) -> torch.Tensor:
+            return layer["f2"](F.gelu(layer["f1"](z)))
+
+        if mode == "post":
+            h = blk["n1"](h + run_attn(h))
+            h = blk["n2"](h + run_ffn(h))
+        else:
+            h = h + run_attn(blk["n1"](h))
+            h = h + run_ffn(blk["n2"](h))
+        stds.append(h.detach().std().item())
+
+    logits = head(h if mode == "post" else norm_f(h))
+    loss = F.cross_entropy(logits.reshape(-1, 256), targets.reshape(-1))
+    loss.backward()
+    grads = [
+        math.sqrt(sum(p.grad.pow(2).sum().item() for p in blk.parameters()))
+        for blk in blocks
+    ]
+    return grads, stds
+
+
+g_post, s_post = measure_stack_stability("post", scale_resid=False)
+g_pre, s_pre = measure_stack_stability("pre", scale_resid=False)
+g_scaled, s_scaled = measure_stack_stability("pre", scale_resid=True)
+
+for label, g_vals, s_vals in [
+    ("Post-LN", g_post, s_post),
+    ("Pre-LN (unscaled)", g_pre, s_pre),
+    ("Pre-LN + 1/sqrt(2L)", g_scaled, s_scaled),
+]:
+    ratio = max(g_vals) / min(g_vals)
+    print(
+        f"{label:20s} | grad L1={g_vals[0]:.3f}, L16={g_vals[-1]:.3f} "
+        f"(max/min={ratio:.2f}x) | std L16={s_vals[-1]:.2f}"
+    )
+
+layers_x = np.arange(1, 17)
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.0))
+ax1.plot(layers_x, g_post, "o-", color="#d95f02", label="Post-LN")
+ax1.plot(layers_x, g_pre, "s--", color="#7570b3", label="Pre-LN (unscaled)")
+ax1.plot(layers_x, g_scaled, "^-", color="#1b9e77", lw=2.2, label="Pre-LN + 1/sqrt(2L)")
+ax1.set_title("Per-layer gradient norm (16-layer Transformer)")
+ax1.set_xlabel("Layer index (1 = input, 16 = output)")
+ax1.set_ylabel("Total block gradient L2 norm")
+ax1.grid(True, alpha=0.3)
+ax1.legend(frameon=False)
+
+ax2.plot(layers_x, s_post, "o-", color="#d95f02", label="Post-LN (reset each block)")
+ax2.plot(layers_x, s_pre, "s--", color="#7570b3", label="Pre-LN (unscaled drift)")
+ax2.plot(layers_x, s_scaled, "^-", color="#1b9e77", lw=2.2, label="Pre-LN + 1/sqrt(2L)")
+ax2.set_title("Residual-stream activation std across depth")
+ax2.set_xlabel("Layer index")
+ax2.set_ylabel("Residual tensor std")
+ax2.grid(True, alpha=0.3)
+ax2.legend(frameon=False)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Post-LN              | grad L1=0.953, L16=0.863 (max/min=1.47x) | std L16=1.00
+Pre-LN (unscaled)    | grad L1=0.765, L16=0.305 (max/min=2.51x) | std L16=3.13
+Pre-LN + 1/sqrt(2L)  | grad L1=0.561, L16=0.499 (max/min=1.13x) | std L16=1.09
+```
+
+<Figure src="generated/llms/56-transformer-and-gpt-architecture/index/fig-01.png" alt="Two-panel line chart comparing Post-LN, unscaled Pre-LN, and Pre-LN with 1/sqrt(2L) scaled residual initialization across 16 layers. In the left panel, Post-LN gradients bulge high near middle and upper layers, unscaled Pre-LN decays from 0.765 to 0.305, and Pre-LN with 1/sqrt(2L) stays nearly flat around 0.50 to 0.56. In the right panel, unscaled Pre-LN activation std climbs to 3.13 while Pre-LN with 1/sqrt(2L) stays near 1.09." caption="Gradient norm flow (left) and residual-stream standard deviation (right) across 16 Transformer layers." />
+
+Look closely at both panels together—they tell the whole story:
+
+1. **Post-LN** clamps activation std at `1.00`, but at the cost of putting normalization directly on the residual highway: gradients bulge high (`1.17`) and unevenly (`max/min = 1.47x`), making early training fragile without aggressive warmup.
+2. **Pre-LN (unscaled)** opens the gradient highway, *but* because each block adds variance to the residual stream, the highway's std climbs from `1.18` to `3.13` by layer 16—and the final `norm_f` dividing by `3.13` attenuates upper-layer gradients (`max/min = 2.51x`).
+3. **Pre-LN + $1/\sqrt{2L}$ scaled residual init** solves both problems simultaneously: the residual stream stays near unit std (`1.01` to `1.09`), and every single layer from layer 1 to layer 16 receives an almost identical gradient norm (`0.561` down to `0.499`, `max/min = 1.13x`)!
+
+### Feed-forward networks and SwiGLU: per-token thinking
+
+*If attention only mixes tokens linearly, what happens if we stack 12 attention layers without an MLP?*
+
+Attention computes a weighted average of value vectors from earlier positions: $y_t = \sum_{s \le t} \alpha_{ts} V x_s$. Once the attention weights $\alpha_{ts}$ are chosen, the value path is purely linear across tokens—attention **moves information between positions**, but it has no nonlinear, high-dimensional workspace to transform a single token's features or store factual associations.
+
+That is the job of the **feed-forward network (FFN)**: it runs independently on every single token position $t$, expanding the token vector from $d$ to a wider hidden dimension $d_{\text{ff}}$, applying a smooth nonlinearity, and projecting back down to $d$. Attention **talks across tokens**; the FFN **thinks per token**. In modern LLMs, roughly **two-thirds of all block parameters** live inside the FFN!
+
+GPT-2 and BERT used a standard $4\times$ **GELU (Gaussian Error Linear Unit)** MLP with two matrices ($W_1 \in \mathbb{R}^{d \times 4d}$, $W_2 \in \mathbb{R}^{4d \times d}$), totaling $2 \cdot d \cdot 4d = 8d^2$ parameters:
+
+$$
+\operatorname{FFN}_{\text{GELU}}(x) = W_2 \, \operatorname{GELU}(W_1 x),
+\qquad
+\operatorname{GELU}(z) = z \cdot \Phi(z)
+$$
+
+Modern architectures (PaLM, Llama, Mistral, Qwen, DeepSeek) replaced it with **SwiGLU**, a gated linear unit built on **SiLU (Sigmoid Linear Unit / Swish)**, $\operatorname{SiLU}(z) = z \cdot \sigma(z)$:
+
+$$
+\operatorname{SwiGLU}(x) = W_{\text{down}}\!\left(\operatorname{SiLU}(W_{\text{gate}} x) \odot (W_{\text{up}} x)\right)
+$$
+
+Picture SwiGLU as a **twin-valve dimmer gate**: the `w_up` branch computes *what* candidate features to express, while the `w_gate` branch (passed through smooth `SiLU`) acts as a continuous dimmer valve deciding *how much* of each feature to let through via elementwise multiplication $\odot$.
+
+<Aside type="tip" title="Pause and predict">
+Because `SwiGLU` uses **three** matrices (`w_gate`, `w_up`, `w_down`) instead of two (`fc1`, `fc2`), keeping $d_{\text{ff}} = 4d$ would blow up the FFN parameter count from $8d^2$ to $12d^2$ (+50%). What hidden dimension $d_{\text{ff}}$ makes `SwiGLU` match the exact $8d^2$ parameter count of a standard $4\times$ MLP?
+</Aside>
+
+Solve $3 \cdot d \cdot d_{\text{ff}} = 8 d^2$: you get the famous modern LLM magic ratio:
+
+$$
+d_{\text{ff}} = \frac{8}{3} d \approx 2.67\,d
+$$
+
+In practice, models round $\frac{8}{3} d$ up to the nearest multiple of `32`, `64`, or `256` for GPU Tensor Core alignment. Let's verify the exact parameter match and plot GELU, SiLU, and a SwiGLU twin-valve gate response curve.
+
+```python
+class StandardMLP(nn.Module):
+    def __init__(self, dim: int, mult: int = 4) -> None:
+        super().__init__()
+        self.hidden_dim = mult * dim
+        self.fc1 = nn.Linear(dim, self.hidden_dim, bias=False)
+        self.fc2 = nn.Linear(self.hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.gelu(self.fc1(x)))
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int | None = None) -> None:
+        super().__init__()
+        if hidden_dim is None:
+            raw = int(8 * dim / 3)
+            hidden_dim = ((raw + 31) // 32) * 32
+        self.hidden_dim = hidden_dim
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+d_cmp = 768
+mlp_gelu = StandardMLP(d_cmp)
+mlp_swiglu = SwiGLU(d_cmp)
+p_gelu = sum(p.numel() for p in mlp_gelu.parameters())
+p_swiglu = sum(p.numel() for p in mlp_swiglu.parameters())
+print(f"d={d_cmp} | 4x GELU hidden={mlp_gelu.hidden_dim}, params={p_gelu:,}")
+print(
+    f"d={d_cmp} | SwiGLU  hidden={mlp_swiglu.hidden_dim}, "
+    f"params={p_swiglu:,} (ratio={p_swiglu / p_gelu:.3f})"
+)
+
+z = torch.linspace(-4.0, 4.0, 300)
+y_relu = F.relu(z)
+y_gelu = F.gelu(z)
+y_silu = F.silu(z)
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 3.8))
+ax1.plot(z.numpy(), y_relu.numpy(), ":", color="#666666", lw=1.6, label="ReLU")
+ax1.plot(z.numpy(), y_gelu.numpy(), "-", color="#d95f02", lw=2.2, label="GELU")
+ax1.plot(z.numpy(), y_silu.numpy(), "--", color="#1b9e77", lw=2.2, label="SiLU (Swish)")
+ax1.axhline(0, color="#aaaaaa", lw=0.8)
+ax1.axvline(0, color="#aaaaaa", lw=0.8)
+ax1.set_title("Scalar activations: ReLU vs. GELU vs. SiLU")
+ax1.set_xlabel("Pre-activation input z")
+ax1.set_ylabel("Activation output")
+ax1.grid(True, alpha=0.3)
+ax1.legend(frameon=False)
+
+gate_specs = [
+    (-2.0, "#7570b3"),
+    (0.0, "#666666"),
+    (1.0, "#d95f02"),
+    (2.0, "#1b9e77"),
+]
+for gate_val, col in gate_specs:
+    gate_scale = F.silu(torch.tensor(gate_val)).item()
+    ax2.plot(
+        z.numpy(),
+        (gate_scale * z).numpy(),
+        lw=2.0,
+        color=col,
+        label=f"gate={gate_val:+.1f} (SiLU={gate_scale:+.2f})",
+    )
+ax2.axhline(0, color="#aaaaaa", lw=0.8)
+ax2.set_title("SwiGLU twin-valve response: SiLU(gate) * up")
+ax2.set_xlabel("Value branch input (W_up x)")
+ax2.set_ylabel("Gated hidden unit output")
+ax2.grid(True, alpha=0.3)
+ax2.legend(frameon=False, fontsize=8.5)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+d=768 | 4x GELU hidden=3072, params=4,718,592
+d=768 | SwiGLU  hidden=2048, params=4,718,592 (ratio=1.000)
+```
+
+<Figure src="generated/llms/56-transformer-and-gpt-architecture/index/fig-02.png" alt="Two-panel plot. Left panel shows ReLU, GELU, and SiLU curves from -4 to 4, highlighting smooth non-monotonic dips near z=-1 for GELU and SiLU. Right panel shows SwiGLU output lines as a function of the up branch for four gate values (-2.0, 0.0, +1.0, +2.0), demonstrating multiplicative slope control." caption="Left: smooth GELU and SiLU activations compared with ReLU. Right: SwiGLU multiplicatively modulates the up branch using SiLU(gate)." />
+
+At `d = 768`, `SwiGLU` with `hidden_dim = 2048` uses **the exact same `4,718,592` parameters** as a `4x` GELU MLP with `hidden_dim = 3072`, while adding multiplicative gating that consistently improves language-modeling perplexity at equal compute.
+
+### Weight initialization for deep Transformers
+
+*What happens to the variance of the residual stream after 24 additions if we don't scale the residual projections?*
+
+Assume each token enters the residual stream with variance $\operatorname{Var}(x_0) = \sigma_0^2$, and each of the $2L$ residual branches ($L$ attention outputs `wo` plus $L$ FFN outputs `w_down`) adds an independent zero-mean update of variance $\sigma_{\text{sub}}^2$. Because variances of independent random variables add:
+
+$$
+\operatorname{Var}(x_L) = \operatorname{Var}(x_0) + \sum_{k=1}^{2L} \operatorname{Var}(f_k) = \sigma_0^2 + 2L \cdot \sigma_{\text{sub}}^2
+$$
+
+If $\sigma_{\text{sub}}^2$ stays fixed, the residual stream's standard deviation grows like $\sqrt{2L}$—we already watched it climb from `1.0` to `3.13` in our 16-layer unscaled Pre-LN chart!
+
+GPT-2 introduced **scaled residual initialization** to stop this variance explosion cold:
+
+1. Initialize embeddings and standard linear projections from $\mathcal{N}(0,\, 0.02^2)$.
+2. Scale the two projections that write directly back onto the residual highway—`attn.wo` and `ffn.w_down`—by $1 / \sqrt{2L}$:
+
+$$
+\sigma_{\text{resid}} = \frac{0.02}{\sqrt{2L}}
+$$
+
+Now each residual branch contributes variance proportional to $1/(2L)$, so summing $2L$ branches adds a depth-independent constant $2L \cdot \frac{c}{2L} = c$, keeping activation variance flat whether the model has 6 layers or 96 layers!
+
+<Aside type="tip" title="Pause and predict">
+In a 12-layer Transformer (`L = 12`), there are $2L = 24$ residual additions (12 attention `wo` projections and 12 FFN `w_down` projections). By what factor does `0.02 / sqrt(2 * 12)` shrink the initial weight standard deviation of `wo` and `w_down` compared with `0.02`, and what happens to each branch's initial *variance* contribution?
+</Aside>
+
+Shrinking weight standard deviation by $\sqrt{24} \approx 4.90$ shrinks each branch's variance contribution by **24×**, so adding all 24 branches together adds the same total variance as a single unscaled branch! We will verify this numerically across 24 residual sub-layers in Worked Example 4.
+
+### Assembling a modern MiniGPT end-to-end
+
+*How do token embeddings, RoPE, Grouped-Query Attention, RMSNorm, SwiGLU, scaled residual initialization, and weight tying snap together into one clean PyTorch `nn.Module`?*
+
+Trace the tensor shapes from raw token IDs `(B, T)` all the way to next-token logits `(B, T, V)` in our modern Llama-style `MiniGPT`:
+
+```mermaid
+flowchart TD
+    IN["Input token IDs idx\n(B, T)"] --> EMB["Token Embedding tok_emb\n(B, T, d)"]
+    EMB --> BLK["Repeat L x Pre-LN TransformerBlock"]
+    subgraph BLOCK["Inside Each TransformerBlock"]
+        direction TB
+        H0["x (B, T, d)"] --> N1["RMSNorm"]
+        N1 --> GQA["Causal GQA + RoPE\nQ:(B,H,T,d_h)  K,V:(B,H_kv,T,d_h)"]
+        H0 --> A1((+))
+        GQA --> A1
+        A1 --> N2["RMSNorm"]
+        N2 --> SWI["SwiGLU FFN\n(B, T, d_ff) -> (B, T, d)"]
+        A1 --> A2((+))
+        SWI --> A2
+    end
+    BLK --> NF["Final RMSNorm norm_f\n(B, T, d)"]
+    NF --> HEAD["Linear lm_head (tied to tok_emb)\n(B, T, V)"]
+    HEAD --> LOSS["Cross-Entropy Loss (optional)\nscalar"]
+```
+
+Notice three crucial architectural choices built into this diagram:
+
+- **RoPE lives inside attention, not at the embedding table:** we precompute cosine and sine rotation tables once as non-persistent buffers (`register_buffer(..., persistent=False)`), so no learned positional embedding table is needed.
+- **Grouped-Query Attention (GQA):** instead of giving every query head its own key/value projection, `n_kv_heads` key-value heads are shared across `groups = n_heads // n_kv_heads` query heads (you will see how much KV-cache memory this saves in Module 57!).
+- **Weight tying:** setting `self.lm_head.weight = self.tok_emb.weight` shares a single $(V, d)$ matrix between encoding input token IDs and scoring output vocabulary logits. Two tokens with similar input embeddings automatically receive correlated output logits, and for small models with large vocabularies, weight tying saves millions of parameters.
+
+<Aside type="tip" title="Pause and predict">
+Before a single gradient step has run on a randomly initialized `MiniGPT` with vocabulary size $V = 256$, all logits sit close to `0`, so softmax predicts a nearly uniform probability $1/256$ for every byte. What numerical value should the initial cross-entropy loss be close to? (Hint: compute $-\ln(1/256) = \ln(256)$.)
+</Aside>
+
+Let's assemble the complete `GPTConfig`, RoPE helpers, `CausalGQAAttention`, `TransformerBlock`, and `MiniGPT`, and run a forward pass on our customer reviews batch.
+
+```python
+@dataclass
+class GPTConfig:
+    vocab_size: int = 256
+    dim: int = 128
+    n_layers: int = 4
+    n_heads: int = 4
+    n_kv_heads: int = 2
+    hidden_dim: int = 352
+    max_seq_len: int = 128
+    tie_weights: bool = True
+    rope_base: float = 10_000.0
+
+
+def precompute_rope(
+    head_dim: int, max_seq_len: int, base: float = 10_000.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    freqs = 1.0 / (
+        base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+    )
+    positions = torch.arange(max_seq_len, dtype=torch.float32)
+    angles = torch.outer(positions, freqs)
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_rope(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    seq_len = x.shape[2]
+    c = cos[:seq_len].unsqueeze(0).unsqueeze(0)
+    s = sin[:seq_len].unsqueeze(0).unsqueeze(0)
+    x_even, x_odd = x[..., 0::2], x[..., 1::2]
+    out_even = x_even * c - x_odd * s
+    out_odd = x_even * s + x_odd * c
+    return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
+
+
+class CausalGQAAttention(nn.Module):
+    def __init__(self, cfg: GPTConfig) -> None:
+        super().__init__()
+        if cfg.dim % cfg.n_heads != 0 or cfg.n_heads % cfg.n_kv_heads != 0:
+            raise ValueError(
+                "dim must divide n_heads and n_heads must divide n_kv_heads"
+            )
+        self.n_heads = cfg.n_heads
+        self.n_kv_heads = cfg.n_kv_heads
+        self.head_dim = cfg.dim // cfg.n_heads
+        self.groups = cfg.n_heads // cfg.n_kv_heads
+        self.wq = nn.Linear(cfg.dim, cfg.n_heads * self.head_dim, bias=False)
+        self.wk = nn.Linear(cfg.dim, cfg.n_kv_heads * self.head_dim, bias=False)
+        self.wv = nn.Linear(cfg.dim, cfg.n_kv_heads * self.head_dim, bias=False)
+        self.wo = nn.Linear(cfg.dim, cfg.dim, bias=False)
+
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        q = self.wq(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = (
+            self.wk(x)
+            .view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.wv(x)
+            .view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+        if self.groups > 1:
+            k = k.repeat_interleave(self.groups, dim=1)
+            v = v.repeat_interleave(self.groups, dim=1)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        mask = torch.triu(
+            torch.ones(seq_len, seq_len, dtype=torch.bool, device=x.device),
+            diagonal=1,
+        )
+        scores = scores.masked_fill(mask, float("-inf"))
+        weights = F.softmax(scores, dim=-1)
+        out = (weights @ v).transpose(1, 2).contiguous().view(bsz, seq_len, dim)
+        return self.wo(out)
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, cfg: GPTConfig) -> None:
+        super().__init__()
+        self.attn_norm = RMSNorm(cfg.dim)
+        self.attn = CausalGQAAttention(cfg)
+        self.ffn_norm = RMSNorm(cfg.dim)
+        self.ffn = SwiGLU(cfg.dim, cfg.hidden_dim)
+
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        x = x + self.attn(self.attn_norm(x), cos, sin)
+        x = x + self.ffn(self.ffn_norm(x))
+        return x
+
+
+class MiniGPT(nn.Module):
+    def __init__(self, cfg: GPTConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(cfg) for _ in range(cfg.n_layers)]
+        )
+        self.norm_f = RMSNorm(cfg.dim)
+        self.lm_head = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
+        cos, sin = precompute_rope(
+            cfg.dim // cfg.n_heads, cfg.max_seq_len, cfg.rope_base
+        )
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+        self.apply(self._init_weights)
+        if cfg.tie_weights:
+            self.lm_head.weight = self.tok_emb.weight
+
+    def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        if isinstance(module, TransformerBlock):
+            resid_std = 0.02 / math.sqrt(2 * self.cfg.n_layers)
+            nn.init.normal_(module.attn.wo.weight, mean=0.0, std=resid_std)
+            nn.init.normal_(module.ffn.w_down.weight, mean=0.0, std=resid_std)
+
+    def count_unique_params(self) -> int:
+        seen: set[int] = set()
+        total = 0
+        for p in self.parameters():
+            if id(p) not in seen:
+                seen.add(id(p))
+                total += p.numel()
+        return total
+
+    def forward(
+        self, idx: torch.Tensor, targets: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        x = self.tok_emb(idx)
+        for blk in self.blocks:
+            x = blk(x, self.rope_cos, self.rope_sin)
+        logits = self.lm_head(self.norm_f(x))
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)), targets.reshape(-1)
+            )
+        return logits, loss
+
+
+torch.manual_seed(42)
+mini_cfg = GPTConfig()
+mini_gpt = MiniGPT(mini_cfg)
+x_in, y_tgt = batch_tokens[:, :-1], batch_tokens[:, 1:]
+logits, init_loss = mini_gpt(x_in, y_tgt)
+print(f"MiniGPT unique params: {mini_gpt.count_unique_params():,}")
+print(f"Logits shape:          {tuple(logits.shape)}")
+print(f"Init loss vs ln(256):  {init_loss.item():.4f} vs {math.log(256):.4f}")
+```
+
+```text title="Output"
+MiniGPT unique params: 771,200
+Logits shape:          (8, 31, 256)
+Init loss vs ln(256):  5.5405 vs 5.5452
+```
+
+Right on target: `5.5405` matches the theoretical uniform baseline $\ln(256) = 5.5452$ to within `0.1%`, confirming that our initialization, RMSNorm scaling, and weight tying produce healthy, well-scaled initial logits before training even begins!
+
+### Parameter accounting, the 6ND FLOPs rule, and Sparse MoE
+
+*If every token visits every single neuron in a 70B-parameter MLP, how could a model grow its capacity 8× without multiplying compute 8×—and how do we budget parameters and FLOPs before launching a run?*
+
+First, every dense Transformer's parameter count breaks down into four exact buckets:
+
+1. **Embeddings (+ untied head):** $V d$ (or $2Vd$ if untied).
+2. **Attention per block (GQA):** $W_q$ ($d^2$) + $W_k, W_v$ ($2 d \cdot d_{\text{kv}}$, where $d_{\text{kv}} = d \cdot \frac{H_{\text{kv}}}{H}$) + $W_o$ ($d^2$) $= 2 d^2 (1 + H_{\text{kv}}/H)$.
+3. **SwiGLU FFN per block:** $3 d \, d_{\text{ff}}$ (three bias-free matrices).
+4. **Norms:** $2 d$ per block plus $d$ for `norm_f`—tiny (`< 0.1%` of total parameters).
+
+For **compute**, every matrix-vector multiply $W x$ with $P$ weights performs $P$ multiplications and $P$ additions—**$2P$ FLOPs per token** in the forward pass. During backpropagation, computing gradients with respect to both activations and weights takes twice the forward pass—**$4P$ FLOPs per token**. Summing forward + backward over $N$ non-embedding parameters and $D$ training tokens yields the celebrated **$6ND$ FLOPs rule** (Kaplan et al., 2020; Hoffmann et al., 2022):
+
+$$
+\text{FLOPs}_{\text{train}} \approx 6 N D
+\qquad
+(\text{Forward} \approx 2ND,\; \text{Backward} \approx 4ND)
+$$
+
+*(Note: self-attention's $QK^\top$ and $AV$ products add $12 L T d$ FLOPs per token, which is small at short context lengths $T \ll d$ and grows linearly with sequence length $T$.)*
+
+Now compare four landmark decoder architectures side-by-side:
+
+| Model | Norm / Position | Attention | FFN | Total Params | Active Params / Token |
+|---|---|---|---|---:|---:|
+| **GPT-2 Small** (2019) | Pre-LN LayerNorm / Learned abs | MHA ($H=12$) | $4\times$ GELU | 124M | 124M (100%) |
+| **Mistral 7B** (2023) | Pre-LN RMSNorm / RoPE | GQA ($32Q / 8KV$) | SwiGLU ($3.5\times$) | 7.2B | 7.2B (100%) |
+| **Llama-3 8B** (2024) | Pre-LN RMSNorm / RoPE | GQA ($32Q / 8KV$) | SwiGLU ($3.5\times$) | 8.0B | 8.0B (100%) |
+| **Mixtral 8×7B** (2024) | Pre-LN RMSNorm / RoPE | GQA ($32Q / 8KV$) | **Sparse MoE (8 experts, top-2)** | 46.7B | **12.9B (28%)** |
+
+Let's compute and plot the exact parameter and $6ND$ FLOPs breakdown for our `MiniGPT` alongside a Llama-style 7B configuration (`dim=4096, L=32, H=32, H_kv=8, d_ff=14336, V=32000`, untied).
+
+```python
+def architecture_budget(
+    vocab: int,
+    dim: int,
+    n_layers: int,
+    n_heads: int,
+    n_kv_heads: int,
+    hidden_dim: int,
+    tie_weights: bool,
+) -> dict[str, int]:
+    head_dim = dim // n_heads
+    kv_dim = n_kv_heads * head_dim
+    emb = vocab * dim * (1 if tie_weights else 2)
+    attn = n_layers * (dim * dim + 2 * dim * kv_dim + dim * dim)
+    ffn = n_layers * (3 * dim * hidden_dim)
+    norms = (2 * n_layers + 1) * dim
+    return {"Embeddings": emb, "Attention": attn, "SwiGLU FFN": ffn, "Norms": norms}
+
+
+b_mini = architecture_budget(256, 128, 4, 4, 2, 352, tie_weights=True)
+b_7b = architecture_budget(32_000, 4096, 32, 32, 8, 14_336, tie_weights=False)
+
+for name, bud in [("MiniGPT (0.8M)", b_mini), ("Llama-style 7B", b_7b)]:
+    tot = sum(bud.values())
+    non_emb = bud["Attention"] + bud["SwiGLU FFN"] + bud["Norms"]
+    ffn_pct = 100.0 * bud["SwiGLU FFN"] / tot
+    flops_1b_tok = 6 * non_emb * 1e9
+    print(
+        f"{name:15s} | total={tot:>13,} | SwiGLU share={ffn_pct:4.1f}% | "
+        f"6ND (1B tok)={flops_1b_tok:.2e}"
+    )
+
+cats = ["Embeddings", "Attention", "SwiGLU FFN", "Norms"]
+mini_pcts = [100 * b_mini[c] / sum(b_mini.values()) for c in cats]
+b7_pcts = [100 * b_7b[c] / sum(b_7b.values()) for c in cats]
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.0))
+x_pos = np.arange(len(cats))
+w = 0.36
+ax1.bar(x_pos - w / 2, mini_pcts, width=w, color="#1b9e77", label="MiniGPT (0.77M)")
+ax1.bar(x_pos + w / 2, b7_pcts, width=w, color="#d95f02", label="Llama-style 7B")
+ax1.set_xticks(x_pos)
+ax1.set_xticklabels(cats, rotation=15)
+ax1.set_ylabel("Share of total parameters (%)")
+ax1.set_title("Parameter share by component")
+ax1.grid(True, axis="y", alpha=0.3)
+ax1.legend(frameon=False)
+
+tokens_b = np.array([1.0, 10.0, 100.0, 1000.0])  # billions of tokens
+n_mini_nonemb = sum(b_mini.values()) - b_mini["Embeddings"]
+n_7b_nonemb = sum(b_7b.values()) - b_7b["Embeddings"]
+ax2.loglog(
+    tokens_b,
+    6 * n_mini_nonemb * tokens_b * 1e9,
+    "o-",
+    color="#1b9e77",
+    label="MiniGPT (6ND)",
+)
+ax2.loglog(
+    tokens_b,
+    6 * n_7b_nonemb * tokens_b * 1e9,
+    "s-",
+    color="#d95f02",
+    label="Llama-style 7B (6ND)",
+)
+ax2.set_xlabel("Training tokens D (billions)")
+ax2.set_ylabel("Training compute (FLOPs)")
+ax2.set_title("6ND scaling rule across token budgets")
+ax2.grid(True, which="both", alpha=0.3)
+ax2.legend(frameon=False)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+MiniGPT (0.8M)  | total=      771,200 | SwiGLU share=70.1% | 6ND (1B tok)=4.43e+15
+Llama-style 7B  | total=7,241,732,096 | SwiGLU share=77.8% | 6ND (1B tok)=4.19e+19
+```
+
+<Figure src="generated/llms/56-transformer-and-gpt-architecture/index/fig-03.png" alt="Two-panel chart. Left grouped bar chart shows SwiGLU FFN accounts for 70.1% of MiniGPT parameters and 77.8% of Llama-style 7B parameters, while Attention accounts for 25.5% and 18.5% respectively. Right log-log chart plots 6ND FLOPs from 1B to 1000B tokens for MiniGPT and Llama-style 7B." caption="Left: parameter distribution across architectural components. Right: total training FLOPs following the 6ND rule." />
+
+Notice the striking headline from `fig-03.png`: **SwiGLU FFNs consume 70%–78% of all parameters and FLOPs!** That single observation explains why **Mixture of Experts (MoE)** focuses on replacing the *FFN* (not attention).
+
+Think of a **Mixture of Experts (MoE)** layer like a modern hospital triage desk: instead of waking up all 8 specialist doctors for every patient who walks in, a lightweight **sparse router (gating network)** $g(x) = \operatorname{softmax}(W_r x)$ inspects each token vector and routes it to only the **top-$k$ specialist experts** (typically $k=2$ out of $E=8$ experts). The model stores $E$ separate SwiGLU MLPs (scaling knowledge capacity), but each token multiplies only $k$ of them (**active parameters** govern FLOPs!):
+
+$$
+\operatorname{MoE}(x) = \sum_{e \in \operatorname{TopK}(g(x))} \tilde{w}_e \, E_e(x),
+\qquad
+\tilde{w}_e = \frac{g(x)_e}{\sum_{j \in \operatorname{TopK}} g(x)_j}
+$$
+
+```mermaid
+flowchart LR
+    TOK["Token vector x\n(d,)"] --> ROUTER["Sparse Router\nsoftmax(W_r x) -> Top-2"]
+    ROUTER -- "w_2 = 0.62" --> E2["Expert 2 (SwiGLU)\nACTIVE"]
+    ROUTER -- "w_6 = 0.38" --> E6["Expert 6 (SwiGLU)\nACTIVE"]
+    ROUTER -. "inactive" .-> E1["Experts 1,3,4,5,7,8\nSKIPPED (0 FLOPs)"]
+    E2 --> SUM((+))
+    E6 --> SUM
+    SUM --> OUT["Weighted Output\n(d,)"]
+```
+
+<Aside type="tip" title="Pause and predict">
+What happens if a router starts slightly favoring Expert 0 at step 1? Because Expert 0 receives more tokens, it receives more gradient updates and gets better faster—so the router sends it *even more* tokens! How can we stop this "rich-get-richer" **router collapse** without forcing hard manual quotas?
+</Aside>
+
+The Switch Transformer (Fedus et al., 2022) adds a simple **load-balancing auxiliary loss** across all $E$ experts:
+
+$$
+\mathcal{L}_{\text{aux}} = E \sum_{e=1}^{E} f_e \cdot P_e
+$$
+
+where $f_e$ is the fraction of tokens dispatched to expert $e$ and $P_e$ is the average router probability assigned to expert $e$. When routing is perfectly uniform ($f_e = P_e = 1/E$), $\mathcal{L}_{\text{aux}} = E \cdot E \cdot (1/E^2) = 1.0$. Whenever one expert hogs traffic ($f_e \gt 1/E$ and $P_e \gt 1/E$), $\mathcal{L}_{\text{aux}}$ jumps above `1.0`, pushing the router to spread tokens evenly across all experts.
+
+Let's implement a clean 30-line `TopKMoE` layer in PyTorch and watch $\mathcal{L}_{\text{aux}}$ rescue a collapsed router on tokenized reviews from `data/reviews.csv`.
+
+```python
+class TopKMoE(nn.Module):
+    def __init__(
+        self, dim: int, hidden_dim: int, n_experts: int = 8, top_k: int = 2
+    ) -> None:
+        super().__init__()
+        self.n_experts = n_experts
+        self.top_k = top_k
+        self.router = nn.Linear(dim, n_experts, bias=True)
+        self.experts = nn.ModuleList(
+            [SwiGLU(dim, hidden_dim) for _ in range(n_experts)]
+        )
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz, seq_len, dim = x.shape
+        flat = x.reshape(-1, dim)
+        probs = F.softmax(self.router(flat), dim=-1)
+        top_w, top_idx = torch.topk(probs, k=self.top_k, dim=-1)
+        top_w = top_w / top_w.sum(dim=-1, keepdim=True)
+        out = torch.zeros_like(flat)
+        for expert_id, expert in enumerate(self.experts):
+            mask = top_idx == expert_id
+            if not mask.any():
+                continue
+            tok_pos, slot = mask.nonzero(as_tuple=True)
+            out[tok_pos] += top_w[tok_pos, slot].unsqueeze(-1) * expert(flat[tok_pos])
+        counts = torch.bincount(top_idx.reshape(-1), minlength=self.n_experts).float()
+        frac = counts / (flat.size(0) * self.top_k)
+        aux_loss = self.n_experts * (frac * probs.mean(dim=0)).sum()
+        return out.view(bsz, seq_len, dim), aux_loss, frac
+
+
+torch.manual_seed(42)
+review_batch = encode_reviews(reviews["text"].iloc[:32].tolist(), seq_len=32)
+moe_emb = nn.Embedding(256, 64)
+with torch.no_grad():
+    x_moe = moe_emb(review_batch)
+
+moe_layer = TopKMoE(dim=64, hidden_dim=128, n_experts=8, top_k=2)
+with torch.no_grad():
+    moe_layer.router.bias.copy_(
+        torch.tensor([1.4, -0.8, 0.9, -1.0, 0.1, -0.6, 0.7, -0.7])
+    )
+    _, aux_before, frac_before = moe_layer(x_moe)
+
+opt_router = torch.optim.Adam(moe_layer.router.parameters(), lr=0.05)
+for _ in range(60):
+    opt_router.zero_grad()
+    probs = F.softmax(moe_layer.router(x_moe.reshape(-1, 64)), dim=-1)
+    _, idx = torch.topk(probs, k=2, dim=-1)
+    frac = torch.bincount(idx.reshape(-1), minlength=8).float() / (1024 * 2)
+    loss_bal = 8 * (frac * probs.mean(dim=0)).sum()
+    loss_bal.backward()
+    opt_router.step()
+
+with torch.no_grad():
+    _, aux_after, frac_after = moe_layer(x_moe)
+
+print(
+    f"Collapsed router aux loss: {aux_before.item():.3f} | "
+    f"max expert load: {frac_before.max().item():.1%}"
+)
+print(
+    f"Balanced router  aux loss: {aux_after.item():.3f} | "
+    f"max expert load: {frac_after.max().item():.1%}"
+)
+
+experts_x = np.arange(8)
+fig, ax = plt.subplots(figsize=(8.2, 3.8))
+ax.bar(
+    experts_x - 0.18,
+    100 * frac_before.numpy(),
+    width=0.36,
+    color="#d95f02",
+    label=f"Before aux loss (L_aux={aux_before.item():.2f})",
+)
+ax.bar(
+    experts_x + 0.18,
+    100 * frac_after.numpy(),
+    width=0.36,
+    color="#1b9e77",
+    label=f"After aux loss (L_aux={aux_after.item():.2f})",
+)
+ax.axhline(12.5, color="#333333", linestyle="--", lw=1.2, label="Uniform ideal (12.5%)")
+ax.set_xticks(experts_x)
+ax.set_xticklabels([f"E{i}" for i in range(8)])
+ax.set_ylabel("Share of top-2 token dispatches (%)")
+ax.set_title("Sparse Top-2 MoE load balance on 1,024 customer review tokens")
+ax.grid(True, axis="y", alpha=0.3)
+ax.legend(frameon=False)
+fig.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Collapsed router aux loss: 2.033 | max expert load: 44.9%
+Balanced router  aux loss: 0.968 | max expert load: 17.1%
+```
+
+<Figure src="generated/llms/56-transformer-and-gpt-architecture/index/fig-04.png" alt="Grouped bar chart across 8 MoE experts E0 through E7. Before auxiliary load-balancing loss, E0 receives 44.9% of token dispatches and E1, E3, E5, E7 receive 0%. After optimizing the Switch load-balance loss, all 8 experts cluster tightly near the 12.5% uniform ideal line." caption="Top-2 MoE expert token distribution on 1,024 tokenized review bytes before and after optimizing the load-balancing auxiliary loss." />
+
+Before load balancing, 4 of the 8 experts sit completely idle (`0%`) while Expert 0 absorbs `44.9%` of all review tokens. Optimizing $\mathcal{L}_{\text{aux}}$ spreads the load cleanly across all 8 experts right around the `12.5%` uniform ideal!
+
+## Worked examples
+
+### Example 1 — Verify LayerNorm and RMSNorm invariance on customer review embeddings
+
+**Goal:** Embed real customer reviews from `data/reviews.csv` and verify exact mean/RMS statistics, shift vs. scale invariance, and parameter savings between `LayerNormScratch` and `RMSNorm`.
+
+#### Step 1 — Embed a batch of 6 customer reviews
+
+```python
+torch.manual_seed(42)
+rev_ids = encode_reviews(reviews["text"].iloc[:6].tolist(), seq_len=24)
+emb_table = nn.Embedding(256, 96)
+with torch.no_grad():
+    x_rev = emb_table(rev_ids) * 2.5 + 1.2
+print(
+    f"Embedded reviews shape: {tuple(x_rev.shape)} | "
+    f"mean={x_rev.mean().item():+.3f}, rms={x_rev.pow(2).mean().sqrt().item():.3f}"
+)
+```
+
+```text title="Output"
+Embedded reviews shape: (6, 24, 96) | mean=+1.153, rms=2.726
+```
+
+Adding `+1.2` and scaling by `2.5` simulates an unnormalized activation stream with both a nonzero offset and inflated amplitude.
+
+#### Step 2 — Compare LayerNorm and RMSNorm under scaling and shifting
+
+```python
+ln_ex = LayerNormScratch(96)
+rms_ex = RMSNorm(96)
+
+out_ln = ln_ex(x_rev)
+out_rms = rms_ex(x_rev)
+
+ln_shift_err = (out_ln - ln_ex(x_rev + 10.0)).abs().max().item()
+rms_shift_err = (out_rms - rms_ex(x_rev + 10.0)).abs().max().item()
+ln_scale_err = (out_ln - ln_ex(x_rev * 4.0)).abs().max().item()
+rms_scale_err = (out_rms - rms_ex(x_rev * 4.0)).abs().max().item()
+
+print(f"LayerNorm | shift err={ln_shift_err:.2e} | scale err={ln_scale_err:.2e}")
+print(f"RMSNorm   | shift err={rms_shift_err:.4f}   | scale err={rms_scale_err:.2e}")
+print(
+    f"Params    | LayerNorm={sum(p.numel() for p in ln_ex.parameters())} vs "
+    f"RMSNorm={sum(p.numel() for p in rms_ex.parameters())}"
+)
+```
+
+```text title="Output"
+LayerNorm | shift err=1.19e-06 | scale err=4.77e-07
+RMSNorm   | shift err=2.7074   | scale err=4.77e-07
+Params    | LayerNorm=192 vs RMSNorm=96
+```
+
+Both layers are strictly scale-invariant (`4.77e-07`), while only `LayerNorm` cancels additive shifts (`1.19e-06` vs. `2.7074`)—confirming why `RMSNorm` is faster and uses half the parameters while preserving directional alignment.
+
+**Common mistakes:**
+
+- Using `unbiased=True` (PyTorch's default for `.var()`) inside a custom `LayerNorm`—`nn.LayerNorm` always computes the biased population variance (`unbiased=False`), dividing by $d$ rather than $d - 1$.
+- Forgetting `keepdim=True` when computing the per-token mean or mean-square, which breaks broadcasting along the last dimension.
+
+### Example 2 — Diagnose Post-LN vs. Pre-LN gradient stability across 16 layers
+
+**Goal:** Quantify how normalization placement and residual scaling affect early-vs-late gradient balance and activation growth across a 16-layer stack.
+
+#### Step 1 — Summarize layer-by-layer gradient norms for layers 1, 6, 11, and 16
+
+```python
+probe_layers = [1, 6, 11, 16]
+summary_rows = []
+for name, grads, stds in [
+    ("Post-LN", g_post, s_post),
+    ("Pre-LN (unscaled)", g_pre, s_pre),
+    ("Pre-LN + 1/sqrt(2L)", g_scaled, s_scaled),
+]:
+    row = {"layout": name}
+    for idx in probe_layers:
+        row[f"grad_L{idx}"] = round(grads[idx - 1], 3)
+    row["max_min_ratio"] = round(max(grads) / min(grads), 2)
+    row["std_L16"] = round(stds[-1], 2)
+    summary_rows.append(row)
+
+print(pd.DataFrame(summary_rows).to_string(index=False))
+```
+
+```text title="Output"
+             layout  grad_L1  grad_L6  grad_L11  grad_L16  max_min_ratio  std_L16
+            Post-LN    0.953    1.051     1.017     0.863           1.47     1.00
+  Pre-LN (unscaled)    0.765    0.453     0.392     0.305           2.51     3.13
+Pre-LN + 1/sqrt(2L)    0.561    0.537     0.520     0.499           1.13     1.09
+```
+
+#### Step 2 — Check coefficient of variation (CV) of gradients across all 16 layers
+
+```python
+for name, grads in [
+    ("Post-LN", g_post),
+    ("Pre-LN (unscaled)", g_pre),
+    ("Pre-LN + 1/sqrt(2L)", g_scaled),
+]:
+    arr = np.array(grads)
+    cv = arr.std() / arr.mean()
+    print(f"{name:20s} | mean={arr.mean():.3f}, std={arr.std():.3f}, CV={cv:.3f}")
+```
+
+```text title="Output"
+Post-LN              | mean=0.991, std=0.119, CV=0.120
+Pre-LN (unscaled)    | mean=0.460, std=0.129, CV=0.280
+Pre-LN + 1/sqrt(2L)  | mean=0.529, std=0.017, CV=0.031
+```
+
+Combining **Pre-LN** with **$1/\sqrt{2L}$ residual scaling** drops gradient dispersion across depth to `CV = 0.031`—nearly **4× tighter than Post-LN** and **9× tighter than unscaled Pre-LN**—while keeping activation std near `1.09`.
+
+**Common mistakes:**
+
+- Switching a Transformer to Pre-LN and forgetting the final `norm_f` right before `lm_head`, which feeds unnormalized high-variance residual activations directly into softmax logits.
+- Applying Post-LN without learning-rate warmup on deep stacks, causing huge initial updates in upper layers to diverge.
+
+### Example 3 — Match parameter budgets between a 4x GELU MLP and SwiGLU
+
+**Goal:** Compare a $4\times$ GELU MLP against a $\frac{8}{3}d$ SwiGLU FFN across multiple model widths and inspect SwiGLU's active gate sparsity on real review token embeddings.
+
+#### Step 1 — Compute hardware-aligned SwiGLU widths across four model scales
+
+```python
+def aligned_swiglu_dim(dim: int, multiple: int = 64) -> int:
+    raw = int(8 * dim / 3)
+    return ((raw + multiple - 1) // multiple) * multiple
+
+
+rows_ffn = []
+for d_val in [128, 512, 768, 4096]:
+    h_gelu = 4 * d_val
+    h_swi = aligned_swiglu_dim(d_val, multiple=64)
+    p_g = 2 * d_val * h_gelu
+    p_s = 3 * d_val * h_swi
+    rows_ffn.append(
+        {
+            "dim": d_val,
+            "gelu_hidden": h_gelu,
+            "swiglu_hidden": h_swi,
+            "gelu_params": p_g,
+            "swiglu_params": p_s,
+            "ratio": round(p_s / p_g, 3),
+        }
+    )
+print(pd.DataFrame(rows_ffn).to_string(index=False))
+```
+
+```text title="Output"
+ dim  gelu_hidden  swiglu_hidden  gelu_params  swiglu_params  ratio
+ 128          512            384       131072         147456  1.125
+ 512         2048           1408      2097152        2162688  1.031
+ 768         3072           2048      4718592        4718592  1.000
+4096        16384          10944    134217728      134479872  1.002
+```
+
+At realistic model widths (`512`, `768`, `4096`), aligning $\frac{8}{3}d$ to a multiple of `64` keeps the parameter budget within `0%–3%` of a classic $4\times$ MLP.
+
+#### Step 2 — Inspect SwiGLU gate statistics on review embeddings
+
+```python
+torch.manual_seed(42)
+swi_probe = SwiGLU(dim=96, hidden_dim=256)
+with torch.no_grad():
+    gate_act = F.silu(swi_probe.w_gate(x_rev))
+    up_act = swi_probe.w_up(x_rev)
+    gated = gate_act * up_act
+    out_swi = swi_probe.w_down(gated)
+
+frac_neg_gate = (gate_act < 0).float().mean().item()
+frac_strong_gate = (gate_act.abs() > 0.5).float().mean().item()
+print(f"SwiGLU output shape:     {tuple(out_swi.shape)}")
+print(f"Gate < 0 (soft damp):    {frac_neg_gate:.1%}")
+print(f"Gate |val| > 0.5 (open): {frac_strong_gate:.1%}")
+```
+
+```text title="Output"
+SwiGLU output shape:     (6, 24, 96)
+Gate < 0 (soft damp):    48.3%
+Gate |val| > 0.5 (open): 31.7%
+```
+
+Roughly half the gate units sit in SiLU's gentle negative damping region (`< 0`), while `31.7%` open wide (`|val| > 0.5`) to amplify token-specific features from `w_up`.
+
+**Common mistakes:**
+
+- Setting `SwiGLU` hidden size to `4 * dim` out of habit, accidentally inflating every FFN's parameter count and compute by 50%.
+- Applying `F.silu` to *both* `w_gate(x)` and `w_up(x)`—only `w_gate(x)` receives the nonlinearity while `w_up(x)` stays linear.
+
+### Example 4 — Prove residual-stream variance stability across 24 residual sub-layers
+
+**Goal:** Simulate a 12-layer (24 residual additions) Pre-LN stack with standard `std = 0.02` vs. GPT-2 scaled `std = 0.02 / sqrt(24)` and compare the final residual standard deviation directly against theory.
+
+#### Step 1 — Measure residual-stream std across 24 sub-layer additions
+
+```python
+def track_residual_variance(n_layers: int, dim: int, scale_resid: bool) -> list[float]:
+    torch.manual_seed(42)
+    h = torch.randn(8, 16, dim)
+    sub_std = (1.0 / math.sqrt(dim)) / (math.sqrt(2 * n_layers) if scale_resid else 1.0)
+    stds = [h.std().item()]
+    for _ in range(2 * n_layers):
+        normed = RMSNorm(dim)(h)
+        w = torch.randn(dim, dim) * sub_std
+        h = h + normed @ w
+        stds.append(h.std().item())
+    return stds
+
+
+std_unscaled = track_residual_variance(n_layers=12, dim=128, scale_resid=False)
+std_scaled = track_residual_variance(n_layers=12, dim=128, scale_resid=True)
+
+for step in [0, 6, 12, 18, 24]:
+    theory_unscaled = math.sqrt(1.0 + step)
+    theory_scaled = math.sqrt(1.0 + step / 24.0)
+    print(
+        f"Sub-layer {step:2d} | unscaled={std_unscaled[step]:.3f} "
+        f"(theory {theory_unscaled:.3f}) | scaled={std_scaled[step]:.3f} "
+        f"(theory {theory_scaled:.3f})"
+    )
+```
+
+```text title="Output"
+Sub-layer  0 | unscaled=1.004 (theory 1.000) | scaled=1.004 (theory 1.000)
+Sub-layer  6 | unscaled=2.676 (theory 2.646) | scaled=1.125 (theory 1.118)
+Sub-layer 12 | unscaled=3.696 (theory 3.606) | scaled=1.241 (theory 1.225)
+Sub-layer 18 | unscaled=4.431 (theory 4.359) | scaled=1.327 (theory 1.323)
+Sub-layer 24 | unscaled=5.117 (theory 5.000) | scaled=1.419 (theory 1.414)
+```
+
+#### Step 2 — Check GPT-2's exact `0.02 / sqrt(2L)` residual projection std inside `MiniGPT`
+
+```python
+for n_l in [4, 12, 24, 32]:
+    cfg_l = GPTConfig(n_layers=n_l)
+    m_l = MiniGPT(cfg_l)
+    target = 0.02 / math.sqrt(2 * n_l)
+    measured = m_l.blocks[0].ffn.w_down.weight.std().item()
+    print(
+        f"L={n_l:2d} | target 0.02/sqrt(2L)={target:.5f} "
+        f"| measured w_down std={measured:.5f}"
+    )
+```
+
+```text title="Output"
+L= 4 | target 0.02/sqrt(2L)=0.00707 | measured w_down std=0.00707
+L=12 | target 0.02/sqrt(2L)=0.00408 | measured w_down std=0.00409
+L=24 | target 0.02/sqrt(2L)=0.00289 | measured w_down std=0.00287
+L=32 | target 0.02/sqrt(2L)=0.00250 | measured w_down std=0.00250
+```
+
+Without residual scaling, 24 sub-layer additions push the residual std straight to $\sqrt{1 + 24} = 5.000$ (measured `5.117`). With $1/\sqrt{2L}$ scaling, it lands cleanly on $\sqrt{2} = 1.414$ (measured `1.419`)—independent of depth $L$!
+
+**Common mistakes:**
+
+- Scaling *every* matrix in the block by $1/\sqrt{2L}$ instead of only the two residual output projections (`attn.wo` and `ffn.w_down`), which double-shrinks signals through `wq`/`wk`/`w_gate`.
+- Applying `self.apply(self._init_weights)` and accidentally overwriting `wo` and `w_down` afterward if the order of `isinstance` checks resets `nn.Linear` after `TransformerBlock`.
+
+### Example 5 — Audit MiniGPT shapes, weight tying, and causal invariance on reviews
+
+**Goal:** Verify that `MiniGPT` satisfies three non-negotiable architectural invariants on tokenized reviews from `data/reviews.csv`: exact parameter deduplication under weight tying, exact causal prefix invariance, and clean gradient flow through every block.
+
+#### Step 1 — Compare tied vs. untied unique parameter counts
+
+```python
+cfg_tied = GPTConfig(tie_weights=True)
+cfg_untied = GPTConfig(tie_weights=False)
+m_tied = MiniGPT(cfg_tied)
+m_untied = MiniGPT(cfg_untied)
+
+p_tied = m_tied.count_unique_params()
+p_untied = m_untied.count_unique_params()
+expected_diff = cfg_tied.vocab_size * cfg_tied.dim
+
+print(f"Tied unique params:   {p_tied:,}")
+print(f"Untied unique params: {p_untied:,}")
+print(f"Difference:           {p_untied - p_tied:,} (expected V*d = {expected_diff:,})")
+print(f"Same weight tensor?   {m_tied.tok_emb.weight is m_tied.lm_head.weight}")
+```
+
+```text title="Output"
+Tied unique params:   771,200
+Untied unique params: 803,968
+Difference:           32,768 (expected V*d = 32,768)
+Same weight tensor?   True
+```
+
+#### Step 2 — Verify causal prefix invariance and one backward pass on review tokens
+
+```python
+torch.manual_seed(42)
+m_tied.eval()
+with torch.no_grad():
+    logits_orig, _ = m_tied(x_in)
+    x_mut = x_in.clone()
+    x_mut[:, -1] = (x_mut[:, -1] + 29) % 256
+    logits_mut, _ = m_tied(x_mut)
+
+prefix_max_diff = (logits_orig[:, :-1, :] - logits_mut[:, :-1, :]).abs().max().item()
+last_max_diff = (logits_orig[:, -1, :] - logits_mut[:, -1, :]).abs().max().item()
+
+m_tied.train()
+_, loss_check = m_tied(x_in, y_tgt)
+loss_check.backward()
+grad_blocks = [
+    round(
+        math.sqrt(sum(p.grad.pow(2).sum().item() for p in blk.parameters())),
+        4,
+    )
+    for blk in m_tied.blocks
+]
+
+print(f"Causal prefix max diff (must be 0): {prefix_max_diff:.2e}")
+print(f"Mutated last-position max diff:     {last_max_diff:.4f}")
+print(f"Per-block grad norms (L1..L4):      {grad_blocks}")
+```
+
+```text title="Output"
+Causal prefix max diff (must be 0): 0.00e+00
+Mutated last-position max diff:     2.3996
+Per-block grad norms (L1..L4):      [2.6626, 2.504, 2.1611, 1.9146]
+```
+
+Changing the final byte of every review leaves all earlier logits bit-for-bit identical (`0.00e+00`), while the final position responds immediately (`2.3996`). Even better, all four blocks receive balanced gradients (`1.91` to `2.66`) with zero vanishing.
+
+**Common mistakes:**
+
+- Counting parameters with `sum(p.numel() for p in model.parameters())` when `tie_weights=True`—PyTorch's `.parameters()` deduplicates shared tensors automatically, whereas iterating over `model.modules()` and summing each module's weights double-counts the tied embedding table!
+- Computing causal invariance with `dropout > 0` in `.train()` mode, which causes random dropout noise to look like causal leakage.
+
+### Example 6 — Route review tokens through Top-2 MoE and budget 6ND training FLOPs
+
+**Goal:** Audit active vs. total parameters in our `TopKMoE` layer and compute exact $6ND$ training FLOPs budgets across dense and sparse model families.
+
+#### Step 1 — Audit total vs. active parameters in `TopKMoE`
+
+```python
+torch.manual_seed(42)
+moe_ex = TopKMoE(dim=128, hidden_dim=256, n_experts=8, top_k=2)
+total_p = sum(p.numel() for p in moe_ex.parameters())
+router_p = sum(p.numel() for p in moe_ex.router.parameters())
+one_expert_p = sum(p.numel() for p in moe_ex.experts[0].parameters())
+active_p = router_p + moe_ex.top_k * one_expert_p
+
+with torch.no_grad():
+    tok_h = m_tied.tok_emb(batch_tokens)
+    out_moe, aux_ex, loads_ex = moe_ex(tok_h)
+
+print(f"MoE total params:  {total_p:,}")
+print(f"MoE active params: {active_p:,} ({active_p / total_p:.1%} of total)")
+print(f"MoE output shape:  {tuple(out_moe.shape)} | aux_loss={aux_ex.item():.4f}")
+```
+
+```text title="Output"
+MoE total params:  787,464
+MoE active params: 197,640 (25.1% of total)
+MoE output shape:  (8, 32, 128) | aux_loss=1.0445
+```
+
+Because each token invokes only `2` of the `8` experts plus the tiny `1,032`-parameter router, only **25.1%** of the layer's parameters are multiplied per token—a **4× compute reduction** relative to an equally large dense FFN.
+
+#### Step 2 — Compare 6ND training FLOPs across GPT-2, Llama-3 8B, and Mixtral-style MoE
+
+```python
+models_spec = [
+    ("MiniGPT (dense)", 0.74e6, 0.74e6, 0.1e9),
+    ("GPT-2 Small (dense)", 85e6, 85e6, 10e9),
+    ("Llama-3 8B (dense)", 6.98e9, 6.98e9, 15_000e9),
+    ("Mixtral 8x7B (MoE)", 46.7e9, 12.9e9, 15_000e9),
+]
+budget_rows = []
+for name, n_tot, n_act, d_tok in models_spec:
+    # Active non-embedding params govern FLOPs per token in MoE!
+    flops = 6.0 * n_act * d_tok
+    h100_days = flops / (989e12 * 0.40 * 86_400)  # 40% MFU on BF16 H100
+    budget_rows.append(
+        {
+            "model": name,
+            "total_B": round(n_tot / 1e9, 4),
+            "active_B": round(n_act / 1e9, 4),
+            "tokens_B": int(d_tok / 1e9) if d_tok >= 1e9 else round(d_tok / 1e9, 2),
+            "train_FLOPs": f"{flops:.2e}",
+            "H100_gpu_days": round(h100_days, 1),
+        }
+    )
+print(pd.DataFrame(budget_rows).to_string(index=False))
+```
+
+```text title="Output"
+              model   total_B  active_B  tokens_B train_FLOPs  H100_gpu_days
+    MiniGPT (dense) 7.000e-04 7.000e-04       0.1    4.44e+14            0.0
+GPT-2 Small (dense) 8.500e-02 8.500e-02      10.0    5.10e+18            0.1
+ Llama-3 8B (dense) 6.980e+00 6.980e+00   15000.0    6.28e+23        18379.3
+ Mixtral 8x7B (MoE) 4.670e+01 1.290e+01   15000.0    1.16e+24        33967.4
+```
+
+Look at that engineering payoff: Mixtral stores **6.7× more parameters** than Llama-3 8B (`46.7B` vs. `7.0B` non-embedding), yet costs only **1.85× more training FLOPs** (`1.16e24` vs. `6.28e23`) because $6ND$ scales with **active** parameters ($N_{\text{active}} = 12.9\text{B}$), not total stored parameters!
+
+**Common mistakes:**
+
+- Plugging *total* MoE parameters into $6ND$ instead of *active* parameters per token, overestimating FLOPs by $E / k = 4\times$.
+- Forgetting to renormalize the top-$k$ router weights (`top_w = top_w / top_w.sum(dim=-1, keepdim=True)`) after slicing top-$k$ from softmax probabilities—without renormalization, the MoE output shrinks in magnitude whenever $k \lt E$.
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Using Post-LN without careful LR warmup | Exploding top-layer gradients and NaN loss early in training | Use Pre-LN (`x + f(norm(x))`) with a final `norm_f` before `lm_head` |
+| Omitting the final `norm_f` in a Pre-LN GPT | High-variance residual stream feeds uncalibrated logits into softmax | Always apply `RMSNorm` right before `lm_head` |
+| Sizing SwiGLU hidden dim at $4d$ instead of $\frac{8}{3}d$ | FFN parameter count and memory jump +50% unexpectedly | Set $d_{\text{ff}} \approx \frac{8}{3}d$ rounded up to a multiple of 32 or 64 |
+| Skipping $1/\sqrt{2L}$ scaling on `wo` and `w_down` | Residual activation std drifts upward as $\sqrt{2L}$ and shrinks top-layer gradients | Scale `attn.wo.weight` and `ffn.w_down.weight` init std by $1/\sqrt{2L}$ |
+| Forgetting to cast/broadcast `keepdim=True` in RMSNorm | Shape mismatch or normalizing across batch/sequence axes instead of features | Always pass `dim=-1, keepdim=True` to `.mean()` and `.var()` |
+| Double-counting tied weights in parameter audits | Reported parameter count is inflated by $V \cdot d$ | Deduplicate tensors by `id(p)` or check `tok_emb.weight is lm_head.weight` |
+| Training an MoE without load-balancing auxiliary loss | Router collapses onto 1–2 experts while the rest stay dead | Add Switch-style $\mathcal{L}_{\text{aux}} = E \sum_e f_e P_e$ (weighted by e.g. `0.01`) |
+| Computing `6ND` with total MoE parameters instead of active parameters | Training FLOPs and GPU-hour estimates are off by $4\times$–$8\times$ | Use active non-embedding parameters $N_{\text{active}}$ in $6 N_{\text{active}} D$ |
+
+## Where this is used beyond data science
+
+- **Code generation and IDE copilots:** Autoregressive Pre-LN Transformers with RoPE, GQA, and SwiGLU power real-time code completion across repositories spanning tens of thousands of tokens.
+- **Computational biology and protein design:** Protein language models (such as ESM-style architectures) use deep residual Transformer blocks with RMSNorm and RoPE to predict amino-acid structure and mutation effects from sequence alone.
+- **Vision, audio, and diffusion backbones:** Diffusion Transformers (DiTs) and audio codec language models reuse the exact Pre-LN residual block and SwiGLU/MoE blueprint to generate photorealistic images, video, and speech.
+- **Production routing and latency-tiered inference:** Sparse Mixture-of-Experts lets cloud APIs serve frontier-grade knowledge capacity at the per-token latency and FLOPs budget of a much smaller dense model.
+
+## Summary
+
+- The **residual stream** ($x_{l+1} = x_l + f(x_l)$) is an express gradient highway; **Pre-LN** keeps normalization on the sub-layer on-ramps instead of blocking the highway.
+- **RMSNorm** removes mean subtraction and bias from LayerNorm, delivering strict scale invariance with half the parameters and faster GPU kernels.
+- Attention mixes information *across* tokens while the **FFN** computes nonlinearly *per* token; **SwiGLU** with $d_{\text{ff}} \approx \frac{8}{3}d$ matches a $4\times$ GELU MLP's parameter budget while adding multiplicative gating.
+- **GPT-2 scaled residual initialization** ($\sigma = 0.02 / \sqrt{2L}$ on `wo` and `w_down`) keeps residual-stream variance and per-layer gradients rock-steady at any depth $L$.
+- A complete modern **`MiniGPT`** combines RoPE, GQA, RMSNorm, SwiGLU, and optional **weight tying** (`lm_head.weight = tok_emb.weight`), starting at initial cross-entropy loss $\approx \ln V$.
+- Dense training compute follows the **$6ND$ FLOPs rule** (where SwiGLU FFNs represent 70%–78% of non-embedding cost); **Sparse MoE** routes each token to only the top-$k$ experts with a **load-balancing auxiliary loss**, scaling total capacity without multiplying active FLOPs.
+
+## Self-check questions
+
+**Q1.** Why does adding a residual connection $x_{l+1} = x_l + f_l(x_l)$ prevent gradients from vanishing across a 16-layer stack?
+
+<details>
+<summary>Answer</summary>
+
+During backpropagation, $\partial x_{l+1} / \partial x_l = I + \partial f_l / \partial x_l$. Even if the sub-layer Jacobians are small, the identity term $I$ passes the top-level gradient directly back to early layers without exponential attenuation.
+
+</details>
+
+**Q2.** What is the structural difference between Post-LN and Pre-LN, and why does Pre-LN need a final `norm_f` before the language-modeling head?
+
+<details>
+<summary>Answer</summary>
+
+Post-LN computes $\operatorname{Norm}(x + f(x))$ on the main highway, whereas Pre-LN computes $x + f(\operatorname{Norm}(x))$ inside each branch. Because Pre-LN never normalizes the residual highway itself inside the blocks, a final `norm_f` is required right before `lm_head` so output logits see well-scaled activations.
+
+</details>
+
+**Q3.** How does RMSNorm differ mathematically from LayerNorm, and which invariance property does it drop?
+
+<details>
+<summary>Answer</summary>
+
+RMSNorm divides by $\sqrt{\frac{1}{d}\sum_i x_i^2 + \varepsilon}$ and multiplies by a learned gain $\gamma$, omitting both mean subtraction ($\mu$) and the learned bias ($\beta$). It keeps **scale invariance** ($\operatorname{RMSNorm}(cx) = \operatorname{RMSNorm}(x)$ for $c \gt 0$) but drops **shift invariance** ($\operatorname{RMSNorm}(x + b) \ne \operatorname{RMSNorm}(x)$).
+
+</details>
+
+**Q4.** Why can't a Transformer replace its feed-forward network (FFN) with extra attention layers of equal parameter count?
+
+<details>
+<summary>Answer</summary>
+
+Self-attention primarily performs a linear convex combination of value vectors *across* token positions, whereas the FFN applies a high-dimensional nonlinear transformation independently *per* token. Without the FFN's per-token nonlinearity and wide hidden expansion, representation power and factual capacity degrade sharply.
+
+</details>
+
+**Q5.** Why do Llama-style architectures set the SwiGLU hidden size to roughly $\frac{8}{3}d$ instead of $4d$?
+
+<details>
+<summary>Answer</summary>
+
+A standard $4\times$ GELU MLP has 2 weight matrices ($2 \cdot d \cdot 4d = 8d^2$ parameters), while SwiGLU has 3 weight matrices (`w_gate`, `w_up`, `w_down`, totaling $3 \cdot d \cdot d_{\text{ff}}$ parameters). Setting $d_{\text{ff}} = \frac{8}{3}d$ matches the $8d^2$ budget exactly ($3 \cdot \frac{8}{3}d^2 = 8d^2$).
+
+</details>
+
+**Q6.** In a 24-layer Transformer, what initial weight standard deviation does GPT-2 scaled residual initialization assign to `attn.wo` and `ffn.w_down`, and why?
+
+<details>
+<summary>Answer</summary>
+
+It uses $\sigma = 0.02 / \sqrt{2 \times 24} = 0.02 / \sqrt{48} \approx 0.00289$. Because $2L = 48$ residual branches add into the highway, scaling each branch's output projection by $1/\sqrt{2L}$ scales its variance contribution by $1/(2L)$, keeping total residual variance constant as depth grows.
+
+</details>
+
+**Q7.** What is weight tying in a decoder-only language model, and how many parameters does it save for vocabulary size $V = 32{,}000$ and embedding width $d = 2{,}048$?
+
+<details>
+<summary>Answer</summary>
+
+Weight tying points `lm_head.weight` to the exact same matrix as `tok_emb.weight`. It saves $V \times d = 32{,}000 \times 2{,}048 = 65{,}536{,}000$ (~65.5M) parameters.
+
+</details>
+
+**Q8.** Where does the factor of `6` in the $6ND$ training FLOPs rule come from?
+
+<details>
+<summary>Answer</summary>
+
+Each matrix multiply with $N$ parameters requires $2N$ FLOPs per token in the forward pass (one multiply + one add per weight), plus $4N$ FLOPs per token in the backward pass ($2N$ for activation gradients and $2N$ for weight gradients), totaling $6N$ FLOPs per token or $6ND$ across $D$ tokens.
+
+</details>
+
+**Q9.** In an 8-expert Top-2 MoE layer, why does the forward compute cost roughly 25% of an equally large dense FFN rather than 100%?
+
+<details>
+<summary>Answer</summary>
+
+For each token, the sparse router selects only $k = 2$ of the $E = 8$ experts (`2 / 8 = 25%`) and skips the remaining 6 experts completely, so only 2 experts' weights are active per token.
+
+</details>
+
+**Q10.** What is router collapse in MoE training, and how does the Switch load-balancing loss $\mathcal{L}_{\text{aux}} = E \sum_{e=1}^E f_e P_e$ prevent it?
+
+<details>
+<summary>Answer</summary>
+
+Router collapse occurs when a positive feedback loop sends almost all tokens to 1 or 2 experts while starving the rest. Because $\mathcal{L}_{\text{aux}}$ is minimized at `1.0` when token dispatch fractions $f_e$ and average router probabilities $P_e$ are both uniform ($1/E$), any concentration onto a single expert increases $\mathcal{L}_{\text{aux}}$ and creates gradients pushing traffic toward underused experts.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m56" />
+
+## Next steps
+
+- Reinforce RMSNorm, Pre-LN stability, SwiGLU sizing, `MiniGPT` wiring, and `TopKMoE` routing in [56. Exercises](/llms/56-transformer-and-gpt-architecture/exercises/).
+- Build the configurable *Modern MiniGPT & MoE Architecture Bench* in [56. Mini-project](/llms/56-transformer-and-gpt-architecture/project/).
+- Keep every block formula, tensor shape, and $6ND$ rule handy in [56. Cheat sheet](/llms/56-transformer-and-gpt-architecture/cheatsheet/).
+- Train your `MiniGPT`, add an incremental KV-cache, and implement sampling decoders in [57. Pre-training, KV-cache and decoding](/llms/57-pretraining-and-decoding/).

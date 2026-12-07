@@ -1,0 +1,1274 @@
+---
+title: "49. Probability distributions and Bayesian statistics"
+description: Master probability axioms, joint distributions, six key distribution families, Bayesian updating with conjugate priors, empirical Bayes shrinkage, MAP vs. MLE, and Metropolis–Hastings MCMC from scratch.
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ModuleProgress from '~/components/ModuleProgress.astro';
+import Figure from '~/components/Figure.astro';
+
+In [module 29](/data-analysis/29-statistics-and-probability/) you computed sample means, p-values, and bootstrap confidence intervals using Normal, Binomial, and Poisson models. Those tools answer one kind of question: *"If a fixed parameter had value $\theta_0$, how surprising is my sample?"* In practice, decision-makers almost always ask the reverse question: *"Given the data I just collected, how likely is it that the new checkout page beats the old one—and how much revenue do I risk losing if I ship it?"*
+
+This module builds the mathematical and computational engine for reasoning under uncertainty. You will expand your toolkit to six workhorse distribution families, learn how Bayes' rule turns prior knowledge and fresh data into full posterior distributions, shrink noisy small-sample product ratings with empirical Bayes, prove numerically why Ridge and Lasso regression are hidden Bayesian priors, and code a Metropolis–Hastings MCMC sampler from scratch in NumPy.
+
+## What you will learn
+
+- Apply the probability axioms, combinatorics, the law of total probability, joint/marginal/conditional distributions, and covariance matrices to real tabular datasets.
+- Choose and fit Exponential, Gamma, Beta, Log-normal, Negative Binomial, and Multinomial distributions—including fixing overdispersed daily order counts.
+- Contrast frequentist confidence intervals with Bayesian credible intervals and validate models using posterior predictive checks.
+- Perform closed-form sequential Bayesian updating with Beta–Binomial and Gamma–Poisson conjugate priors, compute $P(p_T \gt p_C)$ and expected loss, and apply empirical Bayes shrinkage to noisy ratings.
+- Prove analytically and numerically that MAP estimation with Gaussian and Laplace priors reproduces Ridge and Lasso regression.
+- Implement a Metropolis–Hastings MCMC sampler from scratch in NumPy for Bayesian logistic regression, diagnose convergence with trace plots, and verify posteriors against `statsmodels` MLE.
+
+## Prerequisites
+
+- Descriptive statistics, Normal/Binomial/Poisson models, and hypothesis testing: [29. Statistics and probability](/data-analysis/29-statistics-and-probability/).
+- Derivatives, gradients, log-likelihood optimization, and integration: [47. Calculus for machine learning](/foundations-deep-dive/47-calculus-for-ml/).
+- NumPy arrays and linear algebra basics: [23. NumPy](/data-analysis/23-numpy/) and [46. Linear algebra in depth](/foundations-deep-dive/46-linear-algebra-in-depth/).
+- The course datasets `data/sales.csv`, `data/ab_test.csv`, `data/reviews.csv`, `data/products.csv`, `data/houses.csv`, and `data/customers.csv`, documented in the [data dictionary](/start-here/data-dictionary/).
+
+## Concepts
+
+Start with one setup block for the lesson page. It configures compact printing and loads the six course tables used across the concepts and worked examples.
+
+```python
+import math
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+from scipy import optimize, stats
+from sklearn.linear_model import Lasso, Ridge
+
+np.set_printoptions(precision=4, suppress=True)
+pd.set_option("display.width", 100)
+pd.set_option("display.max_columns", 12)
+pd.set_option("display.precision", 3)
+
+sales = pd.read_csv("data/sales.csv")
+ab_test = pd.read_csv("data/ab_test.csv")
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+products = pd.read_csv("data/products.csv")
+houses = pd.read_csv("data/houses.csv")
+customers = pd.read_csv("data/customers.csv")
+```
+
+### Probability axioms, combinatorics and the law of total probability
+
+Before touching a single formula, ask yourself a concrete question: *Suppose desktop visitors convert at 13.2%, tablet visitors at 12.0%, and mobile visitors at 9.3%. Why is the overall conversion rate NOT the simple average $(13.2 + 12.0 + 9.3) / 3 = 11.5\%$?*
+
+Because the three device groups do not have equal traffic. Probability theory formalizes this exact weighting—and every rule in this module—from just three foundations laid down by Andrei Kolmogorov.
+
+A random experiment defines a **sample space** $\Omega$ (the set of all mutually exclusive outcomes) and events $A \subseteq \Omega$. Any valid probability function $P$ satisfies three axioms:
+
+1. **Non-negativity:** $P(A) \ge 0$ for every event $A$.
+2. **Normalization:** $P(\Omega) = 1$.
+3. **Countable additivity:** If events $A_1, A_2, \dots$ are mutually exclusive ($A_i \cap A_j = \emptyset$), then $P(\bigcup_i A_i) = \sum_i P(A_i)$.
+
+From these three axioms follow the complement rule $P(A^c) = 1 - P(A)$, inclusion–exclusion $P(A \cup B) = P(A) + P(B) - P(A \cap B)$, and **combinatorics** for counting equally likely outcomes:
+
+- **Permutations** (order matters): choosing and ordering $k$ items from $n$ gives $P(n, k) = \frac{n!}{(n - k)!}$ (`math.perm(n, k)`).
+- **Combinations** (order does not matter): choosing $k$ items from $n$ gives $\binom{n}{k} = \frac{n!}{k!(n - k)!}$ (`math.comb(n, k)`).
+
+When you know event $B$ occurred with $P(B) \gt 0$, the **conditional probability** of $A$ given $B$ shrinks the sample space to $B$:
+
+$$
+P(A \mid B) = \frac{P(A \cap B)}{P(B)} \quad \Longrightarrow \quad P(A \cap B) = P(A \mid B)\,P(B)
+$$
+
+If events $B_1, \dots, B_K$ partition the entire sample space (mutually exclusive and covering every outcome, like `desktop`, `mobile`, `tablet`), the **law of total probability** reconstructs $P(A)$ by weighting each slice by its traffic share:
+
+$$
+P(A) = \sum_{k=1}^{K} P(A \mid B_k)\,P(B_k)
+$$
+
+<Aside type="tip" title="Pause and predict">
+In `data/ab_test.csv`, more than half of all users are on mobile, where conversion is lowest. Before running any code, predict: will the overall conversion rate lie above or below the unweighted device average of 11.5%? And if a random buyer just completed checkout, is that buyer more likely to have used mobile or desktop?
+</Aside>
+
+### Joint, marginal, conditional distributions and covariance matrices
+
+A single variable's distribution tells you how one column behaves in isolation. Real datasets have coupled columns: device type and conversion, or square footage, bedrooms, and house price.
+
+- A **joint distribution** $P(X = x, Y = y)$ (or joint density $f(x, y)$) gives the probability that $X$ and $Y$ occur together.
+- A **marginal distribution** $P(X = x) = \sum_y P(X = x, Y = y)$ sums (or integrates) out the other variable—literally reading the row or column totals in the margins of a contingency table.
+- A **conditional distribution** $P(Y = y \mid X = x) = P(X = x, Y = y) / P(X = x)$ slices a single row of the joint table and renormalizes it to sum to 1.
+
+Two variables are **independent** if and only if $P(X, Y) = P(X)\,P(Y)$ everywhere—knowing $X$ never changes your distribution for $Y$.
+
+For continuous feature vectors $\mathbf{x} = (X_1, \dots, X_p)^\top$, pairwise linear coupling is captured by the **covariance matrix** $\Sigma \in \mathbb{R}^{p \times p}$:
+
+$$
+\Sigma_{ij} = \operatorname{Cov}(X_i, X_j) = \mathbb{E}\bigl[(X_i - \mu_i)(X_j - \mu_j)\bigr]
+$$
+
+Every diagonal entry $\Sigma_{ii} = \operatorname{Var}(X_i)$ is a feature variance, and every off-diagonal entry $\Sigma_{ij} = \Sigma_{ji}$ measures whether $X_i$ and $X_j$ tend to move together (positive) or in opposite directions (negative). Because covariance depends on units (square feet vs. kilometers), dividing by $\sigma_i \sigma_j$ produces the dimensionless **correlation matrix** $R_{ij} = \Sigma_{ij} / (\sigma_i \sigma_j) \in [-1, 1]$.
+
+### Six workhorse distribution families beyond Normal, Binomial and Poisson
+
+Why aren't Normal, Binomial, and Poisson enough? Ask what breaks in three everyday data tasks:
+
+1. You model daily order counts in `data/sales.csv` with a Poisson distribution, which forces $\operatorname{Var}(X) = \mathbb{E}[X]$. Yet the sample mean is 20.4 orders/day while the sample variance is 104.0—more than five times larger!
+2. You model buyer order revenue in `data/ab_test.csv` with a Normal distribution. A Normal puts nonzero probability on *negative* revenue and underestimates big right-tail orders.
+3. You want a probability distribution over an *unknown conversion rate* $p \in (0, 1)$, not over counts.
+
+Each physical process leaves a distinct mathematical fingerprint. Use this decision map to match the data-generating story to the right family:
+
+```mermaid
+flowchart TD
+    Q0["What kind of quantity are you modeling?"] --> D["Discrete counts / categories"]
+    Q0 --> C["Continuous measurement"]
+    D --> D1["Binary successes in n trials? -> Binomial"]
+    D --> D2["Counts across K mutually exclusive categories? -> Multinomial"]
+    D --> D3["Event counts per interval"]
+    D3 --> D4["Variance approx equals Mean -> Poisson"]
+    D3 --> D5["Variance much larger than Mean -> Negative Binomial"]
+    C --> C1["Bounded probability in (0, 1)? -> Beta"]
+    C --> C2["Strictly positive quantity"]
+    C2 --> C3["Wait time until next random event -> Exponential"]
+    C2 --> C4["Wait time for k events or rate prior -> Gamma"]
+    C2 --> C5["Product of many positive factors -> Log-normal"]
+```
+
+Here are the six families you will use constantly in statistical modeling and Bayesian inference:
+
+| Family | Support | Key parameters | Mean / Variance | Typical data-science use |
+|---|---|---|---|---|
+| **Exponential** | $x \ge 0$ | rate $\lambda \gt 0$ (SciPy: `scale=1/lam`) | $\frac{1}{\lambda}$, $\frac{1}{\lambda^2}$ | Time between incoming requests or orders; memoryless |
+| **Gamma** | $x \gt 0$ | shape $\alpha \gt 0$, rate $\beta \gt 0$ (`a=alpha, scale=1/beta`) | $\frac{\alpha}{\beta}$, $\frac{\alpha}{\beta^2}$ | Sum of $\alpha$ Exponential waits; conjugate prior for Poisson $\lambda$ |
+| **Beta** | $p \in (0, 1)$ | $\alpha \gt 0, \beta \gt 0$ (`a=alpha, b=beta`) | $\frac{\alpha}{\alpha+\beta}$, $\frac{\alpha\beta}{(\alpha+\beta)^2(\alpha+\beta+1)}$ | Distribution over probabilities (CTR, churn, conversion) |
+| **Log-normal** | $x \gt 0$ | log-mean $\mu$, log-sd $\sigma$ (`s=sigma, scale=exp(mu)`) | $e^{\mu+\sigma^2/2}$, $(e^{\sigma^2}-1)e^{2\mu+\sigma^2}$ | Buyer revenue, house prices, session lengths |
+| **Negative Binomial** | $k \in \{0, 1, \dots\}$ | dispersion $r \gt 0$, prob $q \in (0, 1)$ (`n=r, p=q`) | $\mu = \frac{r(1-q)}{q}$, $\mu + \frac{\mu^2}{r}$ | **Overdispersed** counts where variance exceeds mean |
+| **Multinomial** | $(k_1,\dots,k_K)$, $\sum k_j = n$ | trials $n$, probs $\mathbf{p}$ (`n=n, p=p`) | $np_j$, $np_j(1-p_j)$ | Multi-category counts (category shares, plan mix, word counts) |
+
+Notice two deep connections inside that table:
+
+- **Exponential is a special case of Gamma:** $\text{Gamma}(\alpha=1, \beta=\lambda) = \text{Exponential}(\lambda)$. The Exponential distribution is *memoryless*: $P(T \gt s + t \mid T \gt s) = P(T \gt t)$. If requests arrive as a Poisson process at rate $\lambda$, waiting 10 minutes already tells you nothing about how much longer you will wait.
+- **Negative Binomial is a Gamma–Poisson mixture:** When daily orders come from a Poisson process whose daily rate $\lambda_d$ itself fluctuates across days (weekends, seasons, promos) according to a Gamma distribution, the marginal count distribution is **Negative Binomial**! Its variance $\mu + \mu^2 / r$ strictly exceeds its mean $\mu$, solving **overdispersion** cleanly. As $r \to \infty$, $\mu^2/r \to 0$ and Negative Binomial collapses back to Poisson.
+
+<Aside type="tip" title="Pause and predict">
+Suppose you fit a Log-normal model to positive house prices or buyer revenue, with $\log X \sim \mathcal{N}(\mu, \sigma^2)$. What is the *median* of $X$ compared to its *mean*? Why is the mean always larger than the median whenever $\sigma \gt 0$?
+</Aside>
+
+Because $\log$ is strictly increasing, the median of $X$ is simply $e^\mu$, whereas the mean is $e^{\mu + \sigma^2 / 2} \gt e^\mu$—the long right tail pulls the mean upward while leaving the median untouched. In `data/ab_test.csv`, buyer revenue has median USD 35.03 and mean USD 42.36 for exactly this reason.
+
+### Frequentist vs. Bayesian inference: credible intervals and posterior predictive checks
+
+Why do statisticians split into two schools over the same data? Because they disagree on what can carry a probability distribution.
+
+- **Frequentist inference** treats the true parameter $\theta$ (say, the checkout conversion rate) as a *fixed, unknown constant* and treats the *data* $\mathcal{D}$ as random across hypothetical repeated experiments. A 95% **confidence interval** is a procedure: if you repeated the experiment infinitely many times, 95% of the constructed intervals would trap the fixed truth $\theta$. Once you compute a single interval like `[0.108, 0.125]`, strictly speaking it either contains $\theta$ or it does not—frequentism does not assign a probability to $\theta$ itself.
+- **Bayesian inference** treats uncertainty about $\theta$ directly with probability. You start with a **prior distribution** $p(\theta)$ encoding what you know before seeing the data, combine it with the **likelihood function** $p(\mathcal{D} \mid \theta)$ measuring how well each value of $\theta$ explains the observed data, and apply Bayes' rule to obtain the **posterior distribution** $p(\theta \mid \mathcal{D})$:
+
+$$
+p(\theta \mid \mathcal{D}) = \frac{p(\mathcal{D} \mid \theta)\,p(\theta)}{p(\mathcal{D})} \propto p(\mathcal{D} \mid \theta)\,p(\theta)
+$$
+
+Picture this like tracking wildlife in fresh snow:
+
+- The **prior** $p(\theta)$ is your map of the valley before stepping outside (where trails usually run).
+- The **likelihood** $p(\mathcal{D} \mid \theta)$ is the fresh set of footprints in the snow (which candidate trails could plausibly leave those exact tracks).
+- The **posterior** $p(\theta \mid \mathcal{D})$ is your updated map after blending your prior map with the new footprints.
+
+From the posterior, a 95% **credible interval** `[L, U]` means exactly what people *wish* a confidence interval meant:
+
+$$
+P(L \le \theta \le U \mid \mathcal{D}) = 0.95
+$$
+
+There is a 95% posterior probability—given the model, prior, and observed data—that $\theta$ lies between $L$ and $U$.
+
+```mermaid
+flowchart LR
+    P["Prior p(theta)<br/>Map before exploring"] --> B["Bayes' Rule<br/>Multiply & normalize"]
+    L["Likelihood p(D | theta)<br/>Footprints in the snow"] --> B
+    B --> Post["Posterior p(theta | D)<br/>Updated belief map"]
+    Post --> Next["Sequential Update:<br/>Becomes tomorrow's prior"]
+    Post --> PPC["Posterior Predictive Check:<br/>Simulate fake data D_rep"]
+    PPC -->|"Compare D_rep vs D"| Val{"Does model fit<br/>real data?"}
+```
+
+How do you know if your Bayesian model is any good? Run a **posterior predictive check** (PPC). Instead of plugging in a single point estimate $\hat{\theta}$, draw parameters $\theta^{(s)} \sim p(\theta \mid \mathcal{D})$ from the posterior, simulate a replicated dataset $\mathcal{D}_{\text{rep}}^{(s)} \sim p(\mathcal{D} \mid \theta^{(s)})$ for each draw, and check whether summary statistics of the real data (mean, variance, maximum, tail quantiles) sit comfortably inside the simulated predictive cloud. If the observed variance sits far outside every simulated replication—as happens when you fit a Poisson model to overdispersed daily orders—the posterior predictive check catches the misspecification immediately.
+
+### Conjugate priors and sequential updating: Beta–Binomial and Gamma–Poisson
+
+Looking at Bayes' rule, the scary part is the denominator $p(\mathcal{D}) = \int p(\mathcal{D} \mid \theta)\,p(\theta)\,d\theta$, which can be an ugly high-dimensional integral. For special likelihood–prior pairs called **conjugate priors**, the algebra cancels cleanly so the posterior lands in the *exact same distribution family* as the prior—no integration required.
+
+#### Beta–Binomial (proportions and A/B tests)
+
+Suppose a checkout page converts with unknown probability $p \in (0, 1)$, and you observe $k$ conversions out of $n$ visitors: $k \mid p \sim \text{Binomial}(n, p)$. Place a $\text{Beta}(\alpha_0, \beta_0)$ prior on $p$:
+
+$$
+p(p) \propto p^{\alpha_0 - 1}(1 - p)^{\beta_0 - 1}, \qquad p(k \mid p) \propto p^k (1 - p)^{n - k}
+$$
+
+Multiply them together:
+
+$$
+p(p \mid k, n) \propto p^{(\alpha_0 + k) - 1}(1 - p)^{(\beta_0 + n - k) - 1} \;\Longrightarrow\; p \mid k, n \sim \text{Beta}(\alpha_0 + k,\; \beta_0 + n - k)
+$$
+
+You can read $\alpha_0$ and $\beta_0$ directly as **pseudo-counts**: starting with $\text{Beta}(1, 1)$ (uniform on $(0, 1)$) acts like 1 prior success and 1 prior failure. Every new conversion increments $\alpha$ by 1; every non-conversion increments $\beta$ by 1. Even better, **sequential updating** is order-invariant: updating after batch 1 and using that posterior as the prior for batch 2 yields the *exact same posterior* as updating on all data at once!
+
+Once you have posteriors $p_C \sim \text{Beta}(\alpha_C, \beta_C)$ for control and $p_T \sim \text{Beta}(\alpha_T, \beta_T)$ for treatment, drawing $S = 100{,}000$ independent samples from each posterior immediately answers executive questions that p-values cannot:
+
+- **Probability treatment wins:** $P(p_T \gt p_C \mid \mathcal{D}) \approx \frac{1}{S}\sum_s \mathbb{I}(p_T^{(s)} \gt p_C^{(s)})$.
+- **Expected loss of shipping treatment:** $\mathbb{E}[\max(p_C - p_T, 0) \mid \mathcal{D}]$—the average conversion-rate regret if control is actually better.
+
+#### Gamma–Poisson (event rates)
+
+Suppose a store receives $k_1, \dots, k_n$ daily orders, each modeled as $k_i \mid \lambda \sim \text{Poisson}(\lambda)$. Place a $\text{Gamma}(\alpha_0, \beta_0)$ prior (shape $\alpha_0$, rate $\beta_0$) on the daily rate $\lambda$:
+
+$$
+p(\lambda) \propto \lambda^{\alpha_0 - 1} e^{-\beta_0 \lambda}, \qquad p(k_1, \dots, k_n \mid \lambda) \propto \lambda^{\sum k_i} e^{-n\lambda}
+$$
+
+Multiplying prior and likelihood gives:
+
+$$
+\lambda \mid k_1, \dots, k_n \sim \text{Gamma}\!\left(\alpha_0 + \sum_{i=1}^n k_i,\; \beta_0 + n\right)
+$$
+
+Here $\alpha_0$ is your prior pseudo-orders and $\beta_0$ is your prior pseudo-days! Its posterior mean is $\frac{\alpha_0 + \sum k_i}{\beta_0 + n}$, a weighted average of your prior rate $\alpha_0 / \beta_0$ and the observed sample mean $\bar{k}$.
+
+<Aside type="tip" title="Pause and predict">
+Suppose Store S12 just opened and had 0 orders on Day 1. What does the pure maximum-likelihood estimate say its daily order rate is? If instead you start with a $\text{Gamma}(\alpha_0=10, \beta_0=10)$ prior (prior rate 1.0 order/day worth 10 days of experience), what is the posterior mean after 0 orders on Day 1?
+</Aside>
+
+MLE predicts $\hat{\lambda} = 0$ (claiming the store will *never* sell an item!), whereas the Gamma–Poisson posterior calmly shifts from $10/10 = 1.00$ to $10/11 = 0.91$ orders/day.
+
+### Empirical Bayes shrinkage: borrowing strength across groups
+
+Imagine sorting an online catalog by raw average star rating. A brand-new item with 3 five-star reviews sits at `5.00`, beating a beloved bestseller with 200 reviews averaging `4.75`. Should you really promote the 3-review item to #1?
+
+In a pure Bayesian model, you choose a prior by hand. In **empirical Bayes**, you estimate the prior hyperparameters directly from the *pooled population* of all items, then update each item individually! Think of empirical Bayes shrinkage as pulling noisy, flickering small-sample stars gently toward the catalog average—while barely nudging steady, heavily reviewed items.
+
+Consider a Normal–Normal hierarchical model for product ratings:
+
+- Each product $j$ has a true mean rating $\theta_j \sim \mathcal{N}(\mu_0, \tau^2)$, drawn from the catalog population with grand mean $\mu_0$ and between-product variance $\tau^2$.
+- Individual review ratings for product $j$ fluctuate around $\theta_j$ with within-product variance $\sigma^2$, so the sample mean $\bar{y}_j$ of $n_j$ reviews has sampling variance $\sigma^2 / n_j$.
+
+By Bayes' rule, product $j$'s posterior mean is a **precision-weighted average** of its own sample mean $\bar{y}_j$ and the catalog mean $\mu_0$:
+
+$$
+\hat{\theta}_j^{\text{EB}} = \frac{\frac{n_j}{\sigma^2}\,\bar{y}_j + \frac{1}{\tau^2}\,\mu_0}{\frac{n_j}{\sigma^2} + \frac{1}{\tau^2}} = w_j\,\bar{y}_j + (1 - w_j)\,\mu_0, \qquad w_j = \frac{n_j}{n_j + m_0}, \quad m_0 = \frac{\sigma^2}{\tau^2}
+$$
+
+Look at the beauty of $m_0 = \sigma^2 / \tau^2$: it acts as the **effective number of prior pseudo-reviews**!
+
+- When $n_j \ll m_0$ (few reviews), $w_j$ is small and $\hat{\theta}_j^{\text{EB}}$ shrinks strongly toward $\mu_0$.
+- When $n_j \gg m_0$ (many reviews), $w_j \to 1$ and the product's own data dominates.
+- You estimate $\mu_0$ from the pooled mean, $\sigma^2$ from the within-product rating variance, and $\tau^2$ by subtracting average sampling noise from the variance of product means: $\hat{\tau}^2 = \max\bigl(\operatorname{Var}(\bar{y}_j) - \operatorname{mean}(\sigma^2 / n_j),\; 0\bigr)$.
+
+### MLE vs. MAP estimation: why Ridge and Lasso are hidden Bayesian priors
+
+Wait—if you already used Ridge and Lasso regression in earlier modules, did you know you were secretly doing Bayesian inference?
+
+- **Maximum Likelihood Estimation (MLE)** picks the parameter vector $\mathbf{w}$ that maximizes the log-likelihood alone:
+
+$$
+\hat{\mathbf{w}}_{\text{MLE}} = \arg\max_{\mathbf{w}} \log p(\mathcal{D} \mid \mathbf{w})
+$$
+
+- **Maximum a Posteriori (MAP) estimation** picks the single mode (highest peak) of the posterior distribution. Because $\log$ is monotone and $p(\mathcal{D})$ does not depend on $\mathbf{w}$:
+
+$$
+\hat{\mathbf{w}}_{\text{MAP}} = \arg\max_{\mathbf{w}} \bigl[\log p(\mathcal{D} \mid \mathbf{w}) + \log p(\mathbf{w})\bigr] = \arg\min_{\mathbf{w}} \bigl[-\log p(\mathcal{D} \mid \mathbf{w}) - \log p(\mathbf{w})\bigr]
+$$
+
+Now plug in a Gaussian linear regression likelihood $y_i \mid \mathbf{x}_i, \mathbf{w} \sim \mathcal{N}(\mathbf{x}_i^\top \mathbf{w}, \sigma^2)$ and try two priors on the weights $\mathbf{w}$:
+
+1. **Zero-mean Gaussian prior** $w_j \sim \mathcal{N}(0, \tau^2)$:
+   Its negative log-prior is $\frac{1}{2\tau^2} \lVert \mathbf{w} \rVert_2^2 + \text{const}$. Minimizing the negative log-posterior becomes:
+
+   $$
+   \min_{\mathbf{w}} \; \frac{1}{2\sigma^2}\lVert \mathbf{y} - X\mathbf{w} \rVert_2^2 + \frac{1}{2\tau^2}\lVert \mathbf{w} \rVert_2^2 \;\Longleftrightarrow\; \min_{\mathbf{w}} \; \lVert \mathbf{y} - X\mathbf{w} \rVert_2^2 + \lambda \lVert \mathbf{w} \rVert_2^2, \quad \lambda = \frac{\sigma^2}{\tau^2}
+   $$
+
+   That is **Ridge regression**! A tighter prior (smaller $\tau$) means a larger Ridge penalty $\lambda$.
+
+2. **Zero-mean Laplace prior** $w_j \sim \text{Laplace}(0, b)$ with density $\frac{1}{2b}\exp(-\lvert w_j \rvert / b)$:
+   Its negative log-prior is $\frac{1}{b} \lVert \mathbf{w} \rVert_1 + \text{const}$. Minimizing the negative log-posterior becomes:
+
+   $$
+   \min_{\mathbf{w}} \; \frac{1}{2\sigma^2}\lVert \mathbf{y} - X\mathbf{w} \rVert_2^2 + \frac{1}{b}\lVert \mathbf{w} \rVert_1 \;\Longleftrightarrow\; \min_{\mathbf{w}} \; \frac{1}{2n}\lVert \mathbf{y} - X\mathbf{w} \rVert_2^2 + \alpha \lVert \mathbf{w} \rVert_1, \quad \alpha = \frac{\sigma^2}{n\,b}
+   $$
+
+   That is **Lasso regression** (matching `sklearn.linear_model.Lasso(alpha=...)`)! Because the Laplace density has a sharp tent-like peak at zero, its MAP mode snaps weak coefficients to **exact zero**.
+
+<Aside type="tip" title="Pause and predict">
+MAP gives you a single vector $\hat{\mathbf{w}}_{\text{MAP}}$ rather than a full posterior distribution. When you double the dataset size $n$ while holding the prior fixed, what happens to the influence of the prior on $\hat{\mathbf{w}}_{\text{MAP}}$? What information does MAP still throw away compared to full Bayesian inference?
+</Aside>
+
+As $n$ grows, the log-likelihood term scales like $O(n)$ while the log-prior stays $O(1)$, so MAP converges toward MLE. Still, MAP returns only the *peak* of the posterior mountain—it discards the *width*, skew, and parameter correlations around that peak. To capture full uncertainty for non-conjugate models like logistic regression, we need MCMC.
+
+### MCMC from scratch: the Metropolis–Hastings algorithm
+
+Try multiplying a logistic regression likelihood $\prod_i \sigma(\mathbf{x}_i^\top \boldsymbol{\beta})^{y_i}(1 - \sigma(\mathbf{x}_i^\top \boldsymbol{\beta}))^{1 - y_i}$ by a Gaussian prior $p(\boldsymbol{\beta}) = \mathcal{N}(\mathbf{0}, \tau^2 I)$. No algebraic cancellation occurs! There is no conjugate family, and in $p = 5$ or $p = 50$ dimensions, evaluating the normalizing integral $p(\mathcal{D}) = \int p(\mathcal{D} \mid \boldsymbol{\beta})\,p(\boldsymbol{\beta})\,d\boldsymbol{\beta}$ on a grid is computationally impossible.
+
+**Markov chain Monte Carlo (MCMC)** solves this with a brilliant trick: you never need the normalizing constant $p(\mathcal{D})$ if you only ever compare *ratios* of unnormalized posterior densities $\tilde{p}(\boldsymbol{\beta}) = p(\mathcal{D} \mid \boldsymbol{\beta})\,p(\boldsymbol{\beta})$, because $p(\mathcal{D})$ cancels in $\tilde{p}(\boldsymbol{\beta}^*) / \tilde{p}(\boldsymbol{\beta}^{(t)})$!
+
+Picture the **Metropolis–Hastings algorithm** as a careful mountain explorer mapping a foggy ridge whose elevation is $\tilde{p}(\boldsymbol{\beta})$:
+
+1. Start at an initial guess $\boldsymbol{\beta}^{(0)}$.
+2. At step $t$, propose a nearby candidate $\boldsymbol{\beta}^* = \boldsymbol{\beta}^{(t)} + \boldsymbol{\epsilon}$, where $\boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, s^2 I)$ (a symmetric Gaussian random-walk proposal with step scale $s$).
+3. Compute the log acceptance ratio (always work in log-space to avoid numerical underflow!):
+
+   $$
+   \log \alpha = \log \tilde{p}(\boldsymbol{\beta}^*) - \log \tilde{p}(\boldsymbol{\beta}^{(t)})
+   $$
+
+4. Draw $u \sim \text{Uniform}(0, 1)$. If $\log u \lt \log \alpha$, accept the move ($\boldsymbol{\beta}^{(t+1)} = \boldsymbol{\beta}^*$); otherwise stay put ($\boldsymbol{\beta}^{(t+1)} = \boldsymbol{\beta}^{(t)}$).
+
+Look at what Step 4 does:
+
+- **Uphill moves** ($\tilde{p}(\boldsymbol{\beta}^*) \ge \tilde{p}(\boldsymbol{\beta}^{(t)})$) are *always* accepted ($\log \alpha \ge 0 \gt \log u$).
+- **Downhill moves** are accepted with probability $\tilde{p}(\boldsymbol{\beta}^*) / \tilde{p}(\boldsymbol{\beta}^{(t)})$—so the explorer spends most of its time on high-altitude ridges while still descending into valleys proportionally to their height, mapping the *entire* posterior distribution rather than freezing at the peak!
+
+Three practical diagnostics keep every Metropolis–Hastings chain healthy:
+
+- **Burn-in:** Discard the early iterations (say, the first 20–30%) while the explorer climbs from the arbitrary starting point up to the high-posterior region.
+- **Proposal step scale ($s$) & acceptance rate:** If $s$ is tiny, almost every proposal is accepted (&gt; 80%) but the chain crawls like a snail. If $s$ is huge, proposals jump off the cliff and get rejected (&lt; 5%), leaving the chain stuck in flat plateaus. For multi-parameter Gaussian targets, aim for roughly **20%–40% acceptance**.
+- **Trace plots:** Plot $\beta_j^{(t)}$ against iteration $t$. A well-mixed chain looks like a flat "fuzzy caterpillar" with no upward/downward drift and no long flat stalls.
+
+## Worked examples
+
+### Example 1 — Law of total probability, joint distributions and covariance matrices
+
+**Goal:** Verify the law of total probability and Bayes' rule on `data/ab_test.csv`, then inspect the covariance and correlation matrix of numeric house features in `data/houses.csv`.
+
+#### Step 1 — Build the joint, marginal and conditional tables for device and conversion
+
+Compute the exact joint probability table $P(\text{device}, \text{converted})$ using `pd.crosstab(..., normalize="all")`, extract marginals, and verify the law of total probability.
+
+```python
+joint = pd.crosstab(ab_test["device"], ab_test["converted"], normalize="all")
+p_device = joint.sum(axis=1)
+p_conv_given_device = joint[1] / p_device
+p_conv_total = float((p_conv_given_device * p_device).sum())
+
+print("Joint P(device, converted):")
+print(joint.round(4))
+print(f"\nLaw of total probability P(converted): {p_conv_total:.4f}")
+print(f"Direct sample conversion rate:         {ab_test['converted'].mean():.4f}")
+print(f"Unweighted mean of device rates:       {p_conv_given_device.mean():.4f}")
+```
+
+```text title="Output"
+Joint P(device, converted):
+converted      0      1
+device
+desktop    0.297  0.045
+mobile     0.506  0.052
+tablet     0.088  0.012
+
+Law of total probability P(converted): 0.1089
+Direct sample conversion rate:         0.1089
+Unweighted mean of device rates:       0.1149
+```
+
+The law of total probability matches the direct overall conversion rate (`0.1089`) to the last decimal—below the unweighted average (`0.1149`) because mobile accounts for 55.8% of traffic.
+
+#### Step 2 — Invert the conditional probability with Bayes' rule
+
+If a user converted, what is the probability they came from mobile vs. desktop? Use Bayes' rule $P(\text{device} \mid \text{converted}) = P(\text{converted} \mid \text{device})\,P(\text{device}) / P(\text{converted})$.
+
+```python
+p_device_given_conv = (p_conv_given_device * p_device) / p_conv_total
+print("Posterior device mix among buyers P(device | converted=1):")
+print(p_device_given_conv.round(4))
+```
+
+```text title="Output"
+Posterior device mix among buyers P(device | converted=1):
+device
+desktop    0.417
+mobile     0.474
+tablet     0.109
+dtype: float64
+```
+
+Even though desktop has the highest conversion rate (13.2% vs. 9.3% on mobile), a randomly picked buyer is still **more likely to be on mobile (47.4%) than desktop (41.7%)** because the mobile prior traffic share is so much larger! That is the base-rate effect of Bayes' rule in action.
+
+#### Step 3 — Compute covariance and correlation matrices on housing features
+
+Inspect how `sqft`, `bedrooms`, `distance_to_center_km`, and `log_price` co-vary in `data/houses.csv`.
+
+```python
+h_sub = houses[["sqft", "bedrooms", "distance_to_center_km"]].copy()
+h_sub["log_price"] = np.log(houses["price"])
+cov_mat = h_sub.cov()
+corr_mat = h_sub.corr()
+
+print("Covariance matrix:")
+print(cov_mat.round(2))
+print("\nCorrelation matrix:")
+print(corr_mat.round(3))
+```
+
+```text title="Output"
+Covariance matrix:
+                            sqft  bedrooms  distance_to_center_km  log_price
+sqft                   506872.28    771.95                 381.04     270.62
+bedrooms                  771.95      1.62                   0.59       0.42
+distance_to_center_km     381.04      0.59                  27.02      -0.65
+log_price                 270.62      0.42                  -0.65       0.28
+
+Correlation matrix:
+                        sqft  bedrooms  distance_to_center_km  log_price
+sqft                   1.000     0.851                  0.103      0.725
+bedrooms               0.851     1.000                  0.089      0.629
+distance_to_center_km  0.103     0.089                  1.000     -0.239
+log_price              0.725     0.629                 -0.239      1.000
+```
+
+Notice how `sqft`'s raw variance (`506,872`) dwarfs `log_price`'s variance (`0.28`), making raw covariances hard to compare by eye. Standardizing to the correlation matrix immediately reveals strong positive coupling between `sqft` and `bedrooms` (`0.851`) and `sqft` and `log_price` (`0.725`).
+
+**Common mistakes:**
+
+- Averaging conditional rates without weighting by the prior traffic shares $P(B_k)$.
+- Confusing $P(\text{converted} \mid \text{mobile})$ (`0.0925`) with $P(\text{mobile} \mid \text{converted})$ (`0.4738`)—the prosecutor's fallacy.
+
+---
+
+### Example 2 — Fixing overdispersed daily orders with Negative Binomial and modeling buyer revenue as Log-normal
+
+**Goal:** Show why a Poisson distribution fails on overdispersed daily order counts in `data/sales.csv`, fit a Negative Binomial model instead, and verify a Log-normal fit to buyer revenue in `data/ab_test.csv`.
+
+#### Step 1 — Measure overdispersion and fit Poisson vs. Negative Binomial
+
+Aggregate unique orders per day across all 731 days of `data/sales.csv`, compute the variance-to-mean ratio, and fit both Poisson (MLE $\hat{\lambda} = \bar{k}$) and Negative Binomial (by maximizing log-likelihood with `scipy.optimize.minimize`).
+
+```python
+daily_orders = sales.groupby("order_date")["order_id"].nunique().to_numpy()
+mean_ord = float(daily_orders.mean())
+var_ord = float(daily_orders.var(ddof=1))
+
+# Poisson MLE
+ll_pois = float(stats.poisson.logpmf(daily_orders, mu=mean_ord).sum())
+
+# Negative Binomial MLE: parameterize with log(r) for positivity; q = r / (r + mu)
+def neg_ll_nb(log_r: np.ndarray) -> float:
+    r = float(np.exp(log_r[0]))
+    q = r / (r + mean_ord)
+    return float(-stats.nbinom.logpmf(daily_orders, n=r, p=q).sum())
+
+res_nb = optimize.minimize(neg_ll_nb, x0=np.array([np.log(5.0)]), method="BFGS")
+r_hat = float(np.exp(res_nb.x[0]))
+q_hat = r_hat / (r_hat + mean_ord)
+ll_nb = -float(res_nb.fun)
+
+print(f"Daily orders: n={len(daily_orders)}, mean={mean_ord:.2f}, var={var_ord:.2f}")
+print(f"Dispersion ratio (var / mean): {var_ord / mean_ord:.2f}")
+print(f"Poisson log-likelihood:        {ll_pois:.1f}  (AIC={2 - 2 * ll_pois:.1f})")
+print(f"NegBin MLE: r={r_hat:.2f}, q={q_hat:.3f}")
+print(f"NegBin  log-likelihood:        {ll_nb:.1f}  (AIC={4 - 2 * ll_nb:.1f})")
+```
+
+```text title="Output"
+Daily orders: n=731, mean=20.35, var=104.04
+Dispersion ratio (var / mean): 5.11
+Poisson log-likelihood:        -3227.3  (AIC=6456.6)
+NegBin MLE: r=7.24, q=0.263
+NegBin  log-likelihood:        -2582.6  (AIC=5169.2)
+```
+
+The dispersion ratio is `5.11`—daily orders are heavily overdispersed because of growth, weekday/weekend cycles, and promotional spikes. Adding just one dispersion parameter $r = 7.24$ improves log-likelihood by more than 640 log-units (dropping AIC by nearly 1,290 points!).
+
+#### Step 2 — Visualize Poisson vs. Negative Binomial on the daily orders histogram
+
+Plot the empirical distribution of daily order counts overlaid with both fitted PMFs so the variance mismatch jumps off the page.
+
+```python
+k_grid = np.arange(0, int(daily_orders.max()) + 1)
+pois_pmf = stats.poisson.pmf(k_grid, mu=mean_ord)
+nb_pmf = stats.nbinom.pmf(k_grid, n=r_hat, p=q_hat)
+
+fig, ax = plt.subplots(figsize=(7.5, 4.0))
+ax.hist(
+    daily_orders,
+    bins=np.arange(0, 72, 2),
+    density=True,
+    alpha=0.45,
+    color="steelblue",
+    edgecolor="white",
+    label="Observed daily orders (731 days)",
+)
+ax.plot(k_grid[:72], pois_pmf[:72], "--", color="crimson", lw=2, label="Poisson fit")
+ax.plot(
+    k_grid[:72],
+    nb_pmf[:72],
+    color="darkgreen",
+    lw=2.5,
+    label=f"Negative Binomial fit (r={r_hat:.2f})",
+)
+ax.set_xlabel("Unique orders per day")
+ax.set_ylabel("Density / probability")
+ax.set_title("Daily orders in sales.csv: Poisson underestimates spread; NegBin fits")
+ax.legend()
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/49-probability-and-bayesian-statistics/index/fig-01.png" alt="Histogram of daily unique order counts in sales.csv ranging from about 5 to over 60 with a long right tail; the dashed crimson Poisson curve is far too tall and narrow around 20, whereas the solid green Negative Binomial curve closely matches both the peak and the right tail." caption="Overdispersed daily orders in sales.csv (variance/mean = 5.11) compared against fitted Poisson and Negative Binomial PMFs." />
+
+Look at that crimson dashed curve: the Poisson model claims days with more than 35 orders essentially never happen, yet real promotional and peak-season days regularly exceed 40–60 orders. The Negative Binomial captures both the wider body and the heavy right tail.
+
+#### Step 3 — Fit Log-normal to buyer revenue and Multinomial to category mix
+
+Check buyer revenue in `data/ab_test.csv` on the log scale, and compute the exact Multinomial log-probability for a random sample of 100 sales lines across categories.
+
+```python
+buyers_rev = ab_test.loc[ab_test["converted"] == 1, "revenue"].to_numpy()
+log_rev = np.log(buyers_rev)
+mu_hat = float(log_rev.mean())
+sigma_hat = float(log_rev.std(ddof=1))
+
+ln_dist = stats.lognorm(s=sigma_hat, scale=np.exp(mu_hat))
+ks_stat, ks_p = stats.kstest(buyers_rev, ln_dist.cdf)
+
+print(f"Log-normal fit: mu={mu_hat:.3f}, sigma={sigma_hat:.3f}")
+print(
+    f"Empirical median={np.median(buyers_rev):.2f}, "
+    f"model median={ln_dist.median():.2f}"
+)
+print(f"Empirical mean  ={buyers_rev.mean():.2f}, model mean  ={ln_dist.mean():.2f}")
+print(f"KS goodness-of-fit p-value: {ks_p:.3f}")
+
+# Multinomial category probabilities from sales.csv
+cat_probs = sales["category"].value_counts(normalize=True).sort_index()
+sample_counts = np.array([15, 13, 20, 19, 16, 17])  # sums to 100 lines
+p_multi = float(stats.multinomial.pmf(sample_counts, n=100, p=cat_probs.to_numpy()))
+print(f"\nMultinomial categories: {list(cat_probs.index)}")
+print(f"Category probs:         {np.round(cat_probs.to_numpy(), 3)}")
+print(f"P(sample_counts | n=100): {p_multi:.6e}")
+```
+
+```text title="Output"
+Log-normal fit: mu=3.541, sigma=0.643
+Empirical median=35.03, model median=34.50
+Empirical mean  =42.36, model mean  =42.42
+KS goodness-of-fit p-value: 0.974
+
+Multinomial categories: ['Beauty', 'Books', 'Clothing', 'Electronics', 'Home', 'Sports']
+Category probs:         [0.154 0.127 0.198 0.195 0.161 0.165]
+P(sample_counts | n=100): 2.132710e-05
+```
+
+The Log-normal model matches both the empirical median (`34.50` vs. `35.03`) and mean (`42.42` vs. `42.36`), with a high KS p-value (`0.974`), confirming that buyer revenue follows a Log-normal distribution cleanly.
+
+**Common mistakes:**
+
+- Passing `scale=mu` instead of `scale=np.exp(mu)` to `scipy.stats.lognorm(s=sigma, scale=np.exp(mu))`.
+- Forgetting SciPy's Negative Binomial convention: `stats.nbinom(n=r, p=q)` has mean $r(1 - q)/q$, so $q = r / (r + \mu)$ rather than $\mu / (r + \mu)$.
+
+---
+
+### Example 3 — Sequential Beta–Binomial A/B test with $P(p_T \gt p_C)$ and expected loss
+
+**Goal:** Run a conjugate Bayesian A/B test on `data/ab_test.csv`, watch the Beta posterior sharpen sequentially, compute $P(p_T \gt p_C)$, 95% credible intervals, and expected loss, and run a posterior predictive check.
+
+#### Step 1 — Update Beta(1, 1) sequentially and verify batch invariance
+
+Start from a flat $\text{Beta}(1, 1)$ prior for each variant. Update treatment sequentially across four batches (first 100 users, next 900, next 1,500, remaining users) and confirm the final posterior equals the one-shot update.
+
+```python
+ctrl = ab_test.loc[ab_test["group"] == "control", "converted"].to_numpy()
+trt = ab_test.loc[ab_test["group"] == "treatment", "converted"].to_numpy()
+
+# Sequential updating for treatment in 4 checkpoints
+checkpoints = [100, 1000, 2500, len(trt)]
+alpha_seq, beta_seq = 1.0, 1.0
+prev = 0
+seq_posteriors: list[tuple[int, float, float]] = []
+for cp in checkpoints:
+    batch = trt[prev:cp]
+    k_b = int(batch.sum())
+    alpha_seq += k_b
+    beta_seq += len(batch) - k_b
+    seq_posteriors.append((cp, alpha_seq, beta_seq))
+    prev = cp
+
+# One-shot conjugate updates
+a_c, b_c = 1.0 + int(ctrl.sum()), 1.0 + int(len(ctrl) - ctrl.sum())
+a_t, b_t = 1.0 + int(trt.sum()), 1.0 + int(len(trt) - trt.sum())
+
+print("Sequential == one-shot?", (alpha_seq, beta_seq) == (a_t, b_t))
+print(f"Control posterior:   Beta({a_c:.0f}, {b_c:.0f}), mean={a_c / (a_c + b_c):.4f}")
+print(f"Treatment posterior: Beta({a_t:.0f}, {b_t:.0f}), mean={a_t / (a_t + b_t):.4f}")
+```
+
+```text title="Output"
+Sequential == one-shot? True
+Control posterior:   Beta(507, 4497), mean=0.1013
+Treatment posterior: Beta(584, 4416), mean=0.1168
+```
+
+Sequential updating matches one-shot updating identically—today's posterior is mathematically identical to tomorrow's prior.
+
+#### Step 2 — Compute $P(p_T \gt p_C)$, 95% credible interval on lift, expected loss and PPC
+
+Draw 100,000 posterior samples from each Beta distribution to compute decision metrics directly, and simulate replicated conversion counts for a posterior predictive check.
+
+```python
+rng = np.random.default_rng(42)
+n_draws = 100_000
+p_c_s = rng.beta(a_c, b_c, size=n_draws)
+p_t_s = rng.beta(a_t, b_t, size=n_draws)
+
+diff_s = p_t_s - p_c_s
+rel_lift_s = (p_t_s - p_c_s) / p_c_s
+prob_t_wins = float(np.mean(p_t_s > p_c_s))
+loss_choose_t = float(np.mean(np.maximum(p_c_s - p_t_s, 0.0)))
+loss_choose_c = float(np.mean(np.maximum(p_t_s - p_c_s, 0.0)))
+ci_diff = np.quantile(diff_s, [0.025, 0.975])
+ci_rel = np.quantile(rel_lift_s, [0.025, 0.975])
+
+# Posterior predictive check for treatment conversion count
+k_rep = rng.binomial(len(trt), p_t_s)
+ppc_lo, ppc_hi = np.quantile(k_rep, [0.025, 0.975])
+
+print(f"P(p_T > p_C | data):              {prob_t_wins:.4f}")
+print(f"Absolute lift 95% credible int:   [{ci_diff[0]:.4f}, {ci_diff[1]:.4f}]")
+print(f"Relative lift 95% credible int:   [{ci_rel[0]:.1%}, {ci_rel[1]:.1%}]")
+print(f"Expected loss if ship Treatment:  {loss_choose_t:.6f} (0.001 percentage pts)")
+print(f"Expected loss if keep Control:    {loss_choose_c:.6f} (1.55 percentage pts)")
+print(
+    f"PPC treatment conversions 95% PI: [{ppc_lo:.0f}, {ppc_hi:.0f}] "
+    f"vs obs {int(trt.sum())}"
+)
+```
+
+```text title="Output"
+P(p_T > p_C | data):              0.9930
+Absolute lift 95% credible int:   [0.0031, 0.0276]
+Relative lift 95% credible int:   [2.9%, 29.0%]
+Expected loss if ship Treatment:  0.000013 (0.001 percentage pts)
+Expected loss if keep Control:    0.015463 (1.55 percentage pts)
+PPC treatment conversions 95% PI: [522, 648] vs obs 583
+```
+
+Look how actionable those numbers are for a product team: there is a **99.30% posterior probability** that treatment beats control, shipping treatment carries an expected conversion-rate loss of only `0.000013` (about 1.3 conversions per 100,000 users!), while keeping control forfeits `0.0155` (1.55 percentage points). The observed 583 conversions sit dead-center inside the posterior predictive interval `[522, 648]`.
+
+#### Step 3 — Plot sequential sharpening and final Control vs. Treatment posteriors
+
+Visualize both the sequential belief evolution for treatment (left) and the final side-by-side posteriors with 95% credible intervals (right).
+
+```python
+p_grid = np.linspace(0.04, 0.22, 400)
+fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
+
+# Left: sequential updating of treatment
+axes[0].plot(
+    p_grid,
+    stats.beta.pdf(p_grid, 1, 1),
+    ":",
+    color="gray",
+    lw=1.5,
+    label="Prior Beta(1,1)",
+)
+colors = ["tab:orange", "tab:green", "tab:purple", "tab:blue"]
+for (cp, a_i, b_i), col in zip(seq_posteriors, colors, strict=True):
+    axes[0].plot(
+        p_grid, stats.beta.pdf(p_grid, a_i, b_i), color=col, lw=2, label=f"n={cp}"
+    )
+axes[0].set_title("Sequential Beta updating (Treatment)")
+axes[0].set_xlabel("Conversion rate p")
+axes[0].set_ylabel("Posterior density")
+axes[0].legend(fontsize=8)
+
+# Right: final control vs treatment posteriors
+p_zoom = np.linspace(0.08, 0.14, 400)
+pdf_c = stats.beta.pdf(p_zoom, a_c, b_c)
+pdf_t = stats.beta.pdf(p_zoom, a_t, b_t)
+axes[1].plot(p_zoom, pdf_c, color="tab:red", lw=2.2, label="Control posterior")
+axes[1].fill_between(p_zoom, pdf_c, alpha=0.2, color="tab:red")
+axes[1].plot(p_zoom, pdf_t, color="tab:blue", lw=2.2, label="Treatment posterior")
+axes[1].fill_between(p_zoom, pdf_t, alpha=0.2, color="tab:blue")
+axes[1].set_title(f"Final posteriors: P(p_T > p_C) = {prob_t_wins:.3%}")
+axes[1].set_xlabel("Conversion rate p")
+axes[1].set_ylabel("Posterior density")
+axes[1].legend(fontsize=8)
+
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/49-probability-and-bayesian-statistics/index/fig-02.png" alt="Two-panel plot: left panel shows the treatment Beta density starting flat at Beta(1,1) and becoming progressively taller and narrower at n=100, 1000, 2500, and 4998 around 0.117; right panel shows the final Control Beta posterior centered near 0.101 and Treatment Beta posterior centered near 0.117 with minimal overlap." caption="Sequential Beta–Binomial updating (left) and final Control vs. Treatment posterior distributions on data/ab_test.csv (right)." />
+
+**Common mistakes:**
+
+- Reporting a two-sided p-value (`0.0129`) as "there is a 1.29% chance control is better"—that confuses a frequentist p-value with the Bayesian posterior probability $1 - P(p_T \gt p_C) = 0.64\%$.
+- Checking whether the two 95% credible intervals overlap instead of directly sampling the difference $p_T - p_C$. Two intervals can overlap slightly even when $P(p_T \gt p_C) \gt 0.95$.
+
+---
+
+### Example 4 — Gamma–Poisson conjugate updating for daily store order rates
+
+**Goal:** Estimate the daily order rate $\lambda$ for newly opened Store `S12` (Denver, opened `2023-06-15`) using a Gamma–Poisson conjugate model, track how early estimates stabilize, and run a posterior predictive check.
+
+#### Step 1 — Build full calendar-day order counts (including zero-order days)
+
+Reindex `S12`'s daily orders across every calendar day from its opening date (`2023-06-15`) to `2024-12-31` so zero-order days are counted honestly rather than dropped.
+
+```python
+s12_days = pd.date_range("2023-06-15", "2024-12-31", freq="D")
+s12_daily = (
+    sales.loc[sales["store_id"] == "S12"]
+    .assign(d=lambda df: pd.to_datetime(df["order_date"]))
+    .groupby("d")["order_id"]
+    .nunique()
+    .reindex(s12_days, fill_value=0)
+)
+s12_mean = float(s12_daily.mean())
+s12_var = float(s12_daily.var(ddof=1))
+print(
+    f"S12 calendar days: {len(s12_daily)}, mean={s12_mean:.3f}, "
+    f"var={s12_var:.3f}, var/mean={s12_var / s12_mean:.3f}"
+)
+```
+
+```text title="Output"
+S12 calendar days: 566, mean=1.141, var=1.240, var/mean=1.087
+```
+
+Unlike the chain-wide aggregate, single-store `S12` has `var/mean = 1.087`—close to 1.0, making a Poisson likelihood reasonable.
+
+#### Step 2 — Update an informative Gamma prior over 7 days, 30 days, and all 566 days
+
+Suppose operations expects a newly opened small store to average around `1.5` orders/day with uncertainty equivalent to `10` pseudo-days: $\text{Gamma}(\alpha_0=15, \beta_0=10)$ (prior mean `1.50`). Update analytically after 7 days, 30 days, and all 566 days, and check the posterior predictive distribution.
+
+```python
+alpha0, beta0 = 15.0, 10.0  # prior mean = 1.50 orders/day
+for horizon in [7, 30, len(s12_daily)]:
+    sub = s12_daily.iloc[:horizon]
+    a_post = alpha0 + float(sub.sum())
+    b_post = beta0 + horizon
+    post = stats.gamma(a=a_post, scale=1.0 / b_post)
+    lo, hi = post.ppf([0.025, 0.975])
+    print(
+        f"Day {horizon:3d}: obs_mean={sub.mean():.3f}, "
+        f"post_mean={post.mean():.3f}, 95% CI=[{lo:.3f}, {hi:.3f}]"
+    )
+
+# Posterior predictive check on full 566 days: P(0 orders on a day)
+lam_draws = rng.gamma(
+    shape=alpha0 + float(s12_daily.sum()),
+    scale=1.0 / (beta0 + len(s12_daily)),
+    size=5000,
+)
+rep_counts = rng.poisson(lam_draws[:, None], size=(5000, len(s12_daily)))
+rep_zero_frac = np.mean(rep_counts == 0, axis=1)
+obs_zero_frac = float((s12_daily == 0).mean())
+z_lo, z_hi = np.quantile(rep_zero_frac, [0.025, 0.975])
+print(
+    f"PPC fraction of 0-order days: 95% PI=[{z_lo:.3f}, {z_hi:.3f}] "
+    f"vs obs={obs_zero_frac:.3f}"
+)
+```
+
+```text title="Output"
+Day   7: obs_mean=0.857, post_mean=1.235, 95% CI=[0.765, 1.817]
+Day  30: obs_mean=0.967, post_mean=1.100, 95% CI=[0.799, 1.448]
+Day 566: obs_mean=1.141, post_mean=1.148, 95% CI=[1.062, 1.237]
+PPC fraction of 0-order days: 95% PI=[0.272, 0.366] vs obs=0.343
+```
+
+After 7 days, the prior gently stabilizes the noisy first-week estimate; by day 566, the data completely dominates (`1.148` vs. `1.141`) with a tight 95% credible interval `[1.062, 1.237]`. The observed fraction of zero-order days (`0.343`) sits squarely inside the posterior predictive interval `[0.272, 0.366]`.
+
+**Common mistakes:**
+
+- Passing rate `beta` directly as `scale=beta` instead of `scale=1.0 / beta` in `scipy.stats.gamma` and `rng.gamma`.
+- Dropping zero-count days when grouping by date—always reindex over the full calendar range first!
+
+---
+
+### Example 5 — Empirical Bayes shrinkage for noisy product ratings
+
+**Goal:** Rank all 30 products in `data/reviews.csv` + `data/products.csv` using Normal–Normal Empirical Bayes shrinkage and see how borrowing strength from the catalog reshapes small-sample extremes.
+
+#### Step 1 — Estimate prior hyperparameters $(\mu_0, \sigma^2, \tau^2)$ from the pooled catalog
+
+Compute each product's review count $n_j$ and raw mean $\bar{y}_j$, estimate the within-product variance $\sigma^2$ and between-product signal variance $\tau^2$, and calculate the effective prior pseudo-reviews $m_0 = \sigma^2 / \tau^2$.
+
+```python
+prod_stats = (
+    reviews.groupby("product_id")["rating"]
+    .agg(n="count", raw_mean="mean")
+    .join(products.set_index("product_id")[["product", "category"]])
+)
+
+mu0 = float(reviews["rating"].mean())
+sigma2 = float(reviews["rating"].var(ddof=1))
+raw_var_between = float(prod_stats["raw_mean"].var(ddof=1))
+avg_sampling_var = float((sigma2 / prod_stats["n"]).mean())
+tau2 = max(raw_var_between - avg_sampling_var, 1e-6)
+m0 = sigma2 / tau2
+
+prod_stats["weight"] = prod_stats["n"] / (prod_stats["n"] + m0)
+prod_stats["eb_mean"] = (
+    prod_stats["weight"] * prod_stats["raw_mean"] + (1.0 - prod_stats["weight"]) * mu0
+)
+prod_stats["post_sd"] = np.sqrt(1.0 / (prod_stats["n"] / sigma2 + 1.0 / tau2))
+
+print(
+    f"Catalog mean mu0={mu0:.3f}, within var sigma2={sigma2:.3f}, "
+    f"between var tau2={tau2:.4f}"
+)
+print(f"Effective prior strength m0 = {m0:.1f} pseudo-reviews\n")
+print("Top 5 by raw mean vs Empirical Bayes rank:")
+top5 = prod_stats.sort_values("raw_mean", ascending=False).head(5)
+print(top5[["product", "n", "raw_mean", "eb_mean", "post_sd"]].to_string())
+```
+
+```text title="Output"
+Catalog mean mu0=3.840, within var sigma2=1.892, between var tau2=0.0369
+Effective prior strength m0 = 51.3 pseudo-reviews
+
+Top 5 by raw mean vs Empirical Bayes rank:
+                          product    n  raw_mean  eb_mean  post_sd
+product_id                                                        
+P018         Adjustable Dumbbells   53     4.283    4.065    0.135
+P021        Harbor Lane Mysteries  115     4.209    4.095    0.107
+P008             Chef's Knife Set  117     4.154    4.058    0.106
+P029          Electric Toothbrush   72     4.069    3.974    0.124
+P006             Espresso Machine   68     4.015    3.939    0.126
+```
+
+Look at that rank reversal at the very top of the catalog! `Adjustable Dumbbells` (`P018`) leads on raw average (`4.283`) with only 53 reviews, while `Harbor Lane Mysteries` (`P021`) has `4.209` across **115 reviews**—more than twice the evidence. Because $m_0 = 51.3$ pseudo-reviews pulls `P018` almost halfway toward `3.840` (`4.065`), while `P021` stays firmer (`4.095`), Empirical Bayes crowns `Harbor Lane Mysteries` #1!
+
+#### Step 2 — Visualize shrinkage across all 30 products
+
+Plot every product's raw rating and Empirical Bayes rating against its review count $n_j$, with arrows showing the exact pull toward the catalog average $\mu_0 = 3.84$.
+
+```python
+fig, ax = plt.subplots(figsize=(8.0, 4.5))
+ax.axhline(mu0, color="gray", linestyle="--", lw=1.2, label=f"Catalog mean ({mu0:.2f})")
+ax.scatter(
+    prod_stats["n"],
+    prod_stats["raw_mean"],
+    color="tab:red",
+    alpha=0.75,
+    s=45,
+    label="Raw mean rating",
+    zorder=3,
+)
+ax.scatter(
+    prod_stats["n"],
+    prod_stats["eb_mean"],
+    color="tab:blue",
+    s=45,
+    label="Empirical Bayes estimate",
+    zorder=4,
+)
+for _, row in prod_stats.iterrows():
+    ax.annotate(
+        "",
+        xy=(row["n"], row["eb_mean"]),
+        xytext=(row["n"], row["raw_mean"]),
+        arrowprops={"arrowstyle": "->", "color": "slategray", "alpha": 0.65, "lw": 1.1},
+    )
+labels = {
+    "P018": "P018 (Dumbbells)",
+    "P021": "P021 (Mysteries)",
+    "P007": "P007 (Robot Vacuum)",
+    "P025": "P025 (Mindful Runner)",
+}
+for pid, label in labels.items():
+    r = prod_stats.loc[pid]
+    ax.text(r["n"] + 3, r["raw_mean"], label, fontsize=8)
+ax.set_xlabel("Number of reviews (n)")
+ax.set_ylabel("Mean star rating")
+ax.set_title(
+    "Empirical Bayes shrinkage pulls small-sample extremes toward catalog mean"
+)
+ax.legend(loc="lower right")
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/49-probability-and-bayesian-statistics/index/fig-03.png" alt="Scatter plot of 30 products showing review count n on the horizontal axis (37 to 216) and mean rating on the vertical axis (3.0 to 4.35), with gray arrows pointing from red raw means vertically toward blue Empirical Bayes estimates closer to the dashed catalog mean at 3.84; long arrows appear on smaller-sample extremes like P007 and P018 while high-n products barely move." caption="Empirical Bayes shrinkage on data/reviews.csv: products with fewer reviews shrink much further toward the catalog average than heavily reviewed products." />
+
+**Common mistakes:**
+
+- Estimating $\tau^2$ directly as $\operatorname{Var}(\bar{y}_j)$ without subtracting the average sampling variance $\operatorname{mean}(\sigma^2 / n_j)$—that overestimates true product differences and under-shrinks noisy items.
+- Shrinking toward an arbitrary constant like `3.0` instead of the catalog mean $\mu_0 = 3.84$, introducing systematic bias.
+
+---
+
+### Example 6 — Proving Gaussian prior = Ridge and Laplace prior = Lasso on house prices
+
+**Goal:** Solve Gaussian-prior and Laplace-prior MAP estimation directly from Bayes' rule on `data/houses.csv` and verify numerically that they reproduce `sklearn.linear_model.Ridge` and `sklearn.linear_model.Lasso`.
+
+#### Step 1 — Standardize housing features and prove Gaussian MAP equals Ridge
+
+Predict centered $\log(\text{price})$ from 7 standardized numeric features. Set observation noise $\sigma = 0.25$ and Gaussian prior standard deviation $\tau = 0.05$, giving $\lambda = \sigma^2 / \tau^2 = 25.0$.
+
+```python
+h_cols = [
+    "sqft",
+    "bedrooms",
+    "bathrooms",
+    "garage_spaces",
+    "condition",
+    "distance_to_center_km",
+    "has_pool",
+]
+Xh_raw = houses[h_cols].to_numpy(dtype=float)
+Xh = (Xh_raw - Xh_raw.mean(axis=0)) / Xh_raw.std(axis=0)
+yh = np.log(houses["price"].to_numpy(dtype=float))
+yh_c = yh - yh.mean()
+n_h, p_h = Xh.shape
+
+sigma_n = 0.25
+tau_prior = 0.05
+lam_ridge = (sigma_n / tau_prior) ** 2
+
+# Closed-form Gaussian MAP: solve (X^T X + (sigma^2 / tau^2) I) w = X^T y
+w_map_gauss = np.linalg.solve(Xh.T @ Xh + lam_ridge * np.eye(p_h), Xh.T @ yh_c)
+ridge_sk = Ridge(alpha=lam_ridge, fit_intercept=False).fit(Xh, yh_c)
+diff_ridge = float(np.max(np.abs(w_map_gauss - ridge_sk.coef_)))
+
+print(f"Gaussian prior tau={tau_prior} -> Ridge lambda={lam_ridge:.1f}")
+print("Gaussian MAP weights:", np.round(w_map_gauss, 5))
+print(f"Max |Gaussian MAP - sklearn Ridge|: {diff_ridge:.2e}")
+```
+
+```text title="Output"
+Gaussian prior tau=0.05 -> Ridge lambda=25.0
+Gaussian MAP weights: [ 0.3301 -0.0165  0.0565  0.0571  0.1401 -0.2034  0.0776]
+Max |Gaussian MAP - sklearn Ridge|: 5.55e-17
+```
+
+`5.55e-17`—zero difference down to IEEE 754 floating-point precision!
+
+#### Step 2 — Solve Laplace MAP numerically and prove it equals Lasso
+
+Now replace the Gaussian prior with a Laplace prior $p(w_j) = \frac{1}{2b}\exp(-\lvert w_j \rvert / b)$ using scale $b = 0.002$. Because $\lvert w_j \rvert$ has a sharp corner at zero, split each weight into two non-negative parts $w_j = u_j - v_j$ ($u_j, v_j \ge 0$, so $\lvert w_j \rvert = u_j + v_j$ at the optimum) and minimize the exact negative log-posterior with `L-BFGS-B`. Compare against `sklearn.linear_model.Lasso(alpha=sigma**2 / (n * b))`.
+
+```python
+b_lap = 0.002
+alpha_lasso = (sigma_n**2) / (n_h * b_lap)
+
+
+def neg_log_post_laplace(uv: np.ndarray) -> float:
+    w = uv[:p_h] - uv[p_h:]
+    resid = yh_c - Xh @ w
+    return float(0.5 / (sigma_n**2) * np.dot(resid, resid) + np.sum(uv) / b_lap)
+
+
+def grad_laplace(uv: np.ndarray) -> np.ndarray:
+    w = uv[:p_h] - uv[p_h:]
+    g_w = -(Xh.T @ (yh_c - Xh @ w)) / (sigma_n**2)
+    return np.concatenate([g_w + 1.0 / b_lap, -g_w + 1.0 / b_lap])
+
+
+res_lap = optimize.minimize(
+    neg_log_post_laplace,
+    x0=np.zeros(2 * p_h),
+    jac=grad_laplace,
+    method="L-BFGS-B",
+    bounds=[(0.0, None)] * (2 * p_h),
+    options={"ftol": 1e-15, "gtol": 1e-12},
+)
+w_map_lap = res_lap.x[:p_h] - res_lap.x[p_h:]
+lasso_sk = Lasso(alpha=alpha_lasso, fit_intercept=False, tol=1e-12, max_iter=10000).fit(
+    Xh, yh_c
+)
+diff_lasso = float(np.max(np.abs(w_map_lap - lasso_sk.coef_)))
+
+print(f"Laplace prior b={b_lap} -> sklearn Lasso alpha={alpha_lasso:.5f}")
+for name, wg, wl in zip(h_cols, w_map_gauss, w_map_lap, strict=True):
+    print(f"  {name:22s}  Gauss(Ridge)={wg:+.5f}   Laplace(Lasso)={wl:+.5f}")
+print(f"Max |Laplace MAP - sklearn Lasso|: {diff_lasso:.2e}")
+```
+
+```text title="Output"
+Laplace prior b=0.002 -> sklearn Lasso alpha=0.01042
+  sqft                    Gauss(Ridge)=+0.33005   Laplace(Lasso)=+0.32977
+  bedrooms                Gauss(Ridge)=-0.01646   Laplace(Lasso)=+0.00000
+  bathrooms               Gauss(Ridge)=+0.05645   Laplace(Lasso)=+0.03430
+  garage_spaces           Gauss(Ridge)=+0.05711   Laplace(Lasso)=+0.04553
+  condition               Gauss(Ridge)=+0.14006   Laplace(Lasso)=+0.12948
+  distance_to_center_km   Gauss(Ridge)=-0.20340   Laplace(Lasso)=-0.18918
+  has_pool                Gauss(Ridge)=+0.07756   Laplace(Lasso)=+0.06955
+Max |Laplace MAP - sklearn Lasso|: 4.56e-10
+```
+
+Look at `bedrooms`: because `bedrooms` is strongly correlated with `sqft` (`r = 0.851`), the Gaussian prior only shrinks it to `-0.01646`, whereas the sharp tent-peak of the Laplace prior snaps `bedrooms` to **exact zero** (`+0.00000`)—matching `sklearn.linear_model.Lasso` to `4.56e-10`!
+
+**Common mistakes:**
+
+- Forgetting the factor of $1 / n$ in `sklearn.linear_model.Lasso`'s objective (`(1/(2n)) * ||y - Xw||^2 + alpha * ||w||_1`), which causes your MAP-to-Lasso conversion to be off by a factor of $n$.
+- Regularizing unstandardized features—a shared prior $w_j \sim \mathcal{N}(0, \tau^2)$ makes sense only when all features share the same unit scale.
+
+---
+
+### Example 7 — Metropolis–Hastings Bayesian logistic regression from scratch
+
+**Goal:** Implement a pure-NumPy Metropolis–Hastings MCMC sampler to infer the full posterior distribution of churn logistic regression weights on `data/customers.csv`, check acceptance rate and trace plots, and verify posterior means and uncertainties against `statsmodels` MLE.
+
+#### Step 1 — Prepare standardized churn features and fit the `statsmodels` MLE benchmark
+
+Model `churned` from four standardized numeric predictors (`tenure_months`, `monthly_charges`, `support_tickets`, `logins_last_30d`) plus an intercept, and compute the frequentist MLE and standard errors with `statsmodels.api.Logit`.
+
+```python
+c_cols = ["tenure_months", "monthly_charges", "support_tickets", "logins_last_30d"]
+Xc_raw = customers[c_cols].to_numpy(dtype=float)
+Xc_std = (Xc_raw - Xc_raw.mean(axis=0)) / Xc_raw.std(axis=0)
+Xc = np.column_stack([np.ones(len(customers)), Xc_std])
+yc = customers["churned"].to_numpy(dtype=float)
+param_names = ["intercept", *c_cols]
+
+mle_fit = sm.Logit(yc, Xc).fit(disp=False)
+for name, est, se in zip(param_names, mle_fit.params, mle_fit.bse, strict=True):
+    print(f"{name:18s}  MLE={est:+.4f}  SE={se:.4f}")
+```
+
+```text title="Output"
+intercept           MLE=-1.8936  SE=0.0524
+tenure_months       MLE=-1.1058  SE=0.0638
+monthly_charges     MLE=+0.4361  SE=0.0388
+support_tickets     MLE=+0.5141  SE=0.0381
+logins_last_30d     MLE=-0.3302  SE=0.0467
+```
+
+Longer tenure (`-1.11`) and more logins (`-0.33`) cut churn odds; higher monthly charges (`+0.44`) and more support tickets (`+0.51`) raise churn odds.
+
+#### Step 2 — Code the numerically stable log-posterior and Metropolis–Hastings sampler
+
+Write the logistic log-likelihood using `np.logaddexp(0.0, z)` so extreme logits never overflow `np.exp`, add a weakly informative Gaussian prior $\beta_j \sim \mathcal{N}(0, 5^2)$, and run 6,000 random-walk Metropolis–Hastings steps with proposal scale `step_scale = 0.045` and `burn = 1500`.
+
+```python
+def log_posterior_logit(beta: np.ndarray, prior_sd: float = 5.0) -> float:
+    z = Xc @ beta
+    log_lik = float(np.sum(yc * z - np.logaddexp(0.0, z)))
+    log_prior = float(-0.5 * np.sum((beta / prior_sd) ** 2))
+    return log_lik + log_prior
+
+
+def run_metropolis_hastings(
+    n_steps: int, step_scale: float, seed: int = 42
+) -> tuple[np.ndarray, float]:
+    local_rng = np.random.default_rng(seed)
+    dim = Xc.shape[1]
+    chain = np.zeros((n_steps, dim))
+    curr = np.zeros(dim)
+    curr_lp = log_posterior_logit(curr)
+    accepted = 0
+    for step in range(n_steps):
+        prop = curr + local_rng.normal(0.0, step_scale, size=dim)
+        prop_lp = log_posterior_logit(prop)
+        if np.log(local_rng.random()) < prop_lp - curr_lp:
+            curr, curr_lp = prop, prop_lp
+            accepted += 1
+        chain[step] = curr
+    return chain, accepted / n_steps
+
+
+chain, acc_rate = run_metropolis_hastings(n_steps=6000, step_scale=0.045, seed=42)
+burn = 1500
+samples = chain[burn:]
+
+print(f"Acceptance rate: {acc_rate:.3f} (target 0.20–0.40)")
+header = (
+    f"{'Parameter':18s} {'MH mean':>9s} {'MLE':>9s} "
+    f"{'MH sd':>8s} {'MLE SE':>8s} {'95% Credible Int':>20s}"
+)
+print(header)
+for j, name in enumerate(param_names):
+    lo, hi = np.quantile(samples[:, j], [0.025, 0.975])
+    print(
+        f"{name:18s} {samples[:, j].mean():+9.4f} {mle_fit.params[j]:+9.4f} "
+        f"{samples[:, j].std():8.4f} {mle_fit.bse[j]:8.4f}   [{lo:+.3f}, {hi:+.3f}]"
+    )
+```
+
+```text title="Output"
+Acceptance rate: 0.278 (target 0.20–0.40)
+Parameter            MH mean       MLE    MH sd   MLE SE     95% Credible Int
+intercept            -1.9014   -1.8936   0.0521   0.0524   [-2.008, -1.801]
+tenure_months        -1.1113   -1.1058   0.0613   0.0638   [-1.234, -1.000]
+monthly_charges      +0.4382   +0.4361   0.0390   0.0388   [+0.363, +0.516]
+support_tickets      +0.5152   +0.5141   0.0376   0.0381   [+0.445, +0.587]
+logins_last_30d      -0.3255   -0.3302   0.0455   0.0467   [-0.416, -0.232]
+```
+
+Every single posterior mean agrees with `statsmodels` MLE to within `0.008`, and every posterior standard deviation closely tracks the asymptotic MLE standard error—computed with ~25 lines of pure NumPy! Even better, you now hold 4,500 joint posterior draws, so you can compute posterior churn probability intervals for any individual customer directly.
+
+#### Step 3 — Diagnose convergence with trace plots and posterior histograms
+
+Inspect post-burn-in trace plots (top row) and posterior histograms with dashed `statsmodels` MLE lines (bottom row) for two key churn drivers: `tenure_months` and `support_tickets`.
+
+```python
+fig, axes = plt.subplots(2, 2, figsize=(10.0, 5.5))
+for col_i, idx in enumerate([1, 3]):
+    name = param_names[idx]
+    axes[0, col_i].plot(samples[:, idx], lw=0.6, color="steelblue")
+    axes[0, col_i].axhline(
+        mle_fit.params[idx], color="crimson", ls="--", lw=1.5, label="MLE"
+    )
+    axes[0, col_i].set_title(f"Trace after burn-in: {name}")
+    axes[0, col_i].set_xlabel("Post-burn-in step")
+    axes[0, col_i].set_ylabel("Coefficient")
+    axes[0, col_i].legend(fontsize=8)
+
+    axes[1, col_i].hist(
+        samples[:, idx], bins=35, density=True, alpha=0.6, color="steelblue"
+    )
+    axes[1, col_i].axvline(
+        mle_fit.params[idx], color="crimson", ls="--", lw=2, label="MLE"
+    )
+    lo, hi = np.quantile(samples[:, idx], [0.025, 0.975])
+    axes[1, col_i].axvline(lo, color="black", ls=":", lw=1.3, label="95% CI")
+    axes[1, col_i].axvline(hi, color="black", ls=":", lw=1.3)
+    axes[1, col_i].set_title(f"Posterior density: {name}")
+    axes[1, col_i].set_xlabel("Coefficient")
+    axes[1, col_i].set_ylabel("Density")
+    axes[1, col_i].legend(fontsize=8)
+
+fig.tight_layout()
+plt.show()
+```
+
+<Figure src="generated/foundations-deep-dive/49-probability-and-bayesian-statistics/index/fig-04.png" alt="Four-panel MCMC diagnostic figure: top row shows stationary fuzzy-caterpillar trace plots after burn-in for tenure_months around -1.11 and support_tickets around +0.51; bottom row shows smooth bell-shaped posterior histograms whose centers align closely with the dashed crimson statsmodels MLE lines and dotted 95% credible interval bounds." caption="Metropolis–Hastings trace plots and posterior histograms on data/customers.csv compared with statsmodels MLE." />
+
+The trace plots look like stationary fuzzy caterpillars centered right on the dashed MLE lines, confirming healthy mixing.
+
+**Common mistakes:**
+
+- Multiplying raw probabilities `np.prod(p**y * (1-p)**(1-y))` instead of summing log-probabilities—for 5,000 rows, raw likelihood underflows straight to `0.0`!
+- Forgetting to copy or keep the current state when a proposal is rejected, or skipping the rejection step altogether (which turns the chain into a broken random walk that never targets the posterior).
+
+## Pitfalls
+
+| Mistake | Symptom | Fix |
+|---|---|---|
+| Confusing $P(A \mid B)$ with $P(B \mid A)$ | Assuming high $P(\text{converted} \mid \text{desktop})$ means most buyers use desktop | Always check base rates $P(B)$ and apply Bayes' rule explicitly |
+| Fitting Poisson to overdispersed counts | Model variance is far below observed variance; extreme days look "impossible" | Check `var / mean`; switch to Negative Binomial when dispersion exceeds ~1.5 |
+| Wrong SciPy scale parameterization | Gamma posterior mean is inverted or Log-normal median is off by orders of magnitude | Use `stats.gamma(a=alpha, scale=1/beta)` and `stats.lognorm(s=sigma, scale=np.exp(mu))` |
+| Reading a 95% confidence interval as a 95% probability on $\theta$ | Misleading stakeholder reports under frequentist tests | Use a Bayesian posterior and report a 95% credible interval when you want probability statements about $\theta$ |
+| Multiplying likelihoods in probability space | Underflow to `0.0` and `0 / 0 = NaN` in Bayes' rule or MCMC | Always compute `log_lik + log_prior` and use `np.logaddexp` for stable logistic terms |
+| Untuned Metropolis–Hastings proposal scale | Acceptance rate &gt; 85% (tiny crawl) or &lt; 5% (flat stuck trace) | Tune proposal scale $s$ to ~20%–40% acceptance and inspect trace plots after burn-in |
+| Regularizing / applying shared priors to unscaled features | Large-scale features escape penalty while small-scale features get crushed | Standardize numeric predictors before MAP / Ridge / Lasso or Bayesian regression |
+
+## Where this is used beyond data science
+
+- **Site reliability engineering and capacity planning:** Exponential and Gamma distributions model inter-arrival times and multi-stage request latencies; Negative Binomial models bursty API traffic spikes that break Poisson alerts.
+- **Spam filtering and security telemetry:** Naive Bayes and sequential Beta–Binomial updating adjust alert risk scores online as new events stream in without retraining from scratch.
+- **Product ranking and sports analytics:** Empirical Bayes shrinkage powers marketplace ratings, click-through rate estimates for new ads, and player batting-average projections early in a season.
+- **Robotics, GPS and autonomous navigation:** Recursive Bayesian filtering (Kalman and particle filters) continuously fuses a motion prior with noisy sensor likelihoods to track position in real time.
+
+## Summary
+
+- Probability theory builds from three axioms, combinatorics, conditional probability, and the law of total probability; joint tables decompose into marginals and conditionals, while covariance and correlation matrices summarize multivariate coupling.
+- Look beyond Normal/Binomial/Poisson: use **Exponential** and **Gamma** for wait times and rates, **Beta** for probabilities, **Log-normal** for positive multiplicative amounts, **Negative Binomial** for overdispersed counts, and **Multinomial** for multi-category counts.
+- **Bayesian inference** updates a prior map with likelihood footprints to yield a full posterior distribution, enabling direct **credible intervals**, probability-to-beat metrics, expected loss calculations, and **posterior predictive checks**.
+- **Conjugate priors** (Beta–Binomial, Gamma–Poisson) give exact sequential updates in closed form; **empirical Bayes** estimates the prior from the population to shrink small-sample noise toward the group mean.
+- **MAP estimation** adds a log-prior to the log-likelihood: a Gaussian prior equals **Ridge** ($L_2$), and a Laplace prior equals **Lasso** ($L_1$).
+- When no conjugate closed form exists, **Metropolis–Hastings MCMC** samples the full posterior using only log-ratios of unnormalized densities—monitor acceptance rate, burn-in, and trace plots.
+
+## Self-check questions
+
+**Q1.** Why can't you average conditional conversion rates across `desktop`, `mobile`, and `tablet` equally to get the overall conversion rate?
+
+<details>
+<summary>Answer</summary>
+
+By the law of total probability, $P(\text{converted}) = \sum_d P(\text{converted} \mid d)\,P(d)$. Each device's rate must be weighted by its share of total traffic $P(d)$; equal averaging is valid only if all devices have identical traffic shares.
+
+</details>
+
+**Q2.** Daily order counts have mean 20.4 and variance 104.0. Why is a Poisson model inappropriate, and which distribution fixes it?
+
+<details>
+<summary>Answer</summary>
+
+A Poisson distribution enforces $\operatorname{Var}(X) = \mathbb{E}[X]$, so it predicts a variance of 20.4—five times too small. The data are overdispersed, so a **Negative Binomial** distribution (with variance $\mu + \mu^2 / r$) fixes the mismatch.
+
+</details>
+
+**Q3.** If $\log X \sim \mathcal{N}(\mu, \sigma^2)$ with $\sigma \gt 0$, which is larger: the mean of $X$ or the median of $X$?
+
+<details>
+<summary>Answer</summary>
+
+The mean $e^{\mu + \sigma^2 / 2}$ is strictly larger than the median $e^\mu$ because the Log-normal distribution is right-skewed.
+
+</details>
+
+**Q4.** How does a 95% Bayesian credible interval differ from a 95% frequentist confidence interval?
+
+<details>
+<summary>Answer</summary>
+
+A 95% credible interval states directly that the parameter has 95% posterior probability of lying inside the interval given the data and prior. A 95% confidence interval describes the long-run coverage rate of the interval-building procedure across repeated experiments, not a probability distribution over the fixed parameter.
+
+</details>
+
+**Q5.** You start with a $\text{Beta}(2, 8)$ prior on click-through rate and observe 15 clicks in 100 impressions. What is the exact posterior distribution and its mean?
+
+<details>
+<summary>Answer</summary>
+
+By Beta–Binomial conjugacy, the posterior is $\text{Beta}(2 + 15,\; 8 + 85) = \text{Beta}(17, 93)$, with posterior mean $17 / (17 + 93) = 17 / 110 \approx 0.1545$.
+
+</details>
+
+**Q6.** In a Gamma–Poisson model with prior $\text{Gamma}(\alpha_0, \beta_0)$ (shape–rate), you observe 42 events across 14 days. What is the posterior distribution?
+
+<details>
+<summary>Answer</summary>
+
+The posterior is $\text{Gamma}(\alpha_0 + 42,\; \beta_0 + 14)$. In SciPy, instantiate it with `stats.gamma(a=alpha0 + 42, scale=1.0 / (beta0 + 14))`.
+
+</details>
+
+**Q7.** In Normal–Normal empirical Bayes shrinkage, why does a product with 40 reviews shrink more toward the catalog average than a product with 200 reviews?
+
+<details>
+<summary>Answer</summary>
+
+The weight on the product's own mean is $w_j = n_j / (n_j + m_0)$, where $m_0 = \sigma^2 / \tau^2$ is the effective prior sample size. Smaller $n_j$ means larger sampling variance $\sigma^2 / n_j$, so Bayes' rule puts less weight on the noisy sample mean and more weight on the catalog mean $\mu_0$.
+
+</details>
+
+**Q8.** Which Bayesian prior turns linear regression MAP estimation into Ridge regression, and which turns it into Lasso regression?
+
+<details>
+<summary>Answer</summary>
+
+A zero-mean **Gaussian prior** $w_j \sim \mathcal{N}(0, \tau^2)$ produces an $L_2$ penalty (Ridge, with $\lambda = \sigma^2 / \tau^2$). A zero-mean **Laplace prior** $w_j \sim \text{Laplace}(0, b)$ produces an $L_1$ penalty (Lasso, with `sklearn` `alpha` $= \sigma^2 / (n b)$).
+
+</details>
+
+**Q9.** Why does Metropolis–Hastings never need to compute the marginal likelihood $p(\mathcal{D})$?
+
+<details>
+<summary>Answer</summary>
+
+The acceptance ratio divides the candidate posterior by the current posterior: $\frac{p(\mathcal{D} \mid \boldsymbol{\theta}^*) p(\boldsymbol{\theta}^*) / p(\mathcal{D})}{p(\mathcal{D} \mid \boldsymbol{\theta}^{(t)}) p(\boldsymbol{\theta}^{(t)}) / p(\mathcal{D})}$. The normalizing constant $p(\mathcal{D})$ cancels completely.
+
+</details>
+
+**Q10.** Your Metropolis–Hastings sampler reports a 94% acceptance rate and its trace plot drifts slowly like a wandering staircase. What is wrong, and how do you fix it?
+
+<details>
+<summary>Answer</summary>
+
+The proposal step scale $s$ is far too small, so almost every tiny move is accepted but the chain explores the posterior extremely slowly (high autocorrelation). Increase $s$ until the acceptance rate falls into the ~20%–40% range and the trace plot looks like a well-mixed fuzzy caterpillar.
+
+</details>
+
+## Track your progress
+
+<ModuleProgress id="m49" />
+
+## Next steps
+
+- [Exercises](/foundations-deep-dive/49-probability-and-bayesian-statistics/exercises/): 25 exercises (8 warm-up, 12 core, 5 challenge) covering axioms, distributions, conjugate updating, empirical Bayes, MAP, and MCMC.
+- [Mini-project](/foundations-deep-dive/49-probability-and-bayesian-statistics/project/): build a *Bayesian Experimentation & Rating Engine* combining Beta–Binomial + Log-normal A/B testing, empirical Bayes rating shrinkage, and Metropolis–Hastings logistic regression.
+- [Cheat sheet](/foundations-deep-dive/49-probability-and-bayesian-statistics/cheatsheet/): quick lookup table, distribution families, conjugate updates, MAP equivalents, and MCMC diagnostics.
+- Next module: [50. Information theory for machine learning](/foundations-deep-dive/50-information-theory/) builds entropy, cross-entropy, KL divergence, and mutual information directly on top of these probability distributions.

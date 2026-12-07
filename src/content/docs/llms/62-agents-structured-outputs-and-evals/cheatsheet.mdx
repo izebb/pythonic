@@ -1,0 +1,247 @@
+---
+title: "62. Structured outputs, agents and LLM evaluation — Cheat sheet"
+description: Quick reference for Pydantic v2 strict structured outputs, bounded repair loops, provider-agnostic LLM adapters, allowlisted ReAct tool-calling guardrails, deterministic citation and numeric faithfulness checks, Cohen's kappa judge calibration, and CI cost-latency regression gates.
+sidebar:
+  order: 4
+---
+
+The essentials of [module 62](/llms/62-agents-structured-outputs-and-evals/) on one page: strict schemas, bounded agent guardrails, deterministic evals, judge calibration formulas, and CI gates paired with verified Python snippets.
+
+## Quick lookup
+
+| I want to… | Use… | Formula / Note |
+|---|---|---|
+| reject unexpected keys in LLM JSON | `model_config = ConfigDict(extra="forbid")` | emits `additionalProperties: False` |
+| export a Pydantic JSON Schema | `MyModel.model_json_schema()` | pass to `response_format` or tool spec |
+| parse and validate JSON in one step | `MyModel.model_validate_json(raw)` | raises `ValidationError` on drift |
+| strip markdown fences before parsing | regex `r"```(?:json)?\s*(\{.*?\})\s*```"` | fallback to `find("{")` / `rfind("}")` |
+| repair malformed JSON safely | bounded loop `range(1 + max_retries)` | feed `exc.errors()[0]["msg"]` back |
+| decouple code from vendor SDKs | `class LLMClient(Protocol)` + dataclasses | swap OpenAI/Anthropic/Ollama in 1 class |
+| enforce allowed tools only | `ToolRegistry` dict lookup before execution | never dispatch via `globals()` |
+| validate tool call arguments | `spec.args_model.model_validate(raw_args)` | return `{"ok": False, "error": ...}` |
+| block unauthorized side effects | `requires_confirmation=True` check in host | never rely on prompt text alone |
+| prevent runaway ReAct loops | `for step in range(1, max_steps + 1)` | pair with cumulative `token_budget` |
+| audit cited IDs deterministically | `set(citations) - observed_ids` | must be empty on non-abstained answers |
+| verify numeric claims against tools | `re.findall(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?", s)` | skips digits inside IDs like `P007` |
+| catch pairwise judge position bias | run `(A, B)` and `(B, A)`; compute flip rate | consistent iff `(A, B)`, `(B, A)`, or ties |
+| calibrate a judge vs. human gold | Cohen's $\kappa = \frac{p_o - p_e}{1 - p_e}$ | rubber-stamp on 80/20 gives $\kappa = 0$ |
+| model $S$-step ReAct input tokens | $S P_0 + \frac{S(S-1)}{2}\Delta$ | grows quadratically $O(S^2)$ in steps |
+| compute run cost in USD | `(in_tok * r_in + out_tok * r_out) / 1e6` | track input and output rates separately |
+| gate releases in CI | check quality, faithfulness, safety, p95, cost | block merge if any single gate fails |
+
+## Strict Pydantic v2 structured outputs and bounded repair
+
+```python
+import re
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+
+class ReviewCard(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+    sentiment: Literal["positive", "neutral", "negative"]
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+def extract_json(raw: str) -> str:
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL)
+    return m.group(1).strip() if m else raw.strip()
+
+
+def repair_once(attempts: list[str], max_retries: int = 1) -> ReviewCard | None:
+    for raw in attempts[: 1 + max_retries]:
+        try:
+            return ReviewCard.model_validate_json(extract_json(raw))
+        except ValidationError:
+            continue
+    return None
+
+
+scripted = [
+    '{"product_id":"P007","sentiment":"bad","confidence":0.9}',
+    '```json\n{"product_id":"P007","sentiment":"negative","confidence":0.92}\n```',
+]
+card = repair_once(scripted, max_retries=1)
+schema = ReviewCard.model_json_schema()
+forbid = not schema["additionalProperties"]
+print(f"parsed={card.product_id}/{card.sentiment}, extra_forbidden={forbid}")
+```
+
+```text title="Output"
+parsed=P007/negative, extra_forbidden=True
+```
+
+## Provider-agnostic client protocol and offline fixtures
+
+```python
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+
+@dataclass(frozen=True)
+class LLMRequest:
+    messages: list[dict[str, Any]]
+    tools: list[dict[str, Any]] = field(default_factory=list)
+    temperature: float = 0.0
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    content: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+class LLMClient(Protocol):
+    def generate(self, request: LLMRequest) -> LLMResponse: ...
+
+
+class FixtureClient:
+    def __init__(self, queue: list[LLMResponse]) -> None:
+        self._queue = list(queue)
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        return self._queue.pop(0)
+
+
+client: LLMClient = FixtureClient([LLMResponse('{"ok": true}', [], 120, 14)])
+res = client.generate(LLMRequest([{"role": "user", "content": "ping"}]))
+print(f"content={res.content}, tokens={res.input_tokens}+{res.output_tokens}")
+```
+
+```text title="Output"
+content={"ok": true}, tokens=120+14
+```
+
+## Allowlisted tool registry and bounded ReAct loop
+
+```python
+class ProductArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_id: str = Field(pattern=r"^P\d{3}$")
+
+
+def safe_dispatch(
+    name: str, raw_args: dict[str, Any], confirmed: set[str]
+) -> dict[str, Any]:
+    allowlist = {"lookup_product": False, "issue_store_credit": True}
+    if name not in allowlist:
+        return {"ok": False, "error": f"unknown tool '{name}'"}
+    if allowlist[name] and name not in confirmed:
+        return {"ok": False, "error": "confirmation_required"}
+    try:
+        args = ProductArgs.model_validate(raw_args)
+    except ValidationError as exc:
+        return {"ok": False, "error": exc.errors()[0]["msg"]}
+    return {"ok": True, "product_id": args.product_id}
+
+
+print(safe_dispatch("lookup_product", {"product_id": "P007"}, set()))
+print(safe_dispatch("issue_store_credit", {"product_id": "P007"}, set()))
+print(safe_dispatch("drop_table", {}, set()))
+```
+
+```text title="Output"
+{'ok': True, 'product_id': 'P007'}
+{'ok': False, 'error': 'confirmation_required'}
+{'ok': False, 'error': "unknown tool 'drop_table'"}
+```
+
+Canonical bounded ReAct loop skeleton (enforce both `max_steps` and `token_budget` on every turn):
+
+```python norun title="Bounded ReAct skeleton"
+for step in range(1, max_steps + 1):
+    if total_tokens >= token_budget:
+        return abstained_result("budget_exceeded")
+    resp = client.generate(LLMRequest(messages=messages, tools=registry.schemas()))
+    total_tokens += resp.input_tokens + resp.output_tokens
+    if resp.tool_calls:
+        call = resp.tool_calls[0]
+        obs = registry.execute(call["name"], call["arguments"], confirmed_tools)
+        messages.append({"role": "tool", "name": call["name"], "content": json.dumps(obs)})
+        continue
+    try:
+        return AnswerModel.model_validate_json(extract_json(resp.content))
+    except ValidationError as exc:
+        messages.append({"role": "user", "content": f"Fix error: {exc.errors()[0]['msg']}"})
+return abstained_result("max_steps_reached")
+```
+
+## Deterministic faithfulness, citations and abstention checks
+
+```python
+def standalone_nums(text: str) -> set[float]:
+    return {float(m) for m in re.findall(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?", text)}
+
+
+observed_ids = {"P007", "R01762"}
+observed_text = "P007 Robot Vacuum USD 299.99 rating 3.09 R01762 battery worse"
+answer_text = "Robot Vacuum (P007) costs USD 299.99 (rating 3.09) [R01762]."
+cited_ids = ["P007", "R01762"]
+
+cite_ok = bool(cited_ids) and not (set(cited_ids) - observed_ids)
+num_ok = standalone_nums(answer_text).issubset(standalone_nums(observed_text))
+print(f"cite_ok={cite_ok}, num_ok={num_ok}")
+```
+
+```text title="Output"
+cite_ok=True, num_ok=True
+```
+
+## LLM-as-a-judge calibration and Cohen's kappa
+
+```python
+def cohens_kappa(y_human: list[int], y_judge: list[int]) -> tuple[float, float]:
+    n = len(y_human)
+    po = sum(h == j for h, j in zip(y_human, y_judge, strict=True)) / n
+    classes = sorted(set(y_human) | set(y_judge))
+    pe = sum((y_human.count(k) / n) * (y_judge.count(k) / n) for k in classes)
+    kap = 0.0 if abs(1.0 - pe) < 1e-12 else (po - pe) / (1.0 - pe)
+    return po, kap
+
+
+gold = [1] * 16 + [0] * 4
+po_bad, k_bad = cohens_kappa(gold, [1] * 20)
+po_good, k_good = cohens_kappa(gold, [1] * 15 + [0] + [0, 0, 0, 0])
+print(f"rubber_stamp: raw={po_bad:.2f}, kappa={k_bad:.3f}")
+print(f"calibrated:   raw={po_good:.2f}, kappa={k_good:.3f}")
+```
+
+```text title="Output"
+rubber_stamp: raw=0.80, kappa=0.000
+calibrated:   raw=0.95, kappa=0.857
+```
+
+## Multi-step token cost, p95 latency and CI gates
+
+```python
+import numpy as np
+
+# Cumulative input tokens across S steps: S*P0 + S*(S-1)/2 * delta
+s_steps, p0, delta = 5, 1200, 400
+cum_in = s_steps * p0 + (s_steps * (s_steps - 1) // 2) * delta
+cost_usd = (cum_in * 0.60 + 250 * 2.40) / 1_000_000
+
+latencies = [320, 410, 480, 520, 610, 740, 890, 1120]
+p50, p95 = np.percentile(latencies, [50, 95])
+print(
+    f"5-step cum_in={cum_in}, cost=USD {cost_usd:.5f}, "
+    f"p50={p50:.0f}ms, p95={p95:.0f}ms"
+)
+```
+
+```text title="Output"
+5-step cum_in=10000, cost=USD 0.00660, p50=565ms, p95=1039ms
+```
+
+## Gotchas
+
+- **Default `extra="ignore"` hides hallucinations:** Pydantic v2 silently drops unknown keys unless you set `model_config = ConfigDict(extra="forbid")`.
+- **Raw `json.loads()` is not validation:** Syntactically valid JSON still lets bad enums, negative prices, and confidence scores like `1.8` slip into production.
+- **Unbounded retry or ReAct loops burn money:** Always pair `max_retries` and `max_steps` with a cumulative `token_budget` and an abstention fallback.
+- **Prompts are not security boundaries:** Enforce tool allowlists, argument bounds, and side-effect confirmation gates in host Python code, never in system-prompt text alone.
+- **Raw agreement flatters broken judges:** Always report Cohen's $\kappa$ ($\ge 0.70$) and `(A, B)`/`(B, A)` position-swap flip rate ($\le 0.10$) alongside raw agreement.
+- **Mean latency hides timeouts:** Multi-step tail tickets push **p95** latency far above p50; gate CI on p95 latency and $O(S^2)$ prompt token growth.

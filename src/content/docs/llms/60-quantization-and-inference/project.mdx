@@ -1,0 +1,579 @@
+---
+title: "60. Quantization and efficient inference — Mini-project"
+description: Build an end-to-end LLM Quantization and Inference Profiler on data/reviews.csv covering per-tensor and per-channel INT8, group-wise INT4 (g=32 and g=64), SmoothQuant outlier migration, lossless speculative decoding, and a 2-panel memory-vs-quality and VRAM dashboard.
+sidebar:
+  order: 3
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Figure from '~/components/Figure.astro';
+
+## Brief
+
+Your ML inference team is preparing to ship a customer-review language model across two hardware tiers: a single **24 GB** workstation GPU and an **80 GB** data-center GPU. Before selecting a quantization format and serving stack, engineering needs a deterministic, self-contained **LLM Quantization &amp; Inference Profiler** (`quant_profiler.py`) that benchmarks every core optimization from [module 60](/llms/60-quantization-and-inference/) on real trained Transformer weights:
+
+1. **Trained baseline &amp; draft pair:** Train a 2-layer `MiniGPT` target model (`d_model=64`, `n_heads=4`) and a compact 1-layer `MiniGPT` draft model (`d_model=32`, `n_heads=2`) on `data/reviews.csv`.
+2. **Post-training quantization audit:** Implement symmetric per-tensor INT8, per-channel INT8, per-tensor INT4, and group-wise INT4 ($g = 32$ and $g = 64$), plus a 16-level `NF4` group-wise quantizer ($g = 64$). Measure exact effective bits per weight (including FP16 scale metadata), compression ratio vs. FP32 and FP16, mean weight MSE, and validation perplexity on `data/reviews.csv`.
+3. **SmoothQuant outlier migration audit:** Extract real hidden activations from block 0 of `MiniGPT`, inject two persistent emergent outlier channels ($30\times$ and $20\times$), verify exact FP32 algebraic invariance $(X \operatorname{diag}(s)^{-1})(\operatorname{diag}(s) W) = XW$ within `1e-5`, and verify that SmoothQuant ($\alpha = 0.5$) slashes W8A8 matrix-multiplication MSE compared to naive W8A8.
+4. **Lossless speculative decoding audit:** Verify exact distribution preservation via 25,000 Monte Carlo draws (`TVD < 0.01`), then run $K = 4$ draft-and-verify speculative decoding with both the 1-layer draft model and an INT4 (`g=32`) self-speculative draft model, measuring acceptance rate and target forward-pass reduction.
+5. **Hardware VRAM &amp; dashboard:** Model 8B and 70B VRAM budgets (weights + GQA KV-cache across precision and context length) and render a clean **2-panel Matplotlib dashboard**:
+   - **Panel 1:** Compression ratio vs. MiniGPT validation perplexity across quantization schemes.
+   - **Panel 2:** 70B LLM total VRAM (weights + batch-8 GQA KV-cache) vs. context length across FP16, INT8, and INT4, overlaid with 24 GB and 80 GB GPU limits.
+
+## Dataset
+
+This project uses `data/reviews.csv` documented in the [data dictionary](/start-here/data-dictionary/):
+
+| File | Rows | Columns used | Preparation |
+|---|---:|---|---|
+| `data/reviews.csv` | 3,000 | `text` | Read with `keep_default_na=False`; lowercase and collapse whitespace; use first 900 reviews split 85% train / 15% validation as a contiguous character token stream |
+
+## Requirements
+
+Your script must:
+
+1. Pin `torch.set_num_threads(1)` and `torch.manual_seed(42)` for reproducible CPU execution in under 15 seconds.
+2. Train `target_gpt` (`d_model=64, n_layers=2, n_heads=4`, 240 steps with cosine LR decay) and `draft_gpt` (`d_model=32, n_layers=1, n_heads=2`, 180 steps) on `data/reviews.csv`, asserting `target_val_ppl < 9.5` and `draft_val_ppl < 12.0`.
+3. Implement `quantize_dequantize_sym(w, bits, group_size)` supporting per-tensor (`None`), per-channel (`-1`), and arbitrary group sizes (`32, 64`), plus `quantize_nf4_group(w, group_size=64)` and exact `effective_bits(bits, group_size)` accounting for FP16 scales.
+4. Run a full quantization audit across `FP32`, `INT8 per-channel`, `INT8 per-tensor`, `NF4 g=64`, `INT4 g=32`, `INT4 g=64`, and `INT4 per-tensor`, asserting that:
+   - `INT8 per-channel` changes validation perplexity by less than `0.05`,
+   - `INT4 g=32` beats `INT4 per-tensor` on both weight MSE and validation perplexity.
+5. Implement `smoothquant_migrate(x, w, alpha=0.5)` on real `MiniGPT` block-0 activations with two injected outlier channels (`30x` and `20x`), asserting:
+   - exact FP32 invariance `max_abs_diff < 1e-4`,
+   - SmoothQuant W8A8 MSE is strictly less than half of naive W8A8 MSE.
+6. Implement exact rejection-sampling `speculative_decode(target, draft, prompt_ids, max_new=36, k=4)` and assert:
+   - Monte Carlo verification against a mismatched draft distribution yields `TVD < 0.01`,
+   - both the 1-layer draft and the INT4 (`g=32`) self-speculative draft cut target forward passes by at least `2.5x` (`target_calls <= 14` for 36 generated tokens).
+7. Plot the 2-panel Matplotlib dashboard (Memory-vs-Quality Pareto curve + 70B VRAM vs. Context Length) and call `plt.show()`.
+
+## Step plan
+
+<Steps>
+
+1. **Load and tokenize the review stream.** Read `data/reviews.csv` with `keep_default_na=False`, lowercase and collapse whitespace on the first 900 reviews, build `stoi`/`itos`, and split 85/15 into `train_ids` and `val_ids`.
+
+2. **Train the target and draft `MiniGPT` models.** Train the 2-layer `target_gpt` and 1-layer `draft_gpt` with AdamW and cosine decay, then record baseline FP32 validation perplexities.
+
+3. **Implement linear and NF4 quantizers with scale accounting.** Build `quantize_dequantize_sym`, `quantize_nf4_group`, and `effective_bits`, then audit every scheme across all unique linear layers (deduplicating tied weights).
+
+4. **Run the SmoothQuant outlier migration benchmark.** Capture real `MiniGPT` activations, inject two persistent outlier channels, prove exact FP32 invariance, and measure the W8A8 MSE improvement at $\alpha = 0.5$.
+
+5. **Prove lossless speculative decoding and benchmark draft pairs.** Run the 25,000-draw TVD equivalence proof, then decode 36 tokens with $K = 4$ using both `draft_gpt` and an INT4 (`g=32`) quantized copy of `target_gpt`.
+
+6. **Model 70B VRAM scaling and render the 2-panel dashboard.** Compute exact FP16/INT8/INT4 weight + GQA KV-cache footprints up to 64k context and plot the compression-vs-perplexity and VRAM panels with `plt.show()`.
+
+</Steps>
+
+A starter skeleton to structure your implementation:
+
+```python norun title="quant_profiler.py (starter)"
+import copy
+import math
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+# TODO 1: Load data/reviews.csv (keep_default_na=False) and build train_ids / val_ids
+# TODO 2: Define RMSNorm, MiniBlock, MiniGPT and train target_gpt + draft_gpt
+# TODO 3: Implement quantize_dequantize_sym, quantize_nf4_group, effective_bits
+# TODO 4: Audit FP32, INT8 (ch/pt), NF4 (g=64), INT4 (g=32, g=64, pt)
+# TODO 5: Implement SmoothQuant migration on outlier-injected MiniGPT activations
+# TODO 6: Prove speculative rejection sampling TVD < 0.01 and decode with K=4
+# TODO 7: Compute 70B VRAM budgets and plot the 2-panel dashboard with plt.show()
+```
+
+## Rubric
+
+| Criterion | Meets expectations | Exceeds expectations |
+|---|---|---|
+| Quantization engine | Exact symmetric per-tensor, per-channel, and group-wise quantizers with clamping and padding | Also implements NF4 quantile quantization and tracks true `eff_bits` including FP16 scale metadata |
+| SmoothQuant proof | Verifies exact FP32 invariance (`max_diff < 1e-4`) and lowers W8A8 MSE under activation outliers | Sweeps $\alpha$ and explains why over-migration ($\alpha \to 1$) hurts weight quantization |
+| Speculative decoding | Implements rejection sampling with residual correction and bonus token; cuts target calls by $\ge 2.5\times$ | Proves statistical equivalence (`TVD < 0.01`) and compares a smaller draft model against an INT4 self-speculative draft |
+| Hardware modeling &amp; chart | Clean 2-panel dashboard comparing compression vs. perplexity and 70B VRAM vs. context length | Annotates 24 GB / 80 GB hardware limits and highlights when KV-cache overtakes weights |
+| Code quality &amp; assertions | Deterministic (`seed=42`, 1 thread), ruff-clean, under 15s, with automated assertions on every stage | Reusable modular helper functions with clear type hints |
+
+## Stretch goals
+
+- **Double quantization simulator:** Quantize the FP16/FP32 per-group scales of `INT4 g=64` into symmetric 8-bit scales (in blocks of 256 scales), verify the new effective bit width (`~4.127` bits/weight), and measure the additional perplexity delta.
+- **AWQ salient-channel scaling:** Rank each linear layer's input channels by mean activation magnitude $\bar{a}_j$, scale the top 5% salient channels up by $s_j = 2.0$ before INT4 quantization (and divide activations by $s_j$), and compare output MSE against unscaled group-wise INT4.
+- **KV-cache INT8 / FP8 quantization:** Quantize the projected `k` and `v` tensors inside `MiniBlock` to symmetric INT8 and measure the validation perplexity impact alongside the 50% KV-cache memory savings.
+
+## Reference solution
+
+<Aside type="tip">
+Build and test your own profiler first. Open the reference solution below to verify your quantization math, SmoothQuant invariance check, speculative acceptance rate, and 2-panel dashboard.
+</Aside>
+
+<details>
+<summary>Reference solution</summary>
+
+```python
+import copy
+import math
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+# 1. Load and tokenize data/reviews.csv
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+clean_texts = [re.sub(r"\s+", " ", t.strip().lower()) for t in reviews["text"]]
+corpus = "\n".join(clean_texts[:900]) + "\n"
+
+chars = sorted(set(corpus))
+stoi = {ch: i for i, ch in enumerate(chars)}
+vocab_size = len(chars)
+data_ids = torch.tensor([stoi[ch] for ch in corpus], dtype=torch.long)
+split_idx = int(0.85 * len(data_ids))
+train_ids, val_ids = data_ids[:split_idx], data_ids[split_idx:]
+
+
+# 2. Compact MiniGPT architecture and training
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x / rms) * self.weight
+
+
+class MiniBlock(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.norm1 = RMSNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.proj = nn.Linear(d_model, d_model, bias=False)
+        self.norm2 = RMSNorm(d_model)
+        self.fc1 = nn.Linear(d_model, hidden_dim, bias=False)
+        self.fc2 = nn.Linear(hidden_dim, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        q, k, v = self.qkv(self.norm1(x)).chunk(3, dim=-1)
+        q = q.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        mask = torch.triu(
+            torch.ones(seq_len, seq_len, dtype=torch.bool, device=x.device), diagonal=1
+        )
+        attn = F.softmax(scores.masked_fill(mask, float("-inf")), dim=-1) @ v
+        out = attn.transpose(1, 2).contiguous().view(bsz, seq_len, dim)
+        x = x + self.proj(out)
+        return x + self.fc2(F.silu(self.fc1(self.norm2(x))))
+
+
+class MiniGPT(nn.Module):
+    def __init__(
+        self, vocab_size: int, d_model: int = 64, n_layers: int = 2, n_heads: int = 4
+    ) -> None:
+        super().__init__()
+        self.max_len = 64
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(self.max_len, d_model)
+        self.blocks = nn.ModuleList(
+            [MiniBlock(d_model, n_heads, 2 * d_model) for _ in range(n_layers)]
+        )
+        self.norm_f = RMSNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.lm_head.weight = self.tok_emb.weight
+        self.apply(self._init_weights)
+
+    @staticmethod
+    def _init_weights(mod: nn.Module) -> None:
+        if isinstance(mod, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(mod.weight, mean=0.0, std=0.04)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        pos = torch.arange(idx.shape[1], device=idx.device)
+        x = self.tok_emb(idx) + self.pos_emb(pos)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.lm_head(self.norm_f(x))
+
+
+def sample_batch(
+    stream: torch.Tensor, bs: int, seq_len: int, gen: torch.Generator
+) -> tuple[torch.Tensor, torch.Tensor]:
+    starts = torch.randint(0, len(stream) - seq_len - 1, (bs,), generator=gen)
+    seqs = torch.stack([stream[s : s + seq_len + 1] for s in starts])
+    return seqs[:, :-1], seqs[:, 1:]
+
+
+@torch.no_grad()
+def eval_ppl(model: nn.Module, stream: torch.Tensor, seq_len: int = 48) -> float:
+    model.eval()
+    xs = torch.stack([stream[i * seq_len : (i + 1) * seq_len] for i in range(32)])
+    ys = torch.stack(
+        [stream[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(32)]
+    )
+    loss = F.cross_entropy(model(xs).reshape(-1, vocab_size), ys.reshape(-1))
+    return math.exp(loss.item())
+
+
+def train_minigpt(model: nn.Module, steps: int, max_lr: float) -> None:
+    opt = torch.optim.AdamW(model.parameters(), lr=max_lr, weight_decay=0.01)
+    gen = torch.Generator().manual_seed(42)
+    for step in range(steps):
+        lr = max_lr * (0.1 + 0.45 * (1.0 + math.cos(math.pi * step / steps)))
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+        xb, yb = sample_batch(train_ids, bs=16, seq_len=48, gen=gen)
+        loss = F.cross_entropy(model(xb).reshape(-1, vocab_size), yb.reshape(-1))
+        opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
+
+torch.manual_seed(42)
+target_gpt = MiniGPT(vocab_size, d_model=64, n_layers=2, n_heads=4)
+train_minigpt(target_gpt, steps=240, max_lr=8e-3)
+
+torch.manual_seed(42)
+draft_gpt = MiniGPT(vocab_size, d_model=32, n_layers=1, n_heads=2)
+train_minigpt(draft_gpt, steps=180, max_lr=1e-2)
+
+fp32_ppl = eval_ppl(target_gpt, val_ids)
+draft_ppl = eval_ppl(draft_gpt, val_ids)
+assert fp32_ppl < 9.5 and draft_ppl < 12.0
+print(f"Baselines | target FP32 PPL={fp32_ppl:.3f}, draft FP32 PPL={draft_ppl:.3f}")
+
+
+# 3. Quantization engine (symmetric + NF4 + effective bits)
+NF4_LEVELS = torch.tensor(
+    [
+        -1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
+        0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0,
+    ],
+    dtype=torch.float32,
+)
+
+
+def quantize_dequantize_sym(
+    w: torch.Tensor, bits: int, group_size: int | None
+) -> torch.Tensor:
+    qmax = (1 << (bits - 1)) - 1
+    if group_size is None:
+        s = w.abs().amax().clamp(min=1e-8) / qmax
+        return torch.clamp(torch.round(w / s), -qmax, qmax) * s
+    if group_size == -1:
+        s = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / qmax
+        return torch.clamp(torch.round(w / s), -qmax, qmax) * s
+    flat = w.reshape(-1)
+    pad = (-flat.numel()) % group_size
+    if pad:
+        flat = F.pad(flat, (0, pad))
+    grp = flat.reshape(-1, group_size)
+    s = grp.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / qmax
+    dq = (torch.clamp(torch.round(grp / s), -qmax, qmax) * s).reshape(-1)
+    return dq[: w.numel()].reshape(w.shape)
+
+
+def quantize_nf4_group(w: torch.Tensor, group_size: int = 64) -> torch.Tensor:
+    flat = w.reshape(-1)
+    pad = (-flat.numel()) % group_size
+    if pad:
+        flat = F.pad(flat, (0, pad))
+    grp = flat.reshape(-1, group_size)
+    s = grp.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    idx = ((grp / s).unsqueeze(-1) - NF4_LEVELS).abs().argmin(dim=-1)
+    dq = (NF4_LEVELS[idx] * s).reshape(-1)
+    return dq[: w.numel()].reshape(w.shape)
+
+
+def effective_bits(bits: int, group_size: int | None, row_width: int = 64) -> float:
+    if group_size is None:
+        return float(bits)
+    if group_size == -1:
+        return bits + 16.0 / row_width
+    return bits + 16.0 / group_size
+
+
+def audit_quantization(
+    model: nn.Module, name: str, bits: int, group_size: int | None, nf4: bool = False
+) -> tuple[nn.Module, dict[str, str | float]]:
+    if bits == 32:
+        return model, {
+            "scheme": name,
+            "eff_bits": 32.0,
+            "comp_fp32": 1.0,
+            "mse": 0.0,
+            "val_ppl": fp32_ppl,
+        }
+    qm = copy.deepcopy(model)
+    mses: list[float] = []
+    seen: set[int] = set()
+    for mod in qm.modules():
+        if isinstance(mod, nn.Linear) and id(mod.weight) not in seen:
+            seen.add(id(mod.weight))
+            w = mod.weight.data
+            wq = (
+                quantize_nf4_group(w, group_size or 64)
+                if nf4
+                else quantize_dequantize_sym(w, bits, group_size)
+            )
+            mses.append(F.mse_loss(wq, w).item())
+            mod.weight.data.copy_(wq)
+    b_eff = effective_bits(bits, group_size)
+    return qm, {
+        "scheme": name,
+        "eff_bits": round(b_eff, 3),
+        "comp_fp32": round(32.0 / b_eff, 2),
+        "mse": float(np.mean(mses)),
+        "val_ppl": round(eval_ppl(qm, val_ids), 3),
+    }
+
+
+audit_specs = [
+    ("FP32", 32, None, False),
+    ("INT8 per-channel", 8, -1, False),
+    ("INT8 per-tensor", 8, None, False),
+    ("NF4 g=64", 4, 64, True),
+    ("INT4 g=32", 4, 32, False),
+    ("INT4 g=64", 4, 64, False),
+    ("INT4 per-tensor", 4, None, False),
+]
+quant_models: dict[str, nn.Module] = {}
+audit_rows = []
+for name, bits, g, is_nf4 in audit_specs:
+    qm, row = audit_quantization(target_gpt, name, bits, g, is_nf4)
+    quant_models[name] = qm
+    audit_rows.append(row)
+
+audit_df = pd.DataFrame(audit_rows)
+print("\n=== Quantization Audit ===")
+print(audit_df.to_string(index=False))
+
+by_scheme = {r["scheme"]: r for r in audit_rows}
+assert abs(by_scheme["INT8 per-channel"]["val_ppl"] - fp32_ppl) < 0.05
+assert by_scheme["INT4 g=32"]["mse"] < by_scheme["INT4 per-tensor"]["mse"]
+assert by_scheme["INT4 g=32"]["val_ppl"] < by_scheme["INT4 per-tensor"]["val_ppl"]
+
+
+# 4. SmoothQuant outlier migration audit
+with torch.no_grad():
+    seq_in = val_ids[:48].unsqueeze(0)
+    h0 = target_gpt.tok_emb(seq_in) + target_gpt.pos_emb(torch.arange(48))
+    act_x = target_gpt.blocks[0].norm2(h0).squeeze(0).clone()
+act_x[:, 3] *= 30.0
+act_x[:, 19] *= 20.0
+w_fc1_t = target_gpt.blocks[0].fc1.weight.detach().T.clone()
+y_ref = act_x @ w_fc1_t
+
+
+def smoothquant_migrate(
+    x: torch.Tensor, w: torch.Tensor, alpha: float = 0.5
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    a_max = x.abs().amax(dim=0).clamp(min=1e-5)
+    w_max = w.abs().amax(dim=1).clamp(min=1e-5)
+    s = (a_max.pow(alpha) / w_max.pow(1.0 - alpha)).clamp(min=1e-5)
+    return x / s.unsqueeze(0), w * s.unsqueeze(1), s
+
+
+x_sm, w_sm, _ = smoothquant_migrate(act_x, w_fc1_t, alpha=0.5)
+inv_err = (x_sm @ w_sm - y_ref).abs().max().item()
+mse_naive = F.mse_loss(
+    quantize_dequantize_sym(act_x, 8, -1) @ quantize_dequantize_sym(w_fc1_t, 8, None),
+    y_ref,
+).item()
+mse_sq = F.mse_loss(
+    quantize_dequantize_sym(x_sm, 8, -1) @ quantize_dequantize_sym(w_sm, 8, None),
+    y_ref,
+).item()
+assert inv_err < 1e-4
+assert mse_sq < 0.5 * mse_naive
+print(
+    f"\nSmoothQuant | inv_err={inv_err:.2e}, "
+    f"naive W8A8 MSE={mse_naive:.2e}, SQ MSE={mse_sq:.2e} ({mse_naive / mse_sq:.2f}x)"
+)
+
+
+# 5. Lossless speculative decoding audit
+rng = np.random.default_rng(42)
+p_vec = np.array([0.40, 0.30, 0.15, 0.10, 0.05])
+q_vec = np.array([0.20, 0.45, 0.15, 0.10, 0.10])
+draws = rng.choice(len(q_vec), size=25_000, p=q_vec)
+acc_mask = rng.random(25_000) < np.minimum(1.0, p_vec[draws] / q_vec[draws])
+res_dist = np.maximum(0.0, p_vec - q_vec)
+res_dist /= res_dist.sum()
+out_draws = np.where(acc_mask, draws, rng.choice(len(p_vec), size=25_000, p=res_dist))
+emp_p = np.bincount(out_draws, minlength=len(p_vec)) / 25_000
+tvd = float(0.5 * np.abs(emp_p - p_vec).sum())
+assert tvd < 0.01
+
+
+@torch.no_grad()
+def speculative_decode(
+    target: nn.Module,
+    draft: nn.Module,
+    prompt_ids: list[int],
+    max_new: int = 36,
+    k: int = 4,
+    temperature: float = 0.8,
+    seed: int = 42,
+) -> tuple[list[int], int, int, int]:
+    gen = torch.Generator().manual_seed(seed)
+    seq = list(prompt_ids)
+    t_calls, proposed, accepted = 0, 0, 0
+    while len(seq) - len(prompt_ids) < max_new:
+        d_seq, d_toks, d_probs = list(seq), [], []
+        for _ in range(k):
+            inp = torch.tensor([d_seq[-draft.max_len :]], dtype=torch.long)
+            q_d = F.softmax(draft(inp)[0, -1] / temperature, dim=-1)
+            tok = int(torch.multinomial(q_d, 1, generator=gen).item())
+            d_toks.append(tok)
+            d_probs.append(q_d)
+            d_seq.append(tok)
+        proposed += k
+        ctx = d_seq[-target.max_len :]
+        logits_t = target(torch.tensor([ctx], dtype=torch.long))[0] / temperature
+        t_calls += 1
+        start = len(ctx) - k - 1
+        p_ds = [F.softmax(logits_t[start + i], dim=-1) for i in range(k + 1)]
+        all_ok = True
+        for i in range(k):
+            tok, p_i, q_i = d_toks[i], p_ds[i], d_probs[i]
+            if torch.rand(1, generator=gen).item() < min(
+                1.0, (p_i[tok] / q_i[tok].clamp(min=1e-12)).item()
+            ):
+                seq.append(tok)
+                accepted += 1
+                if len(seq) - len(prompt_ids) >= max_new:
+                    all_ok = False
+                    break
+            else:
+                res = torch.clamp(p_i - q_i, min=0.0)
+                res = res / res.sum()
+                seq.append(int(torch.multinomial(res, 1, generator=gen).item()))
+                all_ok = False
+                break
+        if all_ok and len(seq) - len(prompt_ids) < max_new:
+            seq.append(int(torch.multinomial(p_ds[k], 1, generator=gen).item()))
+    return seq, t_calls, proposed, accepted
+
+
+p_ids = [stoi[c] for c in "the quality is "]
+_, calls_sm, prop_sm, acc_sm = speculative_decode(target_gpt, draft_gpt, p_ids)
+_, calls_q4, prop_q4, acc_q4 = speculative_decode(
+    target_gpt, quant_models["INT4 g=32"], p_ids
+)
+assert calls_sm <= 14 and calls_q4 <= 14
+print(
+    f"Speculative | MC TVD={tvd:.4f} | "
+    f"1L draft: {calls_sm} calls ({acc_sm / prop_sm:.1%} acc) | "
+    f"INT4 g32 draft: {calls_q4} calls ({acc_q4 / prop_q4:.1%} acc)"
+)
+
+
+# 6. 2-panel Memory-vs-Quality and 70B VRAM Dashboard
+def vram_70b_gb(eff_bits: float, ctx_len: int, batch: int = 8) -> float:
+    w_bytes = 70e9 * (eff_bits / 8.0)
+    kv_bytes = 2 * 80 * 8 * 128 * ctx_len * batch * 2  # GQA L=80, H_kv=8, FP16 KV
+    return (w_bytes + kv_bytes) / (1024**3)
+
+
+ctx_k = np.array([2, 4, 8, 16, 32, 64])
+fig, axes = plt.subplots(1, 2, figsize=(11.0, 4.4), dpi=130)
+
+# Panel 1: Compression vs. Validation Perplexity
+scatter_colors = [
+    "#4c78a8",
+    "#72b7b2",
+    "#72b7b2",
+    "#54a24b",
+    "#2ca02c",
+    "#f58518",
+    "#e45756",
+]
+axes[0].scatter(
+    audit_df["comp_fp32"],
+    audit_df["val_ppl"],
+    s=85,
+    c=scatter_colors,
+    zorder=5,
+)
+label_offsets = {
+    "FP32": (8, 4),
+    "INT8 per-channel": (-18, 10),
+    "INT8 per-tensor": (8, -14),
+    "NF4 g=64": (-58, -16),
+    "INT4 g=32": (-56, 8),
+    "INT4 g=64": (-58, 4),
+    "INT4 per-tensor": (-82, -14),
+}
+for _, r in audit_df.iterrows():
+    axes[0].annotate(
+        r["scheme"],
+        (r["comp_fp32"], r["val_ppl"]),
+        xytext=label_offsets[r["scheme"]],
+        textcoords="offset points",
+        fontsize=7.5,
+    )
+axes[0].set_xlim(0.5, 9.0)
+axes[0].set_ylim(8.35, 8.90)
+axes[0].set_xlabel("Compression ratio vs. FP32 (higher is smaller)")
+axes[0].set_ylabel("MiniGPT validation perplexity (lower is better)")
+axes[0].set_title("Compression vs. quality Pareto frontier")
+axes[0].grid(alpha=0.25)
+
+# Panel 2: 70B Total VRAM vs. Context Length (B=8)
+for label, bits, col in [
+    ("70B FP16 + FP16 KV (B=8)", 16.0, "#e45756"),
+    ("70B INT8 + FP16 KV (B=8)", 8.0, "#f58518"),
+    ("70B INT4 g=128 + FP16 KV (B=8)", 4.125, "#54a24b"),
+]:
+    vals = [vram_70b_gb(bits, int(c * 1024), batch=8) for c in ctx_k]
+    axes[1].plot(ctx_k, vals, marker="o", lw=2.0, color=col, label=label)
+axes[1].axhline(80, color="black", ls="--", lw=1.3, label="1x 80 GB GPU")
+axes[1].axhline(160, color="gray", ls=":", lw=1.3, label="2x 80 GB GPUs")
+axes[1].set_xlabel("Context length per request (k tokens)")
+axes[1].set_ylabel("Total VRAM (GiB)")
+axes[1].set_title("70B LLM VRAM budget vs. context length (batch B=8)")
+axes[1].legend(fontsize=7.5, loc="upper left")
+axes[1].grid(alpha=0.25)
+
+plt.tight_layout()
+plt.show()
+```
+
+```text title="Output"
+Baselines | target FP32 PPL=8.432, draft FP32 PPL=10.718
+
+=== Quantization Audit ===
+          scheme  eff_bits  comp_fp32          mse  val_ppl
+            FP32     32.00       1.00 0.000000e+00 8.431816
+INT8 per-channel      8.25       3.88 2.731504e-07 8.431000
+ INT8 per-tensor      8.00       4.00 7.991015e-07 8.435000
+        NF4 g=64      4.25       7.53 6.303757e-05 8.511000
+       INT4 g=32      4.50       7.11 6.882445e-05 8.521000
+       INT4 g=64      4.25       7.53 8.567087e-05 8.625000
+ INT4 per-tensor      4.00       8.00 2.644113e-04 8.793000
+
+SmoothQuant | inv_err=1.91e-06, naive W8A8 MSE=2.73e-03, SQ MSE=9.50e-04 (2.87x)
+Speculative | MC TVD=0.0062 | 1L draft: 10 calls (67.5% acc) | INT4 g32 draft: 8 calls (90.6% acc)
+```
+
+<Figure src="generated/llms/60-quantization-and-inference/project/fig-01.png" alt="Two-panel quantization and inference dashboard. Left: compression ratio vs. MiniGPT validation perplexity scatter plot showing INT8 per-channel matching FP32 at 3.88x compression, NF4 g=64 and INT4 g=32 achieving over 7x compression with less than +0.09 perplexity increase, and per-tensor INT4 degrading to 8.793. Right: 70B LLM total VRAM (weights plus batch-8 GQA KV-cache) vs. context length up to 64k tokens across FP16, INT8, and INT4 against 1x 80 GB and 2x 80 GB GPU limits." caption="LLM Quantization and Inference Profiler dashboard: MiniGPT compression-vs-perplexity frontier (left) and 70B VRAM scaling vs. context length (right)." />
+
+</details>

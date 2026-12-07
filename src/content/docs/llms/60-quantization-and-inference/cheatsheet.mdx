@@ -1,0 +1,179 @@
+---
+title: "60. Quantization and efficient inference — Cheat sheet"
+description: Quick reference for FP32/FP16/BF16/FP8 formats, symmetric and asymmetric INT8, group-wise INT4 and NF4, SmoothQuant, AWQ, LLM VRAM and KV-cache sizing, roofline arithmetic intensity, and lossless speculative decoding.
+sidebar:
+  order: 4
+---
+
+The essentials of [module 60](/llms/60-quantization-and-inference/) on one page: every quantization formula, VRAM and roofline budget, and speculative-decoding pattern paired with verified PyTorch code.
+
+## Quick lookup
+
+| I want to… | Use… | Formula / Note |
+|---|---|---|
+| avoid `FP16` overflow/underflow in training | `torch.bfloat16` | 8 exponent bits (same range as `FP32`), 7 mantissa bits |
+| inspect dtype limits and precision | `torch.finfo(dtype)` | `.max`, `.tiny`, `.eps` |
+| quantize weights symmetrically (INT8/INT4) | `s = w.abs().amax() / qmax` | $q = \operatorname{clip}(\operatorname{round}(w/s), -q_{\max}, q_{\max})$, $0 \to 0$ |
+| quantize skewed / ReLU activations | asymmetric UINT8 with zero-point $z$ | $s = (x_{\max} - x_{\min})/255$, $z = \operatorname{round}(-x_{\min}/s)$ |
+| stop one outlier from ruining INT4 | group-wise scaling ($g = 32, 64, 128$) | reshape to `(-1, g)` before `amax(dim=-1, keepdim=True)` |
+| compute true bits/weight with scales | `bits + scale_bits / group_size` | INT4 `g=32` + FP16 scale $= 4.50$ bits/weight |
+| apply double quantization overhead | `bits + 8 / g1 + 32 / (g1 * g2)` | QLoRA `g1=64, g2=256` $\approx 4.127$ bits/weight |
+| use Gaussian-optimal 4-bit bins | NormalFloat4 (`NF4`) codebook | 16 equal-probability quantiles of $\mathcal{N}(0, 1)$ |
+| migrate activation outliers for W8A8 | SmoothQuant diagonal scale $s$ | $s_j = \max(\lvert X_{:,j}\rvert)^\alpha / \max(\lvert W_{j,:}\rvert)^{1-\alpha}$ |
+| protect ~1% salient INT4 weight channels | AWQ activation-guided scaling | scale salient channels up by $s_j \gt 1$ before INT4 rounding |
+| size model weights in GiB | `N * (eff_bits / 8) / 1024**3` | 70B INT4 `g=128` $\approx 33.6\text{ GiB}$ |
+| size GQA KV-cache in GiB | `2 * L * H_kv * d_h * T * B * bytes / 1024**3` | scales linearly with context $T$ and batch $B$ |
+| check compute vs. memory bottleneck | $\text{AI} = \text{FLOPs} / \text{Bytes}$ | linear layer: $\text{AI} \approx 16 M / b$; compare vs. GPU ridge |
+| cap theoretical decode tok/s | `(BW_GB_s / step_bytes_GB) * B` | `step_bytes` = weights $+$ active KV-cache |
+| eliminate KV-cache fragmentation | PagedAttention + continuous batching | fixed-size KV blocks + token-level scheduling |
+| accept/reject speculative draft token | `u < min(1.0, p[tok] / q[tok])` | exact lossless sampling from target $p$ |
+| resample after speculative rejection | `norm(torch.clamp(p - q, min=0.0))` | never sample raw `p` on rejection |
+| predict tokens per target pass | `(1 - alpha**(K + 1)) / (1 - alpha)` | reaches up to $K + 1$ when $\alpha \to 1$ |
+
+## Floating-point layouts
+
+| Format | Bits | Sign / Exp / Mant | Max finite | Min normal | Precision vs. range trade-off |
+|---|---:|---|---:|---:|---|
+| `FP32` | 32 | `1 / 8 / 23` | $3.40 \times 10^{38}$ | $1.18 \times 10^{-38}$ | Master weights, norms, loss accumulation |
+| `FP16` | 16 | `1 / 5 / 10` | $65{,}504$ | $6.10 \times 10^{-5}$ | Higher precision, overflows easily without scaling |
+| `BF16` | 16 | `1 / 8 / 7` | $3.39 \times 10^{38}$ | $1.18 \times 10^{-38}$ | Safe training range, coarser rounding ($\epsilon \approx 7.8\times 10^{-3}$) |
+| `FP8 E4M3` | 8 | `1 / 4 / 3` | $448$ | $1.56 \times 10^{-2}$ | Forward weights &amp; activations on H100/B200 |
+| `FP8 E5M2` | 8 | `1 / 5 / 2` | $57{,}344$ | $6.10 \times 10^{-5}$ | Backward gradients in FP8 training |
+
+## Symmetric, asymmetric, and group-wise quantization
+
+```python
+import torch
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+
+def qdq_symmetric(
+    w: torch.Tensor, bits: int = 4, group_size: int | None = 32
+) -> torch.Tensor:
+    qmax = (1 << (bits - 1)) - 1
+    if group_size is None:  # per-tensor
+        s = w.abs().amax().clamp(min=1e-8) / qmax
+        return torch.clamp(torch.round(w / s), -qmax, qmax) * s
+    if group_size == -1:  # per-channel (per row)
+        s = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / qmax
+        return torch.clamp(torch.round(w / s), -qmax, qmax) * s
+    flat = w.reshape(-1)
+    pad = (-flat.numel()) % group_size
+    if pad:
+        flat = F.pad(flat, (0, pad))
+    grp = flat.reshape(-1, group_size)
+    s = grp.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / qmax
+    dq = (torch.clamp(torch.round(grp / s), -qmax, qmax) * s).reshape(-1)
+    return dq[: w.numel()].reshape(w.shape)
+
+
+def qdq_asymmetric_uint8(x: torch.Tensor) -> torch.Tensor:
+    s = (x.amax() - x.amin()).clamp(min=1e-8) / 255.0
+    zp = torch.clamp(torch.round(-x.amin() / s), 0, 255)
+    q = torch.clamp(torch.round(x / s) + zp, 0, 255)
+    return (q - zp) * s
+
+
+w = torch.randn(32, 64) * 0.1
+w[0] *= 15.0  # single outlier channel
+mse_pt = F.mse_loss(qdq_symmetric(w, 4, None)[1:], w[1:]).item()
+mse_g32 = F.mse_loss(qdq_symmetric(w, 4, 32)[1:], w[1:]).item()
+print(f"INT4 outlier rescue | per-tensor={mse_pt:.2e}, g=32={mse_g32:.2e}")
+```
+
+```text title="Output"
+INT4 outlier rescue | per-tensor=8.95e-03, g=32=9.42e-05
+```
+
+## SmoothQuant diagonal migration
+
+```python
+torch.manual_seed(42)
+X = torch.randn(16, 32) * 0.3
+X[:, 0] *= 30.0  # activation outlier channel
+W = torch.randn(32, 32) * 0.1
+
+alpha = 0.5
+s = (
+    X.abs().amax(dim=0).clamp(min=1e-5).pow(alpha)
+    / W.abs().amax(dim=1).clamp(min=1e-5).pow(1.0 - alpha)
+)
+X_hat, W_hat = X / s.unsqueeze(0), W * s.unsqueeze(1)
+exact_err = (X_hat @ W_hat - X @ W).abs().max().item()
+mse_raw = F.mse_loss(
+    qdq_symmetric(X, 8, -1) @ qdq_symmetric(W, 8, None), X @ W
+).item()
+mse_sq = F.mse_loss(
+    qdq_symmetric(X_hat, 8, -1) @ qdq_symmetric(W_hat, 8, None), X @ W
+).item()
+print(f"exact_err={exact_err:.2e} | W8A8 MSE: raw={mse_raw:.2e}, sq={mse_sq:.2e}")
+```
+
+```text title="Output"
+exact_err=4.77e-07 | W8A8 MSE: raw=4.04e-04, sq=1.01e-04
+```
+
+## VRAM budget, roofline, and speculative rejection sampling
+
+```python
+import numpy as np
+
+
+def llm_vram_and_tok_s(
+    params_b: float,
+    eff_bits: float,
+    layers: int,
+    n_kv: int,
+    head_dim: int,
+    seq_len: int,
+    batch: int,
+    bw_gb_s: float,
+    kv_bytes: int = 2,
+) -> tuple[float, float, float]:
+    w_bytes = params_b * 1e9 * (eff_bits / 8.0)
+    kv_tot = 2 * layers * n_kv * head_dim * seq_len * batch * kv_bytes
+    gb = 1024**3
+    tok_s = (bw_gb_s / ((w_bytes + kv_tot) / 1e9)) * batch
+    return w_bytes / gb, kv_tot / gb, tok_s
+
+
+w_gb, kv_gb, tok_s = llm_vram_and_tok_s(
+    70.0, 4.125, 80, 8, 128, 8192, 4, bw_gb_s=2000.0
+)
+print(
+    f"70B INT4 B=4 T=8k | W={w_gb:.1f} GiB, "
+    f"KV={kv_gb:.1f} GiB, ceiling={tok_s:.1f} tok/s"
+)
+
+
+def spec_step_accept_or_resample(
+    p: np.ndarray, q: np.ndarray, draft_tok: int, u: float, rng: np.random.Generator
+) -> tuple[int, bool]:
+    if u < min(1.0, p[draft_tok] / max(q[draft_tok], 1e-12)):
+        return draft_tok, True
+    resid = np.maximum(0.0, p - q)
+    resid /= resid.sum()
+    return int(rng.choice(len(p), p=resid)), False
+
+
+alpha, k = 0.80, 4
+expected_tok = (1.0 - alpha ** (k + 1)) / (1.0 - alpha)
+print(f"Expected tokens/target pass (alpha={alpha}, K={k}): {expected_tok:.2f}")
+```
+
+```text title="Output"
+70B INT4 B=4 T=8k | W=33.6 GiB, KV=10.0 GiB, ceiling=170.8 tok/s
+Expected tokens/target pass (alpha=0.8, K=4): 3.36
+```
+
+## Gotchas
+
+- **Integer wrap-around without clipping:** Always `torch.clamp` to `[-qmax, qmax]` or `[0, 255]` *before* `.to(torch.int8)` or `.to(torch.uint8)`—otherwise overflow silently wraps around.
+- **Unsigned underflow on zero-point subtraction:** Cast `uint8` quantized tensors to signed `int32` or `float32` before computing `q - zero_point`.
+- **Under-counting scale metadata:** Group-wise INT4 (`g=32`) with FP16 scales takes `4.50` bits/weight, not `4.00`; at 70B scale that difference is over `4 GB` of VRAM.
+- **Forgetting KV-cache bandwidth:** At large batch size $B$ and long context $T$, reading the KV-cache every decode step rivals or exceeds reading the quantized weights.
+- **Biased speculative rejection:** Resampling from raw $p_i$ on rejection breaks exact target equivalence; always sample from $\operatorname{norm}(\max(0, p_i - q_i))$.
+- **SmoothQuant over-migration:** Setting $\alpha = 1.0$ dumps activation skyscrapers straight onto weights; start around $\alpha = 0.5$ and sweep on calibration data.

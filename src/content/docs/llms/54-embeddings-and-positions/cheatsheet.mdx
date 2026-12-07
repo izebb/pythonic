@@ -1,0 +1,162 @@
+---
+title: "54. Embeddings and positional encodings — Cheat sheet"
+description: Quick reference for nn.Embedding lookup tables, cosine similarity, weight tying, permutation equivariance, sinusoidal encodings, RoPE (real and complex), NTK/YaRN context scaling, and ALiBi in PyTorch.
+sidebar:
+  order: 4
+---
+
+The essentials of [Module 54](/llms/54-embeddings-and-positions/) on one page: every embedding lookup idiom, weight-tying pattern, and positional encoding formula verified in PyTorch.
+
+## Quick lookup
+
+| I want to… | Use… | Formula / Key detail |
+|---|---|---|
+| map token IDs to dense vectors | `nn.Embedding(V, d)` | $O(d)$ row lookup $E_{i,:}$; requires `torch.long` |
+| keep `<pad>` frozen at zero | `nn.Embedding(V, d, padding_idx=0)` | row `0` stays zeros and receives no gradient |
+| measure semantic similarity | `W = F.normalize(E, dim=-1); W @ W[i]` | $\cos(\mathbf{u},\mathbf{v}) = \frac{\mathbf{u}^\top\mathbf{v}}{\|\mathbf{u}\|\|\mathbf{v}\|}$ |
+| reduce embedding anisotropy | center `E - E.mean(dim=0)` before `F.normalize` | removes shared global mean direction |
+| tie input & output embeddings | `lm_head.weight = tok_emb.weight` | saves $V \times d$ params; alias, never `.copy_()` |
+| count unique params with tying | `sum(p.numel() for p in set(m.parameters()))` | deduplicates shared `nn.Parameter` |
+| add learned absolute positions | `tok_emb(ids) + pos_emb(torch.arange(T))` | GPT-2/BERT style; hard ceiling at $T_{\max}$ |
+| build sinusoidal encodings | `sin/cos(pos * 10000**(-2i/d))` | deterministic multi-scale clock; 0 params |
+| rotate `Q` and `K` with RoPE | `x1*cos - x2*sin`, `x1*sin + x2*cos` | $\langle R_m\mathbf{q}, R_n\mathbf{k}\rangle = \mathbf{q}^\top R_{n-m}\mathbf{k}$ |
+| write RoPE with complex numbers | `torch.view_as_real(x_c * torch.polar(1, a))` | equivalent to interleaved 2D real rotation |
+| extend RoPE $s\times$ via NTK scaling | `base_ntk = base * s**(d / (d - 2))` | preserves $\omega_0$; stretches $\omega_{\text{last}}$ by $s\times$ |
+| build causal ALiBi score bias | `slopes[:, None, None] * (j - i)` + `-inf` mask | $m_h = 2^{-8h/H}$; smooth zero-shot extrapolation |
+
+## Embedding lookup, cosine neighbors, and weight tying
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+
+V, d = 500, 32
+tok_emb = nn.Embedding(V, d, padding_idx=0)
+lm_head = nn.Linear(d, V, bias=False)
+lm_head.weight = tok_emb.weight  # weight tying: shares exact Parameter
+
+ids = torch.tensor([[0, 12, 47, 9]])  # (B=1, T=4), dtype=torch.long
+x = tok_emb(ids)                      # (1, 4, 32)
+logits = lm_head(x)                   # (1, 4, 500) == x @ tok_emb.weight.T
+
+# Cosine similarity against row 12
+W = F.normalize(tok_emb.weight.detach(), dim=-1)
+cos_12_47 = float(torch.dot(W[12], W[47]))
+
+print(
+    f"tied={lm_head.weight is tok_emb.weight} | pad_norm={x[0, 0].norm().item():.1f} | "
+    f"logits={tuple(logits.shape)} | cos(12,47)={cos_12_47:+.3f}"
+)
+```
+
+```text title="Output"
+tied=True | pad_norm=0.0 | logits=(1, 4, 500) | cos(12,47)=-0.094
+```
+
+## Sinusoidal positional encoding
+
+```python
+def sinusoidal_pe(max_len: int, d_model: int) -> torch.Tensor:
+    """Return (max_len, d_model) sinusoidal positional encodings."""
+    pos = torch.arange(max_len, dtype=torch.float32).unsqueeze(1)
+    freqs = 10000.0 ** (-torch.arange(0, d_model, 2, dtype=torch.float32) / d_model)
+    angles = pos * freqs
+    pe = torch.zeros(max_len, d_model)
+    pe[:, 0::2] = torch.sin(angles)
+    pe[:, 1::2] = torch.cos(angles)
+    return pe
+
+
+pe = sinusoidal_pe(max_len=128, d_model=16)
+print(f"pe shape={tuple(pe.shape)} | pos0_first4={pe[0, :4].tolist()}")
+```
+
+```text title="Output"
+pe shape=(128, 16) | pos0_first4=[0.0, 1.0, 0.0, 1.0]
+```
+
+## RoPE (split-half, complex) and NTK scaling
+
+```python
+def apply_rope_split(
+    x: torch.Tensor, positions: torch.Tensor, base: float = 10000.0
+) -> torch.Tensor:
+    """Split-half RoPE (Hugging Face convention) for (..., T, d)."""
+    half = x.shape[-1] // 2
+    freqs = base ** (-torch.arange(0, half, dtype=torch.float32) / half)
+    angles = positions.float().unsqueeze(-1) * freqs
+    c, s = torch.cos(angles), torch.sin(angles)
+    x1, x2 = x[..., :half], x[..., half:]
+    return torch.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1)
+
+
+def ntk_rope_base(base: float, scale: float, d_head: int) -> float:
+    """NTK-aware base adjustment for scale-x context extension."""
+    return base * (scale ** (d_head / (d_head - 2)))
+
+
+torch.manual_seed(7)
+q, k = torch.randn(1, 16), torch.randn(1, 16)
+dot1 = torch.dot(
+    apply_rope_split(q, torch.tensor([2]))[0],
+    apply_rope_split(k, torch.tensor([9]))[0],
+).item()
+dot2 = torch.dot(
+    apply_rope_split(q, torch.tensor([22]))[0],
+    apply_rope_split(k, torch.tensor([29]))[0],
+).item()
+print(
+    f"shift_diff={abs(dot1 - dot2):.2e} | "
+    f"4x NTK base (d=64)={ntk_rope_base(10000.0, 4.0, 64):,.1f}"
+)
+```
+
+```text title="Output"
+shift_diff=3.58e-07 | 4x NTK base (d=64)=41,829.4
+```
+
+## ALiBi causal slopes and bias matrix
+
+```python
+def build_alibi_bias(num_heads: int, seq_len: int) -> torch.Tensor:
+    """Return causal ALiBi additive bias of shape (H, T, T)."""
+    slopes = torch.tensor(
+        [2.0 ** (-8.0 * h / num_heads) for h in range(1, num_heads + 1)],
+        dtype=torch.float32,
+    )
+    pos = torch.arange(seq_len)
+    rel = (pos.unsqueeze(0) - pos.unsqueeze(1)).float()  # j - i <= 0 for j <= i
+    bias = slopes[:, None, None] * rel.unsqueeze(0)
+    future = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=1)
+    return bias.masked_fill(future.unsqueeze(0), float("-inf"))
+
+
+alibi = build_alibi_bias(num_heads=4, seq_len=5)
+print("ALiBi head 0, row 3:", alibi[0, 3].tolist())
+```
+
+```text title="Output"
+ALiBi head 0, row 3: [-0.75, -0.5, -0.25, 0.0, -inf]
+```
+
+## Positional encoding comparison matrix
+
+| Method | Injection site | Trainable params | Encodes relative offset? | Extrapolates past $T_{\max}$? | Notable models |
+|---|---|---:|---|---|---|
+| Learned Absolute | Added to $X$ | $T_{\max} \cdot d$ | Indirectly | No (`IndexError`) | GPT-2, BERT |
+| Sinusoidal | Added to $X$ | `0` | Linear shift $M_k$ | Defined, degrades | Original Transformer |
+| RoPE | Rotates `Q`, `K` | `0` | Exact in $Q_m^\top K_n$ | With NTK / YaRN | Llama, Mistral, Qwen, Gemma |
+| ALiBi | Added to $QK^\top$ | `0` | Exact linear $-m_h \cdot \Delta$ | Strong zero-shot | BLOOM, MPT |
+
+## Gotchas
+
+- **`nn.Embedding` requires integer IDs:** Passing `float32` raises `RuntimeError`. Always convert indices with `.long()`.
+- **Weight tying means aliasing, not copying:** `lm_head.weight = tok_emb.weight` binds one shared `nn.Parameter`. Calling `.data.copy_()` creates two separate tensors that immediately diverge during optimization.
+- **RoPE belongs on `Q` and `K` only:** Never apply RoPE to value vectors `V`—doing so breaks shift invariance and corrupts content representations.
+- **Watch the RoPE pairing convention:** Interleaved pairs `(0, 1), (2, 3), ...` and split-half pairs `(0, d/2), (1, d/2+1), ...` are algebraically equivalent when trained consistently, but incompatible across mismatched checkpoints.
+- **ALiBi sign and causal mask:** Past keys (`j < i`) must receive negative penalties (`-m_h * (i - j)`), and future keys (`j > i`) must be filled with `-inf` before softmax.
+- **Linear PI vs. NTK/YaRN:** Dividing all RoPE positions by `s` blurs adjacent tokens ($\Delta = 1$). Raise $\theta_{\text{base}}$ via NTK scaling or use YaRN band-wise ramps to protect high-frequency local dimensions.

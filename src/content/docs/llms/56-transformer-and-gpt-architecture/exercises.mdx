@@ -1,0 +1,1857 @@
+---
+title: "56. The Transformer and GPT architecture — Exercises"
+description: 25 progressive exercises covering the residual stream, LayerNorm vs. RMSNorm, Pre-LN vs. Post-LN stability, SwiGLU sizing, GPT-2 scaled residual initialization, full MiniGPT assembly, 6ND FLOPs accounting, and Sparse Top-k MoE routing.
+sidebar:
+  order: 2
+---
+
+import { Badge } from '@astrojs/starlight/components';
+
+Work through these 25 exercises in order. Each section runs in a fresh namespace after the shared setup block below, so every solution stands on its own.
+
+## Setup
+
+```python setup
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(1)
+torch.manual_seed(42)
+np.random.seed(42)
+
+reviews = pd.read_csv("data/reviews.csv", keep_default_na=False)
+
+
+def encode_reviews(texts: list[str], seq_len: int = 24) -> torch.Tensor:
+    """Encode review strings into fixed-length UTF-8 byte token tensors."""
+    rows: list[list[int]] = []
+    for text in texts:
+        raw = list(text.encode("utf-8"))[:seq_len]
+        raw += [0] * (seq_len - len(raw))
+        rows.append(raw)
+    return torch.tensor(rows, dtype=torch.long)
+```
+
+## Warm-up
+
+### M56-W01 · Residual highway gradient check
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: pass a random `(2, 8, 32)` tensor `x0` through a 12-layer `Linear(32, 32, bias=False) -> tanh` stack (weights initialized with `std=0.10`), once without skip connections and once with residual additions `h = h + tanh(layer(h))`. Compute `loss = h.pow(2).mean()` and print both input gradient norms to 6 decimal places.
+
+```text title="Expected output"
+plain=0.000000 | residual=0.628339
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+layers = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(12)])
+for layer in layers:
+    nn.init.normal_(layer.weight, std=0.10)
+x0 = torch.randn(2, 8, 32, requires_grad=True)
+# TODO: run plain stack and residual stack, backpropagate, and print both grad norms
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Clone `x0.detach().clone().requires_grad_(True)` before running the residual stack so gradients from the two runs do not accumulate on the same tensor.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+layers = nn.ModuleList([nn.Linear(32, 32, bias=False) for _ in range(12)])
+for layer in layers:
+    nn.init.normal_(layer.weight, std=0.10)
+
+x_plain = torch.randn(2, 8, 32, requires_grad=True)
+h = x_plain
+for layer in layers:
+    h = torch.tanh(layer(h))
+h.pow(2).mean().backward()
+g_plain = x_plain.grad.norm().item()
+
+x_res = x_plain.detach().clone().requires_grad_(True)
+h = x_res
+for layer in layers:
+    h = h + torch.tanh(layer(h))
+h.pow(2).mean().backward()
+g_res = x_res.grad.norm().item()
+
+print(f"plain={g_plain:.6f} | residual={g_res:.6f}")
+assert g_res > 1000 * g_plain
+```
+
+```text title="Output"
+plain=0.000000 | residual=0.628339
+```
+
+**How it works:**
+
+1. In the plain stack, multiplying by 12 contractive Jacobians shrinks the gradient by over a million times.
+2. Adding `h + tanh(layer(h))` introduces an identity term `I` into every layer's Jacobian, preserving a clean `0.628` gradient at layer 1.
+
+</details>
+
+### M56-W02 · Implement RMSNorm from scratch
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: implement `RMSNorm(dim, eps=1e-6)` as an `nn.Module` with a learned `weight` initialized to ones and no bias. Apply it to `x = torch.randn(4, 10, 64) * 4.0 + 1.5` (seeded with `42`) and print its parameter count, output RMS, and max deviation when `x` is scaled by `6.0`.
+
+```text title="Expected output"
+params=64 | out_rms=1.0000 | scale_err=4.77e-07
+```
+
+```python norun title="Starter"
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        # TODO: store eps and learned gain vector of ones
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # TODO: divide x by its per-token RMS and multiply by weight
+        raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)` to compute $1 / \operatorname{RMS}(x)$ cleanly.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        inv_rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * inv_rms * self.weight
+
+
+torch.manual_seed(42)
+norm = RMSNorm(64)
+x = torch.randn(4, 10, 64) * 4.0 + 1.5
+y = norm(x)
+scale_err = (y - norm(x * 6.0)).abs().max().item()
+n_params = sum(p.numel() for p in norm.parameters())
+out_rms = y.pow(2).mean().sqrt().item()
+print(f"params={n_params} | out_rms={out_rms:.4f} | scale_err={scale_err:.2e}")
+assert n_params == 64 and abs(out_rms - 1.0) < 1e-3 and scale_err < 1e-5
+```
+
+```text title="Output"
+params=64 | out_rms=1.0000 | scale_err=4.77e-07
+```
+
+**How it works:**
+
+1. Averaging `x.pow(2)` along `dim=-1` with `keepdim=True` computes each token's mean square independently.
+2. Scaling `x` by `6.0` multiplies numerator and denominator by `6.0`, so the factor cancels out up to floating-point $\varepsilon$.
+
+</details>
+
+### M56-W03 · Predict the output: RMSNorm scale vs. shift invariance
+
+<Badge text="Warm-up" variant="tip" />
+
+Predict the output: read the snippet below carefully before running it. Which of the two checks (`scale_invariant` and `shift_invariant`) prints `True` and which prints `False` for `RMSNorm` versus `nn.LayerNorm`?
+
+**Acceptance criteria:**
+
+- Write down all four boolean predictions before opening the solution.
+- Confirm your predictions match the verified output and explain why in one sentence.
+
+```python norun title="Starter"
+# Predict the 2 printed lines before running!
+torch.manual_seed(42)
+x = torch.randn(2, 4, 16) + 1.0
+ln = nn.LayerNorm(16, eps=1e-6)
+# Suppose rms(z) = z * torch.rsqrt(z.pow(2).mean(-1, keepdim=True) + 1e-6)
+# Line 1: LayerNorm scale_inv / shift_inv
+# Line 2: RMSNorm   scale_inv / shift_inv
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Adding a constant `+10.0` shifts the mean $\mu$ by `+10.0`. Does `RMSNorm` subtract $\mu$?
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+x = torch.randn(2, 4, 16) + 1.0
+ln = nn.LayerNorm(16, eps=1e-6)
+
+
+def rms_fn(z: torch.Tensor) -> torch.Tensor:
+    return z * torch.rsqrt(z.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+
+
+ln_scale = torch.allclose(ln(x), ln(x * 5.0), atol=1e-4)
+ln_shift = torch.allclose(ln(x), ln(x + 10.0), atol=1e-4)
+rms_scale = torch.allclose(rms_fn(x), rms_fn(x * 5.0), atol=1e-4)
+rms_shift = torch.allclose(rms_fn(x), rms_fn(x + 10.0), atol=1e-4)
+
+print(f"LayerNorm: scale={ln_scale}, shift={ln_shift}")
+print(f"RMSNorm:   scale={rms_scale}, shift={rms_shift}")
+assert ln_scale and ln_shift and rms_scale and not rms_shift
+```
+
+```text title="Output"
+LayerNorm: scale=True, shift=True
+RMSNorm:   scale=True, shift=False
+```
+
+**How it works:**
+
+1. `LayerNorm` subtracts the per-token mean first, so any uniform additive shift `+10.0` vanishes immediately.
+2. `RMSNorm` skips mean centering, so it preserves scale invariance (`True`) but changes under additive shifts (`False`).
+
+</details>
+
+### M56-W04 · Fix the bug: biased vs. unbiased LayerNorm variance
+
+<Badge text="Warm-up" variant="tip" />
+
+Fix the bug: the custom `broken_layernorm` below disagrees with `nn.LayerNorm(8, eps=1e-6)` by more than `0.06`. Find the subtle PyTorch `.var()` bug, fix it, and verify the max absolute difference drops below `1e-6`.
+
+```text title="Expected output"
+max_diff_fixed=2.38e-07
+```
+
+```python norun title="Starter"
+def broken_layernorm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    mean = x.mean(dim=-1, keepdim=True)
+    var = x.var(dim=-1, keepdim=True)  # BUG: wrong degrees of freedom
+    return (x - mean) / torch.sqrt(var + eps)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check the default value of `unbiased` (or `correction`) in `torch.Tensor.var()`. `nn.LayerNorm` divides by $d$, not $d - 1$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def fixed_layernorm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    mean = x.mean(dim=-1, keepdim=True)
+    var = x.var(dim=-1, unbiased=False, keepdim=True)
+    return (x - mean) / torch.sqrt(var + eps)
+
+
+torch.manual_seed(42)
+x = torch.randn(3, 5, 8) * 2.0
+ref = nn.LayerNorm(8, eps=1e-6, elementwise_affine=False)(x)
+max_diff = (fixed_layernorm(x) - ref).abs().max().item()
+print(f"max_diff_fixed={max_diff:.2e}")
+assert max_diff < 1e-6
+```
+
+```text title="Output"
+max_diff_fixed=2.38e-07
+```
+
+**How it works:**
+
+1. By default, `x.var()` applies Bessel's correction (`unbiased=True`), dividing by $d - 1 = 7$ instead of $d = 8$, which is a noticeable ~7% scale error at small widths.
+2. Setting `unbiased=False` computes the exact population variance used by `nn.LayerNorm`.
+
+</details>
+
+### M56-W05 · Compute parameter-matched SwiGLU hidden width
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: write `swiglu_hidden_dim(dim, multiple=64)` that computes $\lfloor \frac{8}{3} \cdot \text{dim} \rfloor$ rounded **up** to the nearest multiple of `multiple`. Print the aligned widths for `dim` in `[128, 256, 768, 2048, 4096]`.
+
+```text title="Expected output"
+{128: 384, 256: 704, 768: 2048, 2048: 5504, 4096: 10944}
+```
+
+```python norun title="Starter"
+def swiglu_hidden_dim(dim: int, multiple: int = 64) -> int:
+    # TODO: compute 8/3 * dim rounded up to nearest multiple
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+To round an integer `raw` up to a multiple of `m`, compute `((raw + m - 1) // m) * m`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def swiglu_hidden_dim(dim: int, multiple: int = 64) -> int:
+    raw = int(8 * dim / 3)
+    return ((raw + multiple - 1) // multiple) * multiple
+
+
+widths = {d: swiglu_hidden_dim(d, 64) for d in [128, 256, 768, 2048, 4096]}
+print(widths)
+assert widths[768] == 2048 and widths[4096] == 10944
+```
+
+```text title="Output"
+{128: 384, 256: 704, 768: 2048, 2048: 5504, 4096: 10944}
+```
+
+**How it works:**
+
+1. Three SwiGLU matrices (`w_gate`, `w_up`, `w_down`) at width $\frac{8}{3}d$ total $3 \cdot d \cdot \frac{8}{3}d = 8d^2$, matching a two-matrix $4\times$ MLP.
+2. Rounding up to a multiple of `64` keeps GEMM dimensions aligned for fast GPU Tensor Core execution.
+
+</details>
+
+### M56-W06 · Calculate GPT-2 scaled residual init std across depths
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: write `resid_init_std(n_layers, base_std=0.02)` returning `base_std / math.sqrt(2 * n_layers)`. Print a formatted line for `L` in `[6, 12, 24, 48, 96]` showing both the residual std and the variance shrinkage factor `2 * L`.
+
+```text title="Expected output"
+L= 6 -> std=0.00577 (var / 12)
+L=12 -> std=0.00408 (var / 24)
+L=24 -> std=0.00289 (var / 48)
+L=48 -> std=0.00204 (var / 96)
+L=96 -> std=0.00144 (var / 192)
+```
+
+```python norun title="Starter"
+def resid_init_std(n_layers: int, base_std: float = 0.02) -> float:
+    # TODO: return GPT-2 scaled residual standard deviation
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Each Transformer block has `2` residual additions (attention `wo` + FFN `w_down`), so an $L$-layer model has $2L$ residual branches.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def resid_init_std(n_layers: int, base_std: float = 0.02) -> float:
+    return base_std / math.sqrt(2 * n_layers)
+
+
+for n_l in [6, 12, 24, 48, 96]:
+    s = resid_init_std(n_l)
+    print(f"L={n_l:2d} -> std={s:.5f} (var / {2 * n_l})")
+
+assert abs(resid_init_std(96) - 0.02 / math.sqrt(192)) < 1e-12
+```
+
+```text title="Output"
+L= 6 -> std=0.00577 (var / 12)
+L=12 -> std=0.00408 (var / 24)
+L=24 -> std=0.00289 (var / 48)
+L=48 -> std=0.00204 (var / 96)
+L=96 -> std=0.00144 (var / 192)
+```
+
+**How it works:**
+
+1. Because variance scales as the square of standard deviation, dividing weight std by $\sqrt{2L}$ divides each branch's variance contribution by $2L$.
+2. Summing $2L$ such branches adds a constant variance independent of network depth $L$.
+
+</details>
+
+### M56-W07 · Compute weight-tying parameter savings
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: given three vocabulary-and-width configs—GPT-2 Small (`V=50257, d=768`), Llama-3 8B (`V=128256, d=4096`), and TinyByte (`V=256, d=128`)—compute how many parameters weight tying saves (`V * d`) and express each saving in millions (`M`) to 3 decimal places.
+
+```text title="Expected output"
+GPT-2 Small: 38.597M saved
+Llama-3 8B:  525.337M saved
+TinyByte:    0.033M saved
+```
+
+```python norun title="Starter"
+configs = [("GPT-2 Small", 50_257, 768), ("Llama-3 8B", 128_256, 4096), ("TinyByte", 256, 128)]
+# TODO: print parameters saved in millions for each config
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Tying `lm_head.weight = tok_emb.weight` removes one complete $(V, d)$ weight matrix, saving $V \times d$ parameters.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+configs = [
+    ("GPT-2 Small", 50_257, 768),
+    ("Llama-3 8B", 128_256, 4096),
+    ("TinyByte", 256, 128),
+]
+saved: dict[str, int] = {}
+for name, vocab, dim in configs:
+    n_saved = vocab * dim
+    saved[name] = n_saved
+    print(f"{name + ':':12s} {n_saved / 1e6:.3f}M saved")
+
+assert saved["Llama-3 8B"] == 128_256 * 4096
+```
+
+```text title="Output"
+GPT-2 Small: 38.597M saved
+Llama-3 8B:  525.337M saved
+TinyByte:    0.033M saved
+```
+
+**How it works:**
+
+1. For small models with large vocabularies like GPT-2 Small (124M total), tying saves `38.6M` parameters—nearly a third of the model!
+2. At 8B+ scale, Llama-3 leaves the 525M-parameter input and output tables untied because extra capacity in the output head improves performance while remaining only ~6.5% of total weights.
+
+</details>
+
+### M56-W08 · Estimate dense 6ND training FLOPs
+
+<Badge text="Warm-up" variant="tip" />
+
+Write the code: using the $6ND$ rule (`2ND` forward + `4ND` backward), compute total training FLOPs and forward-only FLOPs for a `1.5B` non-embedding dense model trained on `30B` Chinchilla-optimal tokens (20 tokens per parameter). Print both in scientific notation (`:.2e`) and verify `total == 3 * forward`.
+
+```text title="Expected output"
+forward=9.00e+19 | backward=1.80e+20 | total=2.70e+20
+```
+
+```python norun title="Starter"
+n_params = 1.5e9
+d_tokens = 30e9
+# TODO: compute forward (2ND), backward (4ND), and total (6ND) FLOPs
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Forward pass = $2 N D$, backward pass = $4 N D$, total = $6 N D$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+n_params = 1.5e9
+d_tokens = 30e9
+fwd = 2.0 * n_params * d_tokens
+bwd = 4.0 * n_params * d_tokens
+tot = fwd + bwd
+print(f"forward={fwd:.2e} | backward={bwd:.2e} | total={tot:.2e}")
+assert abs(tot - 6.0 * n_params * d_tokens) < 1.0 and abs(tot - 3.0 * fwd) < 1.0
+```
+
+```text title="Output"
+forward=9.00e+19 | backward=1.80e+20 | total=2.70e+20
+```
+
+**How it works:**
+
+1. Every weight participates in 1 multiply and 1 add per token during the forward pass (`2ND`).
+2. Backpropagation computes both activation gradients (`2ND`) and weight gradients (`2ND`), making total training compute `6ND = 3 * forward`.
+
+</details>
+
+## Core
+
+### M56-C01 · Implement bias-free SwiGLU and verify 8d^2 budget
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `SwiGLU(dim, hidden_dim)` with three bias-free linear layers (`w_gate`, `w_up`, `w_down`) and a standard `MLP4x(dim)` using `F.gelu`. At `dim = 384`, set `hidden_dim = 1024` (exact $\frac{8}{3} \times 384$) and verify both modules have identical parameter counts and produce output shape `(2, 16, 384)`.
+
+```text title="Expected output"
+MLP4x params=1,179,648 | SwiGLU params=1,179,648 | shape=(2, 16, 384)
+```
+
+```python norun title="Starter"
+class MLP4x(nn.Module):
+    # TODO: 2-matrix GELU MLP with hidden_dim = 4 * dim, bias=False
+    pass
+
+
+class SwiGLU(nn.Module):
+    # TODO: 3-matrix SiLU-gated FFN, bias=False
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Check that `w_gate` and `w_up` map `dim -> hidden_dim`, and `w_down` maps `hidden_dim -> dim`, all with `bias=False`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class MLP4x(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(dim, 4 * dim, bias=False)
+        self.fc2 = nn.Linear(4 * dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.gelu(self.fc1(x)))
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+torch.manual_seed(42)
+m_mlp = MLP4x(384)
+m_swi = SwiGLU(384, 1024)
+x = torch.randn(2, 16, 384)
+out = m_swi(x)
+p_mlp = sum(p.numel() for p in m_mlp.parameters())
+p_swi = sum(p.numel() for p in m_swi.parameters())
+print(f"MLP4x params={p_mlp:,} | SwiGLU params={p_swi:,} | shape={tuple(out.shape)}")
+assert p_mlp == p_swi == 8 * 384 * 384 and tuple(out.shape) == (2, 16, 384)
+```
+
+```text title="Output"
+MLP4x params=1,179,648 | SwiGLU params=1,179,648 | shape=(2, 16, 384)
+```
+
+**How it works:**
+
+1. Because `384` is divisible by `3`, $\frac{8}{3} \times 384 = 1024$ exactly, giving `3 * 384 * 1024 = 1,179,648` parameters—identical to `2 * 384 * 1536`.
+2. SwiGLU replaces a static nonlinearity with input-dependent multiplicative gating at the exact same weight budget.
+
+</details>
+
+### M56-C02 · Fix the bug: applying SiLU to both SwiGLU branches
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: the `BuggySwiGLU` class below applies `F.silu` to **both** `w_gate(x)` and `w_up(x)`, which clamps negative values near `-0.278` on both branches and crushes negative hidden dynamic range. Fix `forward()`, compare the minimum hidden value (`min()`) before `w_down` on a seeded `(4, 16, 64)` input, and verify the fixed version restores deep negative values (`< -2.0`).
+
+```text title="Expected output"
+buggy_min=-0.547 | fixed_min=-3.161
+```
+
+```python norun title="Starter"
+class BuggySwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # BUG: SiLU applied to both branches instead of gate only
+        return self.w_down(F.silu(self.w_gate(x)) * F.silu(self.w_up(x)))
+```
+
+<details>
+<summary>Hint 1</summary>
+
+In SwiGLU, `w_up(x)` is a linear projection (allowing unbounded positive and negative values), and only `w_gate(x)` passes through `F.silu`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+w_gate = nn.Linear(64, 192, bias=False)
+w_up = nn.Linear(64, 192, bias=False)
+x = torch.randn(4, 16, 64)
+
+with torch.no_grad():
+    h_buggy = F.silu(w_gate(x)) * F.silu(w_up(x))
+    h_fixed = F.silu(w_gate(x)) * w_up(x)
+
+buggy_min = h_buggy.min().item()
+fixed_min = h_fixed.min().item()
+print(f"buggy_min={buggy_min:.3f} | fixed_min={fixed_min:.3f}")
+assert buggy_min > -1.0 and fixed_min < -2.0
+```
+
+```text title="Output"
+buggy_min=-0.547 | fixed_min=-3.161
+```
+
+**How it works:**
+
+1. Because `SiLU(z)` never drops below `-0.278`, applying `SiLU` to both branches caps negative products tightly (`min = -0.547`), starving downstream neurons of strong negative activations.
+2. Leaving `w_up(x)` linear preserves full negative range (`min = -3.161`) while `SiLU(w_gate(x))` smoothly gates magnitude.
+
+</details>
+
+### M56-C03 · Measure residual-stream std drift across 24 sub-layers
+
+<Badge text="Core" variant="note" />
+
+Write the code: simulate 24 consecutive Pre-LN residual additions (`12` blocks) starting from `h = torch.randn(8, 16, 128)` where each branch computes `RMSNorm(h) @ W`. Compare `W` initialized with `std = 1/sqrt(128)` (unscaled) vs. `std = 1/sqrt(128 * 24)` (scaled). Print the final std for both and assert each lands within `5%` of its theoretical value ($\sqrt{25} = 5.0$ and $\sqrt{2} \approx 1.414$).
+
+```text title="Expected output"
+unscaled_std=5.117 (theory 5.000) | scaled_std=1.419 (theory 1.414)
+```
+
+```python norun title="Starter"
+def simulate_residual(n_sublayers: int, dim: int, scaled: bool) -> float:
+    # TODO: run n_sublayers of h = h + RMSNorm(h) @ W and return final h.std()
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Define `rms_norm(h) = h * torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + 1e-6)` and draw a fresh weight matrix `W` at each sub-layer.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def simulate_residual(n_sublayers: int, dim: int, scaled: bool) -> float:
+    torch.manual_seed(42)
+    h = torch.randn(8, 16, dim)
+    w_std = (1.0 / math.sqrt(dim)) / (math.sqrt(n_sublayers) if scaled else 1.0)
+    for _ in range(n_sublayers):
+        normed = h * torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        w = torch.randn(dim, dim) * w_std
+        h = h + normed @ w
+    return h.std().item()
+
+
+s_un = simulate_residual(24, 128, scaled=False)
+s_sc = simulate_residual(24, 128, scaled=True)
+print(
+    f"unscaled_std={s_un:.3f} (theory {math.sqrt(25):.3f}) | "
+    f"scaled_std={s_sc:.3f} (theory {math.sqrt(2):.3f})"
+)
+assert abs(s_un - 5.0) / 5.0 < 0.05 and abs(s_sc - math.sqrt(2)) / math.sqrt(2) < 0.05
+```
+
+```text title="Output"
+unscaled_std=5.117 (theory 5.000) | scaled_std=1.419 (theory 1.414)
+```
+
+**How it works:**
+
+1. Each normalized branch contributes unit variance when unscaled, so 24 additions yield $\operatorname{Var}(h_{24}) = 1 + 24 = 25$ ($\text{std} = 5.0$).
+2. Scaling each branch weight by $1 / \sqrt{24}$ contributes $1/24$ variance per branch, keeping $\operatorname{Var}(h_{24}) = 1 + 24 \cdot \frac{1}{24} = 2$ ($\text{std} \approx 1.414$).
+
+</details>
+
+### M56-C04 · Compare Post-LN vs. Pre-LN gradient dispersion
+
+<Badge text="Core" variant="note" />
+
+Interpret a result: run a 12-layer FFN-residual stack (`dim=64`, Xavier-initialized) in three modes—`post`, `pre`, and `pre_scaled`—and compute the coefficient of variation (`std / mean`) of the 12 per-layer gradient norms. Print each mode's CV and assert that `pre_scaled` achieves the lowest gradient dispersion across depth.
+
+```text title="Expected output"
+post CV=0.044 | pre CV=0.199 | pre_scaled CV=0.031
+```
+
+```python norun title="Starter"
+def stack_grad_cv(mode: str, n_layers: int = 12, dim: int = 64) -> float:
+    # TODO: build 12-layer stack in mode ('post', 'pre', 'pre_scaled'),
+    # backpropagate cross-entropy loss, and return std(grads) / mean(grads)
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Use `nn.LayerNorm(dim)` for `post` and `RMSNorm(dim)` for `pre` / `pre_scaled` (with a final `RMSNorm` before the output head in `pre` modes). Divide `f2.weight.data` by `math.sqrt(n_layers)` in `pre_scaled`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (
+            x
+            * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            * self.weight
+        )
+
+
+def stack_grad_cv(mode: str, n_layers: int = 12, dim: int = 64) -> float:
+    torch.manual_seed(42)
+    blocks = nn.ModuleList()
+    for _ in range(n_layers):
+        norm = nn.LayerNorm(dim) if mode == "post" else RMSNorm(dim)
+        f1 = nn.Linear(dim, 4 * dim, bias=False)
+        f2 = nn.Linear(4 * dim, dim, bias=False)
+        nn.init.xavier_uniform_(f1.weight)
+        nn.init.xavier_uniform_(f2.weight)
+        if mode == "pre_scaled":
+            f2.weight.data /= math.sqrt(n_layers)
+        blocks.append(nn.ModuleDict({"norm": norm, "f1": f1, "f2": f2}))
+    norm_f = RMSNorm(dim)
+    head = nn.Linear(dim, 256, bias=False)
+    nn.init.xavier_uniform_(head.weight)
+
+    h = torch.randn(4, 16, dim)
+    y = torch.randint(0, 256, (4, 16))
+    for blk in blocks:
+        if mode == "post":
+            h = blk["norm"](h + blk["f2"](F.gelu(blk["f1"](h))))
+        else:
+            h = h + blk["f2"](F.gelu(blk["f1"](blk["norm"](h))))
+    logits = head(h if mode == "post" else norm_f(h))
+    F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1)).backward()
+    grads = np.array([blk["f2"].weight.grad.norm().item() for blk in blocks])
+    return float(grads.std() / grads.mean())
+
+
+cv_post = stack_grad_cv("post")
+cv_pre = stack_grad_cv("pre")
+cv_scaled = stack_grad_cv("pre_scaled")
+print(f"post CV={cv_post:.3f} | pre CV={cv_pre:.3f} | pre_scaled CV={cv_scaled:.3f}")
+assert cv_scaled < cv_post and cv_scaled < cv_pre
+```
+
+```text title="Output"
+post CV=0.044 | pre CV=0.199 | pre_scaled CV=0.031
+```
+
+**How it works:**
+
+1. Unscaled Pre-LN has the largest CV (`0.199`) because the growing residual variance shrinks upper-layer gradients relative to early layers.
+2. Pairing Pre-LN with $1/\sqrt{L}$ residual scaling cuts gradient CV down to `0.031`, keeping every layer learning at nearly the same pace from step 1.
+
+</details>
+
+### M56-C05 · Build a Pre-LN Transformer block with RoPE and GQA
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement a complete modern Pre-LN `TransformerBlock` combining `RMSNorm`, RoPE-rotated `CausalGQAAttention` (`dim=64, n_heads=4, n_kv_heads=2`), and `SwiGLU` (`hidden_dim=192`). Pass a seeded `(2, 12, 64)` tensor through the block and print its output shape, parameter count, and mean absolute output value.
+
+```text title="Expected output"
+shape=(2, 12, 64) | params=49,280 | mean_abs=0.8283
+```
+
+```python norun title="Starter"
+# TODO: implement RMSNorm, SwiGLU, precompute_rope, apply_rope,
+# CausalGQAAttention, and TransformerBlock for dim=64, H=4, H_kv=2, hidden=192
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Count expected block parameters to verify your wiring: GQA attention uses `64*64 + 2*(64*32) + 64*64 = 12,288`, SwiGLU uses `3*64*192 = 36,864`, and two RMSNorms use `2*64 = 128`, totaling `49,280`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (
+            x
+            * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            * self.weight
+        )
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+def precompute_rope(
+    head_dim: int, max_seq_len: int, base: float = 10_000.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    freqs = 1.0 / (
+        base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+    )
+    angles = torch.outer(torch.arange(max_seq_len, dtype=torch.float32), freqs)
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_rope(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    t = x.shape[2]
+    c, s = cos[:t].unsqueeze(0).unsqueeze(0), sin[:t].unsqueeze(0).unsqueeze(0)
+    xe, xo = x[..., 0::2], x[..., 1::2]
+    return torch.stack((xe * c - xo * s, xe * s + xo * c), dim=-1).flatten(-2)
+
+
+class TransformerBlock(nn.Module):
+    def __init__(
+        self, dim: int, n_heads: int, n_kv_heads: int, hidden_dim: int
+    ) -> None:
+        super().__init__()
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = dim // n_heads
+        self.groups = n_heads // n_kv_heads
+        self.norm1 = RMSNorm(dim)
+        self.wq = nn.Linear(dim, dim, bias=False)
+        self.wk = nn.Linear(dim, n_kv_heads * self.head_dim, bias=False)
+        self.wv = nn.Linear(dim, n_kv_heads * self.head_dim, bias=False)
+        self.wo = nn.Linear(dim, dim, bias=False)
+        self.norm2 = RMSNorm(dim)
+        self.ffn = SwiGLU(dim, hidden_dim)
+
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        z = self.norm1(x)
+        q = self.wq(z).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = (
+            self.wk(z)
+            .view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.wv(z)
+            .view(bsz, seq_len, self.n_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        k = k.repeat_interleave(self.groups, dim=1)
+        v = v.repeat_interleave(self.groups, dim=1)
+        sc = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        mask = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool), diagonal=1)
+        out = (F.softmax(sc.masked_fill(mask, float("-inf")), dim=-1) @ v).transpose(
+            1, 2
+        )
+        x = x + self.wo(out.contiguous().view(bsz, seq_len, dim))
+        return x + self.ffn(self.norm2(x))
+
+
+torch.manual_seed(42)
+blk = TransformerBlock(dim=64, n_heads=4, n_kv_heads=2, hidden_dim=192)
+cos, sin = precompute_rope(16, 32)
+x = torch.randn(2, 12, 64)
+y = blk(x, cos, sin)
+n_params = sum(p.numel() for p in blk.parameters())
+mean_abs = y.abs().mean().item()
+print(f"shape={tuple(y.shape)} | params={n_params:,} | mean_abs={mean_abs:.4f}")
+assert tuple(y.shape) == (2, 12, 64) and n_params == 49_280
+```
+
+```text title="Output"
+shape=(2, 12, 64) | params=49,280 | mean_abs=0.8283
+```
+
+**How it works:**
+
+1. Pre-LN applies `norm1` before attention and `norm2` before `SwiGLU`, adding each branch back to the highway `x`.
+2. Using `n_kv_heads=2` with `n_heads=4` cuts key and value projection matrices in half while `repeat_interleave(2, dim=1)` aligns them with all 4 query heads.
+
+</details>
+
+### M56-C06 · Fix the bug: missing final RMSNorm in Pre-LN MiniGPT
+
+<Badge text="Core" variant="note" />
+
+Fix the bug: a Pre-LN Transformer without a final `norm_f` feeds a high-variance residual stream directly into `lm_head`, inflating logit std and pushing initial cross-entropy loss far above $\ln(256) = 5.5452$. Given a simulated drifted residual stream `h = torch.randn(8, 16, 64) * 6.0` and an `lm_head` with `std = 0.05`, compare cross-entropy loss **without** vs. **with** a final `RMSNorm(64)`.
+
+```text title="Expected output"
+no_norm_f_loss=8.7480 | with_norm_f_loss=5.6840 | ideal_ln256=5.5452
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+h = torch.randn(8, 16, 64) * 6.0  # drifted residual stream after many Pre-LN blocks
+targets = torch.randint(0, 256, (8, 16))
+lm_head = nn.Linear(64, 256, bias=False)
+nn.init.normal_(lm_head.weight, std=0.05)
+# TODO: compare CE loss directly on lm_head(h) vs lm_head(RMSNorm(h))
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Apply `RMSNorm(64)` to `h` right before passing it into `lm_head`, and pass flattened logits `(B*T, 256)` and targets `(B*T,)` to `F.cross_entropy`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+h = torch.randn(8, 16, 64) * 6.0
+targets = torch.randint(0, 256, (8, 16))
+lm_head = nn.Linear(64, 256, bias=False)
+nn.init.normal_(lm_head.weight, std=0.05)
+
+norm_h = h * torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+loss_bad = F.cross_entropy(lm_head(h).reshape(-1, 256), targets.reshape(-1)).item()
+loss_good = F.cross_entropy(
+    lm_head(norm_h).reshape(-1, 256), targets.reshape(-1)
+).item()
+print(
+    f"no_norm_f_loss={loss_bad:.4f} | with_norm_f_loss={loss_good:.4f} | "
+    f"ideal_ln256={math.log(256):.4f}"
+)
+assert loss_bad > 8.0 and abs(loss_good - math.log(256)) < 0.25
+```
+
+```text title="Output"
+no_norm_f_loss=8.7480 | with_norm_f_loss=5.6840 | ideal_ln256=5.5452
+```
+
+**How it works:**
+
+1. Without `norm_f`, the `6.0x` residual scale inflates softmax logits by `6x`, creating overconfident wrong predictions (`loss = 8.75` instead of `5.55`).
+2. Adding `norm_f` restores unit RMS right before `lm_head`, immediately bringing initial loss right back near the uniform baseline $\ln(256)$.
+
+</details>
+
+### M56-C07 · Verify MiniGPT initial cross-entropy loss on customer reviews
+
+<Badge text="Core" variant="note" />
+
+Write the code: instantiate a compact `MiniGPT` (`vocab_size=256, dim=64, n_layers=2, n_heads=4, n_kv_heads=2, hidden_dim=192, tie_weights=True`) with GPT-2 init (`std=0.02`, residual projections `0.02 / sqrt(2L)`). Run a forward pass on the first 16 tokenized customer reviews from `data/reviews.csv` (`seq_len=24`, inputs `[:, :-1]`, targets `[:, 1:]`) and assert the initial cross-entropy loss lies within `0.15` of $\ln(256)$.
+
+```text title="Expected output"
+logits_shape=(16, 23, 256) | init_loss=5.5454 | ln256=5.5452
+```
+
+```python norun title="Starter"
+# TODO: build MiniGPT (V=256, d=64, L=2, H=4, H_kv=2, hidden=192)
+# TODO: encode first 16 reviews from data/reviews.csv with encode_reviews(..., seq_len=24)
+# TODO: verify logits shape and initial CE loss within 0.15 of ln(256)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Remember that `inputs = tokens[:, :-1]` and `targets = tokens[:, 1:]` shift the sequence by 1 position so every token predicts the next byte.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (
+            x
+            * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            * self.weight
+        )
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class TinyBlock(nn.Module):
+    def __init__(
+        self, dim: int, n_heads: int, n_kv_heads: int, hidden_dim: int
+    ) -> None:
+        super().__init__()
+        self.n_heads, self.n_kv_heads = n_heads, n_kv_heads
+        self.head_dim = dim // n_heads
+        self.groups = n_heads // n_kv_heads
+        self.n1, self.n2 = RMSNorm(dim), RMSNorm(dim)
+        self.wq = nn.Linear(dim, dim, bias=False)
+        self.wk = nn.Linear(dim, n_kv_heads * self.head_dim, bias=False)
+        self.wv = nn.Linear(dim, n_kv_heads * self.head_dim, bias=False)
+        self.wo = nn.Linear(dim, dim, bias=False)
+        self.ffn = SwiGLU(dim, hidden_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bsz, t, dim = x.shape
+        z = self.n1(x)
+        q = self.wq(z).view(bsz, t, self.n_heads, self.head_dim).transpose(1, 2)
+        k = (
+            self.wk(z)
+            .view(bsz, t, self.n_kv_heads, self.head_dim)
+            .transpose(1, 2)
+            .repeat_interleave(self.groups, dim=1)
+        )
+        v = (
+            self.wv(z)
+            .view(bsz, t, self.n_kv_heads, self.head_dim)
+            .transpose(1, 2)
+            .repeat_interleave(self.groups, dim=1)
+        )
+        sc = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        mask = torch.triu(torch.ones(t, t, dtype=torch.bool), diagonal=1)
+        attn_out = (
+            F.softmax(sc.masked_fill(mask, float("-inf")), dim=-1) @ v
+        ).transpose(1, 2)
+        x = x + self.wo(attn_out.contiguous().view(bsz, t, dim))
+        return x + self.ffn(self.n2(x))
+
+
+class MiniGPT(nn.Module):
+    def __init__(self, tie_weights: bool = True) -> None:
+        super().__init__()
+        self.tok_emb = nn.Embedding(256, 64)
+        self.blocks = nn.ModuleList([TinyBlock(64, 4, 2, 192) for _ in range(2)])
+        self.norm_f = RMSNorm(64)
+        self.lm_head = nn.Linear(64, 256, bias=False)
+        self.apply(self._init)
+        if tie_weights:
+            self.lm_head.weight = self.tok_emb.weight
+
+    def _init(self, mod: nn.Module) -> None:
+        if isinstance(mod, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(mod.weight, std=0.02)
+        if isinstance(mod, TinyBlock):
+            s = 0.02 / math.sqrt(4)
+            nn.init.normal_(mod.wo.weight, std=s)
+            nn.init.normal_(mod.ffn.w_down.weight, std=s)
+
+    def forward(
+        self, idx: torch.Tensor, targets: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self.tok_emb(idx)
+        for blk in self.blocks:
+            x = blk(x)
+        logits = self.lm_head(self.norm_f(x))
+        loss = F.cross_entropy(logits.reshape(-1, 256), targets.reshape(-1))
+        return logits, loss
+
+
+torch.manual_seed(42)
+toks = encode_reviews(reviews["text"].iloc[:16].tolist(), seq_len=24)
+model = MiniGPT(tie_weights=True)
+with torch.no_grad():
+    logits, loss = model(toks[:, :-1], toks[:, 1:])
+
+print(
+    f"logits_shape={tuple(logits.shape)} | init_loss={loss.item():.4f} | "
+    f"ln256={math.log(256):.4f}"
+)
+assert tuple(logits.shape) == (16, 23, 256)
+assert abs(loss.item() - math.log(256)) < 0.15
+```
+
+```text title="Output"
+logits_shape=(16, 23, 256) | init_loss=5.5454 | ln256=5.5452
+```
+
+**How it works:**
+
+1. Checking `init_loss ≈ ln(V)` is one of the fastest sanity checks before launching a pretraining run.
+2. Small weights (`std = 0.02`) and `norm_f` keep initial logits tight around zero, so softmax predicts near-uniform byte probabilities.
+
+</details>
+
+### M56-C08 · Audit unique parameters under weight tying
+
+<Badge text="Core" variant="note" />
+
+Write the code: construct a tiny tied model (`emb = nn.Embedding(256, 64)`, `head = nn.Linear(64, 256, bias=False)` with `head.weight = emb.weight`) and an untied copy. Compare three counters: (1) naive sum over `mod.parameters()` for `mod in model.modules()` (double-counts!), (2) deduplicated unique count by `id(p)`, and (3) untied unique count. Assert `untied - tied == 256 * 64`.
+
+```text title="Expected output"
+naive_module_sum=32,768 | unique_tied=16,384 | unique_untied=32,768 | diff=16,384
+```
+
+```python norun title="Starter"
+def count_unique(model: nn.Module) -> int:
+    # TODO: deduplicate parameters by id(p)
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Track seen Python object IDs in a `set[int]` and add `p.numel()` only when `id(p) not in seen`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class PairModel(nn.Module):
+    def __init__(self, tie: bool) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(256, 64)
+        self.head = nn.Linear(64, 256, bias=False)
+        if tie:
+            self.head.weight = self.emb.weight
+
+
+def count_unique(model: nn.Module) -> int:
+    seen: set[int] = set()
+    total = 0
+    for p in model.parameters():
+        if id(p) not in seen:
+            seen.add(id(p))
+            total += p.numel()
+    return total
+
+
+m_tied = PairModel(tie=True)
+m_untied = PairModel(tie=False)
+naive_sum = sum(
+    p.numel() for mod in m_tied.children() for p in mod.parameters()
+)
+u_tied = count_unique(m_tied)
+u_untied = count_unique(m_untied)
+print(
+    f"naive_module_sum={naive_sum:,} | unique_tied={u_tied:,} | "
+    f"unique_untied={u_untied:,} | diff={u_untied - u_tied:,}"
+)
+assert u_untied - u_tied == 256 * 64 and naive_sum == 2 * u_tied
+```
+
+```text title="Output"
+naive_module_sum=32,768 | unique_tied=16,384 | unique_untied=32,768 | diff=16,384
+```
+
+**How it works:**
+
+1. Summing over `model.children()` visits both `emb.weight` and `head.weight` separately, double-counting the shared `16,384` parameters.
+2. Deduplicating by `id(p)` always reports the true memory footprint (`16,384` tied vs. `32,768` untied).
+
+</details>
+
+### M56-C09 · Prove causal prefix invariance on tokenized reviews
+
+<Badge text="Core" variant="note" />
+
+Write the code: pass 4 tokenized customer reviews (`seq_len=20`) through a 2-layer causal Pre-LN model. Mutate token position `12` (`x_mut[:, 12] = (x_mut[:, 12] + 31) % 256`) and verify that **all positions `0..11`** have `0.0` maximum logit difference while **positions `12..19`** change (`> 0`).
+
+```text title="Expected output"
+prefix_0_11_diff=0.00e+00 | suffix_12_19_diff=2.4440
+```
+
+```python norun title="Starter"
+# TODO: encode 4 reviews (seq_len=20), run a causal 2-layer model on x and x_mut
+# where position 12 is mutated, then check max abs diff on [: , :12] vs [:, 12:]
+```
+
+<details>
+<summary>Hint 1</summary>
+
+With a strict upper-triangular causal mask (`torch.triu(..., diagonal=1)`), position $t \lt 12$ cannot attend to position $12$, so its output must be identical to floating-point zero.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class CausalCheckNet(nn.Module):
+    def __init__(self, dim: int = 48) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(256, dim)
+        self.qkv = nn.ModuleList(
+            [nn.Linear(dim, 3 * dim, bias=False) for _ in range(2)]
+        )
+        self.wo = nn.ModuleList([nn.Linear(dim, dim, bias=False) for _ in range(2)])
+        self.head = nn.Linear(dim, 256, bias=False)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        x = self.emb(idx)
+        t, dim = x.shape[1], x.shape[2]
+        mask = torch.triu(torch.ones(t, t, dtype=torch.bool), diagonal=1)
+        for qkv_l, wo_l in zip(self.qkv, self.wo):
+            z = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            q, k, v = qkv_l(z).chunk(3, dim=-1)
+            sc = (q @ k.transpose(-2, -1)) / math.sqrt(dim)
+            w = F.softmax(sc.masked_fill(mask, float("-inf")), dim=-1)
+            x = x + wo_l(w @ v)
+        return self.head(x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6))
+
+
+torch.manual_seed(42)
+net = CausalCheckNet()
+x = encode_reviews(reviews["text"].iloc[:4].tolist(), seq_len=20)
+x_mut = x.clone()
+x_mut[:, 12] = (x_mut[:, 12] + 31) % 256
+
+with torch.no_grad():
+    y1, y2 = net(x), net(x_mut)
+
+pre_diff = (y1[:, :12, :] - y2[:, :12, :]).abs().max().item()
+suf_diff = (y1[:, 12:, :] - y2[:, 12:, :]).abs().max().item()
+print(f"prefix_0_11_diff={pre_diff:.2e} | suffix_12_19_diff={suf_diff:.4f}")
+assert pre_diff == 0.0 and suf_diff > 0.1
+```
+
+```text title="Output"
+prefix_0_11_diff=0.00e+00 | suffix_12_19_diff=2.4440
+```
+
+**How it works:**
+
+1. Mutating an interior token at index `12` tests both halves of causality simultaneously: zero backward leakage into `0..11` and active forward propagation into `12..19`.
+2. Any accidental non-causal operation (such as normalizing across the sequence axis instead of `dim=-1`) would immediately break `pre_diff == 0.0`.
+
+</details>
+
+### M56-C10 · Build an analytical per-component parameter auditor
+
+<Badge text="Core" variant="note" />
+
+Write the code: implement `audit_transformer(V, d, L, H, H_kv, d_ff, tied)` returning a dict with exact counts for `emb`, `attn`, `ffn`, `norms`, and `total`, assuming bias-free GQA + SwiGLU + RMSNorm. Evaluate it on Llama-3 8B dimensions (`V=128256, d=4096, L=32, H=32, H_kv=8, d_ff=14336, tied=False`) and print each bucket in billions (`:.3fB`).
+
+```text title="Expected output"
+emb=1.051B | attn=1.342B | ffn=5.637B | norms=0.000B | total=8.030B
+```
+
+```python norun title="Starter"
+def audit_transformer(
+    vocab: int, dim: int, n_layers: int, n_heads: int,
+    n_kv: int, d_ff: int, tied: bool
+) -> dict[str, int]:
+    # TODO: compute exact parameter count per component
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+For GQA, `kv_dim = n_kv * (dim // n_heads)`, so per-block attention parameters equal `dim * dim + 2 * dim * kv_dim + dim * dim`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def audit_transformer(
+    vocab: int,
+    dim: int,
+    n_layers: int,
+    n_heads: int,
+    n_kv: int,
+    d_ff: int,
+    tied: bool,
+) -> dict[str, int]:
+    kv_dim = n_kv * (dim // n_heads)
+    emb = vocab * dim * (1 if tied else 2)
+    attn = n_layers * (2 * dim * dim + 2 * dim * kv_dim)
+    ffn = n_layers * (3 * dim * d_ff)
+    norms = (2 * n_layers + 1) * dim
+    total = emb + attn + ffn + norms
+    return {"emb": emb, "attn": attn, "ffn": ffn, "norms": norms, "total": total}
+
+
+a = audit_transformer(128_256, 4096, 32, 32, 8, 14_336, tied=False)
+print(
+    f"emb={a['emb']/1e9:.3f}B | attn={a['attn']/1e9:.3f}B | "
+    f"ffn={a['ffn']/1e9:.3f}B | norms={a['norms']/1e9:.3f}B | "
+    f"total={a['total']/1e9:.3f}B"
+)
+assert a["total"] == 8_030_261_248
+```
+
+```text title="Output"
+emb=1.051B | attn=1.342B | ffn=5.637B | norms=0.000B | total=8.030B
+```
+
+**How it works:**
+
+1. Exact analytical accounting reproduces Llama-3 8B's famous `8.030B` parameter count down to the last weight (`8,030,261,248`)!
+2. Notice that `SwiGLU` FFNs account for `5.637B / 8.030B = 70.2%` of the entire model while all 65 `RMSNorm` layers combined account for only `0.00027B`.
+
+</details>
+
+### M56-C11 · Predict the output: GQA attention parameter reduction
+
+<Badge text="Core" variant="note" />
+
+Predict the output: a standard Multi-Head Attention (MHA) block with `H = 32` query heads and `H_kv = 32` KV heads uses $4 d^2$ parameters (`wq, wk, wv, wo`). If you switch to GQA with `H_kv = 8` (4:1 ratio), what fraction of MHA's attention parameters remains? And what fraction remains under Multi-Query Attention (`H_kv = 1`)?
+
+**Acceptance criteria:**
+
+- Compute both exact fractions algebraically before opening the solution.
+- Verify your numbers match the solution output to 4 decimal places.
+
+```python norun title="Starter"
+# Hint: attention params = 2*d^2 + 2*d^2*(H_kv / H)
+# Predict: ratio_gqa_8 = ? and ratio_mqa_1 = ?
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Divide $2 d^2 (1 + H_{\text{kv}}/H)$ by $4 d^2$ to get $\frac{1}{2}(1 + H_{\text{kv}}/H)$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def attn_ratio(n_heads: int, n_kv: int) -> float:
+    return (2 + 2 * (n_kv / n_heads)) / 4.0
+
+
+r_gqa = attn_ratio(32, 8)
+r_mqa = attn_ratio(32, 1)
+print(f"GQA (32Q/8KV) ratio={r_gqa:.4f} | MQA (32Q/1KV) ratio={r_mqa:.4f}")
+assert abs(r_gqa - 0.625) < 1e-9 and abs(r_mqa - 0.515625) < 1e-9
+```
+
+```text title="Output"
+GQA (32Q/8KV) ratio=0.6250 | MQA (32Q/1KV) ratio=0.5156
+```
+
+**How it works:**
+
+1. `wq` and `wo` remain full $d \times d$ matrices ($2d^2$, or 50% of MHA), while `wk` and `wv` shrink by $H_{\text{kv}} / H$.
+2. Thus GQA 4:1 keeps `50% + 12.5% = 62.5%` of MHA's parameters (while cutting the KV-cache by 4×!), and MQA approaches the 50% lower bound (`51.56%`).
+
+</details>
+
+### M56-C12 · Choose a method: dense vs. MoE scaling under a fixed FLOPs budget
+
+<Badge text="Core" variant="note" />
+
+Choose a method: you have a strict per-token compute ceiling of `N_active <= 14B` non-embedding parameters, and `120 GB` of GPU VRAM available for BF16 weights (2 bytes/param = `60B` max stored params). Compare Candidate A (Dense 13B) and Candidate B (8-expert Top-2 MoE with `46.7B` total, `12.9B` active) programmatically for compute feasibility, VRAM footprint, and total capacity per FLOP, and print the recommended architecture.
+
+```text title="Expected output"
+Dense 13B:  vram=26.0 GB | feasible=True | cap_ratio=1.00x
+MoE 8x7B:   vram=93.4 GB | feasible=True | cap_ratio=3.62x
+Recommended: MoE 8x7B
+```
+
+```python norun title="Starter"
+candidates = [
+    ("Dense 13B", 13.0, 13.0),
+    ("MoE 8x7B", 46.7, 12.9),
+]
+# TODO: check active <= 14.0B and BF16 VRAM (total * 2 GB) <= 120 GB, pick highest total capacity
+```
+
+<details>
+<summary>Hint 1</summary>
+
+In BF16 (2 bytes per parameter), `N` billion parameters occupy `2 * N` GB of weight memory. Capacity ratio is `total / active`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+candidates = [("Dense 13B", 13.0, 13.0), ("MoE 8x7B", 46.7, 12.9)]
+feasible: list[tuple[str, float]] = []
+for name, total_b, active_b in candidates:
+    vram_gb = total_b * 2.0
+    ok = active_b <= 14.0 and vram_gb <= 120.0
+    ratio = total_b / active_b
+    print(
+        f"{name + ':':11s} vram={vram_gb:4.1f} GB | "
+        f"feasible={ok} | cap_ratio={ratio:.2f}x"
+    )
+    if ok:
+        feasible.append((name, total_b))
+
+best = max(feasible, key=lambda item: item[1])[0]
+print(f"Recommended: {best}")
+assert best == "MoE 8x7B"
+```
+
+```text title="Output"
+Dense 13B:  vram=26.0 GB | feasible=True | cap_ratio=1.00x
+MoE 8x7B:   vram=93.4 GB | feasible=True | cap_ratio=3.62x
+Recommended: MoE 8x7B
+```
+
+**How it works:**
+
+1. MoE shines precisely when you have spare GPU memory (`93.4 GB <= 120 GB`) but a tight latency/FLOPs ceiling (`12.9B <= 14B` active).
+2. If VRAM were capped at `40 GB` instead, the Dense 13B model would be the only feasible option because MoE must keep all 8 experts resident in memory.
+
+</details>
+
+## Challenge
+
+### M56-X01 · Implement a 30-line Sparse Top-2 MoE layer from scratch
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: implement `TopKMoE(dim=64, hidden_dim=128, n_experts=8, top_k=2)` where each expert is a bias-free `SwiGLU`, routing uses renormalized top-$k$ softmax weights, and `forward(x)` returns `(out, aux_loss, expert_frac)`. Run it on a `(4, 16, 64)` tensor (seed `42`) and verify output shape, exact active vs. total parameter count, `expert_frac.sum() == 1.0`, and `aux_loss > 0`.
+
+```text title="Expected output"
+shape=(4, 16, 64) | total=197,120 | active=49,664 (25.2%) | aux=1.0012
+```
+
+```python norun title="Starter"
+class TopKMoE(nn.Module):
+    # TODO: router Linear(dim, n_experts, bias=False) + ModuleList of SwiGLU experts
+    # TODO: dispatch tokens to top-k experts, renormalize top_w, compute Switch aux_loss
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Flatten `x` to `(N, dim)` where `N = B * T`, run `torch.topk(probs, k=self.top_k, dim=-1)`, renormalize `top_w /= top_w.sum(dim=-1, keepdim=True)`, and accumulate each active expert's output into `out[tok_pos]`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class TopKMoE(nn.Module):
+    def __init__(
+        self, dim: int, hidden_dim: int, n_experts: int = 8, top_k: int = 2
+    ) -> None:
+        super().__init__()
+        self.n_experts = n_experts
+        self.top_k = top_k
+        self.router = nn.Linear(dim, n_experts, bias=False)
+        self.experts = nn.ModuleList(
+            [SwiGLU(dim, hidden_dim) for _ in range(n_experts)]
+        )
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz, seq_len, dim = x.shape
+        flat = x.reshape(-1, dim)
+        probs = F.softmax(self.router(flat), dim=-1)
+        top_w, top_idx = torch.topk(probs, k=self.top_k, dim=-1)
+        top_w = top_w / top_w.sum(dim=-1, keepdim=True)
+        out = torch.zeros_like(flat)
+        for e_id, expert in enumerate(self.experts):
+            mask = top_idx == e_id
+            if not mask.any():
+                continue
+            tok_pos, slot = mask.nonzero(as_tuple=True)
+            out[tok_pos] += top_w[tok_pos, slot].unsqueeze(-1) * expert(flat[tok_pos])
+        counts = torch.bincount(top_idx.reshape(-1), minlength=self.n_experts).float()
+        frac = counts / (flat.size(0) * self.top_k)
+        aux = self.n_experts * (frac * probs.mean(dim=0)).sum()
+        return out.view(bsz, seq_len, dim), aux, frac
+
+
+torch.manual_seed(42)
+moe = TopKMoE(dim=64, hidden_dim=128, n_experts=8, top_k=2)
+x = torch.randn(4, 16, 64)
+out, aux, frac = moe(x)
+tot_p = sum(p.numel() for p in moe.parameters())
+act_p = sum(p.numel() for p in moe.router.parameters()) + 2 * sum(
+    p.numel() for p in moe.experts[0].parameters()
+)
+print(
+    f"shape={tuple(out.shape)} | total={tot_p:,} | active={act_p:,} "
+    f"({act_p / tot_p:.1%}) | aux={aux.item():.4f}"
+)
+assert tuple(out.shape) == (4, 16, 64) and abs(frac.sum().item() - 1.0) < 1e-6
+```
+
+```text title="Output"
+shape=(4, 16, 64) | total=197,120 | active=49,664 (25.2%) | aux=1.0012
+```
+
+**How it works:**
+
+1. Only the `router` (`512` params) and `2` of the `8` experts (`2 * 24,576 = 49,152` params) execute per token—`25.2%` of the stored weights.
+2. Computing `aux = E * sum(f_e * P_e)` gives a differentiable signal (through `probs.mean(dim=0)`) that keeps routing balanced during training.
+
+</details>
+
+### M56-X02 · Fix the bug: unnormalized top-k MoE routing weights
+
+<Badge text="Challenge" variant="danger" />
+
+Fix the bug: suppose all 8 experts return the exact identity vector `x`. If a router slices `top_w, _ = torch.topk(probs, k=2)` from an 8-way softmax **without** renormalizing `top_w`, the MoE output shrinks dramatically instead of preserving the scale of `x`. Measure the output-to-input norm ratio before and after renormalizing `top_w`, and assert the fixed ratio equals `1.0000`.
+
+```text title="Expected output"
+buggy_norm_ratio=0.4145 | fixed_norm_ratio=1.0000
+```
+
+```python norun title="Starter"
+torch.manual_seed(42)
+x = torch.randn(32, 64)
+probs = F.softmax(torch.randn(32, 8) * 0.5, dim=-1)
+top_w, _ = torch.topk(probs, k=2, dim=-1)
+# BUG: combining identity experts with unnormalized top_w shrinks x!
+# TODO: compare norm(out) / norm(x) before and after top_w /= top_w.sum(-1, keepdim=True)
+```
+
+<details>
+<summary>Hint 1</summary>
+
+When every expert is the identity $E_e(x) = x$, the MoE output is simply $\left(\sum_{j=1}^k w_j\right) x$.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+x = torch.randn(32, 64)
+probs = F.softmax(torch.randn(32, 8) * 0.5, dim=-1)
+top_w, _ = torch.topk(probs, k=2, dim=-1)
+
+out_buggy = top_w.sum(dim=-1, keepdim=True) * x
+top_w_norm = top_w / top_w.sum(dim=-1, keepdim=True)
+out_fixed = top_w_norm.sum(dim=-1, keepdim=True) * x
+
+r_buggy = (out_buggy.norm() / x.norm()).item()
+r_fixed = (out_fixed.norm() / x.norm()).item()
+print(f"buggy_norm_ratio={r_buggy:.4f} | fixed_norm_ratio={r_fixed:.4f}")
+assert r_buggy < 0.5 and abs(r_fixed - 1.0) < 1e-6
+```
+
+```text title="Output"
+buggy_norm_ratio=0.4145 | fixed_norm_ratio=1.0000
+```
+
+**How it works:**
+
+1. Slicing 2 values out of an 8-way softmax captures only ~41% of the probability mass, inadvertently damping the FFN residual branch by more than 2×.
+2. Renormalizing `top_w` ensures a convex combination (`sum == 1.0`) regardless of how many total experts `E` exist.
+
+</details>
+
+### M56-X03 · Rescue a collapsed MoE router with Switch auxiliary loss
+
+<Badge text="Challenge" variant="danger" />
+
+Write the code: embed 32 customer reviews from `data/reviews.csv` (`seq_len=24`, `dim=48`) and initialize an 8-expert Top-2 router with a collapsed bias `[1.6, -1.0, 1.0, -1.2, 0.0, -0.8, 0.8, -0.4]`. Optimize the router for `80` Adam steps (`lr=0.05`) using only the Switch load-balance loss $\mathcal{L}_{\text{aux}} = 8 \sum_{e=1}^8 f_e P_e$. Print the max expert load and $\mathcal{L}_{\text{aux}}$ before and after, and assert max load drops below `20%` and dead experts drop to `0`.
+
+```text title="Expected output"
+before: aux=2.233, max_load=47.8%, dead=4
+after:  aux=1.001, max_load=15.6%, dead=0
+```
+
+```python norun title="Starter"
+# TODO: embed 32 reviews (seq_len=24, dim=48), bias router to collapse,
+# run 80 Adam steps minimizing Switch aux loss, print before/after metrics
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Count dead experts as `int((frac == 0).sum().item())`. Notice `frac` is non-differentiable, while `probs.mean(dim=0)` carries the gradient that shifts router logits away from overloaded experts.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+torch.manual_seed(42)
+toks = encode_reviews(reviews["text"].iloc[:32].tolist(), seq_len=24)
+with torch.no_grad():
+    x = nn.Embedding(256, 48)(toks).reshape(-1, 48)
+
+router = nn.Linear(48, 8, bias=True)
+with torch.no_grad():
+    router.bias.copy_(torch.tensor([1.6, -1.0, 1.0, -1.2, 0.0, -0.8, 0.8, -0.4]))
+
+
+def stats() -> tuple[float, float, int]:
+    probs = F.softmax(router(x), dim=-1)
+    _, idx = torch.topk(probs, k=2, dim=-1)
+    frac = torch.bincount(idx.reshape(-1), minlength=8).float() / (x.size(0) * 2)
+    aux = 8 * (frac * probs.mean(dim=0)).sum()
+    return aux.item(), frac.max().item(), int((frac == 0).sum().item())
+
+
+aux0, max0, dead0 = stats()
+opt = torch.optim.Adam(router.parameters(), lr=0.05)
+for _ in range(80):
+    opt.zero_grad()
+    probs = F.softmax(router(x), dim=-1)
+    _, idx = torch.topk(probs, k=2, dim=-1)
+    frac = torch.bincount(idx.reshape(-1), minlength=8).float() / (x.size(0) * 2)
+    (8 * (frac * probs.mean(dim=0)).sum()).backward()
+    opt.step()
+
+aux1, max1, dead1 = stats()
+print(f"before: aux={aux0:.3f}, max_load={max0:.1%}, dead={dead0}")
+print(f"after:  aux={aux1:.3f}, max_load={max1:.1%}, dead={dead1}")
+assert dead0 > 0 and dead1 == 0 and max1 < 0.20 and aux1 < aux0
+```
+
+```text title="Output"
+before: aux=2.233, max_load=47.8%, dead=4
+after:  aux=1.001, max_load=15.6%, dead=0
+```
+
+**How it works:**
+
+1. Overloaded experts have large $f_e$, which puts a large positive weight on $\partial \mathcal{L}_{\text{aux}} / \partial P_e = E f_e$, pushing their logits down.
+2. Within 80 steps, all 4 dead experts revive (`dead=0`) and peak load falls from `47.8%` to `15.6%`.
+
+</details>
+
+### M56-X04 · Refactor MiniGPT to support DeepSeek-style shared + routed MoE
+
+<Badge text="Challenge" variant="danger" />
+
+Refactor: DeepSeek-V2/V3 combine **1 always-active shared SwiGLU expert** (capturing common knowledge across every token) with **$E$ routed experts** (choosing top-$k$ specialists per token): `out = shared_expert(x) + routed_moe(x)`. Implement `SharedPlusRoutedMoE(dim=64, shared_dim=128, expert_dim=64, n_experts=8, top_k=2)`, audit its exact total and active parameter counts, and verify its forward output shape on `(2, 10, 64)`.
+
+```text title="Expected output"
+shape=(2, 10, 64) | total=123,392 | active=49,664 (40.2%)
+```
+
+```python norun title="Starter"
+class SharedPlusRoutedMoE(nn.Module):
+    # TODO: 1 always-active SwiGLU(dim, shared_dim) + 8 routed SwiGLU(dim, expert_dim) top-2
+    pass
+```
+
+<details>
+<summary>Hint 1</summary>
+
+Active parameters equal `shared_params + router_params + top_k * one_routed_expert_params`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_up = nn.Linear(dim, hidden_dim, bias=False)
+        self.w_down = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class SharedPlusRoutedMoE(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        shared_dim: int,
+        expert_dim: int,
+        n_experts: int = 8,
+        top_k: int = 2,
+    ) -> None:
+        super().__init__()
+        self.top_k = top_k
+        self.shared = SwiGLU(dim, shared_dim)
+        self.router = nn.Linear(dim, n_experts, bias=False)
+        self.experts = nn.ModuleList(
+            [SwiGLU(dim, expert_dim) for _ in range(n_experts)]
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        flat = x.reshape(-1, dim)
+        probs = F.softmax(self.router(flat), dim=-1)
+        top_w, top_idx = torch.topk(probs, k=self.top_k, dim=-1)
+        top_w = top_w / top_w.sum(dim=-1, keepdim=True)
+        routed = torch.zeros_like(flat)
+        for e_id, exp in enumerate(self.experts):
+            mask = top_idx == e_id
+            if not mask.any():
+                continue
+            pos, slot = mask.nonzero(as_tuple=True)
+            routed[pos] += top_w[pos, slot].unsqueeze(-1) * exp(flat[pos])
+        return self.shared(x) + routed.view(bsz, seq_len, dim)
+
+
+torch.manual_seed(42)
+mod = SharedPlusRoutedMoE(64, shared_dim=128, expert_dim=64, n_experts=8, top_k=2)
+out = mod(torch.randn(2, 10, 64))
+tot = sum(p.numel() for p in mod.parameters())
+act = (
+    sum(p.numel() for p in mod.shared.parameters())
+    + sum(p.numel() for p in mod.router.parameters())
+    + 2 * sum(p.numel() for p in mod.experts[0].parameters())
+)
+print(f"shape={tuple(out.shape)} | total={tot:,} | active={act:,} ({act / tot:.1%})")
+assert tuple(out.shape) == (2, 10, 64) and tot == 123_392 and act == 49_664
+```
+
+```text title="Output"
+shape=(2, 10, 64) | total=123,392 | active=49,664 (40.2%)
+```
+
+**How it works:**
+
+1. Separating a shared expert prevents all 8 routed experts from wasting capacity duplicating basic syntax and common facts.
+2. The routed experts can then specialize sharply while keeping active parameters at `49,664` (`40.2%` of total).
+
+</details>
+
+### M56-X05 · End-to-end architecture audit: Llama-3 8B vs. Mixtral 8x7B 6ND & VRAM
+
+<Badge text="Challenge" variant="danger" />
+
+Interpret a result: write an exact analytical auditor for both **Llama-3 8B** (`V=128256, d=4096, L=32, H=32, H_kv=8, d_ff=14336, dense`) and **Mixtral 8×7B** (`V=32000, d=4096, L=32, H=32, H_kv=8, d_ff=14336, E=8, top_k=2`), both untied. Print total params, active non-embedding params, BF16 weight VRAM (GB), and $6 N_{\text{active}} D$ FLOPs for $D = 1\text{T}$ tokens, and assert Mixtral stores over 5× more weights while using less than 2× the active training FLOPs.
+
+```text title="Expected output"
+Llama-3 8B   | total= 8.03B | act_nonemb= 6.98B | BF16=16.1 GB | 6ND(1T)=4.19e+22
+Mixtral 8x7B | total=46.70B | act_nonemb=12.62B | BF16=93.4 GB | 6ND(1T)=7.57e+22
+total_ratio=5.82x | flops_ratio=1.81x
+```
+
+```python norun title="Starter"
+def full_audit(
+    vocab: int, dim: int, n_layers: int, n_heads: int, n_kv: int,
+    d_ff: int, n_experts: int = 1, top_k: int = 1
+) -> dict[str, float]:
+    # TODO: compute total params, active non-embedding params, BF16 VRAM (GB), and 6ND(1T)
+    raise NotImplementedError
+```
+
+<details>
+<summary>Hint 1</summary>
+
+When `n_experts > 1`, include the router weights `n_layers * dim * n_experts` in both total and active non-embedding parameters, multiply one SwiGLU expert `3 * dim * d_ff` by `n_experts` for total and by `top_k` for active.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```python
+def full_audit(
+    vocab: int,
+    dim: int,
+    n_layers: int,
+    n_heads: int,
+    n_kv: int,
+    d_ff: int,
+    n_experts: int = 1,
+    top_k: int = 1,
+) -> dict[str, float]:
+    kv_dim = n_kv * (dim // n_heads)
+    emb = 2 * vocab * dim
+    attn = n_layers * (2 * dim * dim + 2 * dim * kv_dim)
+    norms = (2 * n_layers + 1) * dim
+    one_ffn = 3 * dim * d_ff
+    router = n_layers * dim * n_experts if n_experts > 1 else 0
+    ffn_tot = router + n_layers * n_experts * one_ffn
+    ffn_act = router + n_layers * top_k * one_ffn
+    total = emb + attn + ffn_tot + norms
+    act_nonemb = attn + ffn_act + norms
+    return {
+        "total": float(total),
+        "act_nonemb": float(act_nonemb),
+        "vram_gb": (total * 2.0) / 1e9,
+        "flops_1t": 6.0 * act_nonemb * 1e12,
+    }
+
+
+l3 = full_audit(128_256, 4096, 32, 32, 8, 14_336, n_experts=1, top_k=1)
+mx = full_audit(32_000, 4096, 32, 32, 8, 14_336, n_experts=8, top_k=2)
+
+for name, res in [("Llama-3 8B", l3), ("Mixtral 8x7B", mx)]:
+    print(
+        f"{name:12s} | total={res['total']/1e9:5.2f}B | "
+        f"act_nonemb={res['act_nonemb']/1e9:5.2f}B | "
+        f"BF16={res['vram_gb']:4.1f} GB | 6ND(1T)={res['flops_1t']:.2e}"
+    )
+
+tot_ratio = mx["total"] / l3["total"]
+flp_ratio = mx["flops_1t"] / l3["flops_1t"]
+print(f"total_ratio={tot_ratio:.2f}x | flops_ratio={flp_ratio:.2f}x")
+assert tot_ratio > 5.0 and flp_ratio < 2.0
+```
+
+```text title="Output"
+Llama-3 8B   | total= 8.03B | act_nonemb= 6.98B | BF16=16.1 GB | 6ND(1T)=4.19e+22
+Mixtral 8x7B | total=46.70B | act_nonemb=12.62B | BF16=93.4 GB | 6ND(1T)=7.57e+22
+total_ratio=5.82x | flops_ratio=1.81x
+```
+
+**How it works:**
+
+1. Mixtral's 8 experts expand total parameter capacity by **5.82×** (`46.70B` vs. `8.03B`, requiring `93.4 GB` in BF16 vs. `16.1 GB`).
+2. Because only 2 experts execute per token, active non-embedding parameters rise by only **1.81×** (`12.62B` vs. `6.98B`), decoupling model knowledge capacity from per-token FLOPs.
+
+</details>
